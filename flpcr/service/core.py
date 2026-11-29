@@ -883,11 +883,19 @@ class CampaignService:
         return list(clvm.coin_spends())
 
     def _wait(self, coin_id: bytes, wait: float, poll: float) -> int:
+        # A node that fails a read (coinset answered HTTP 503 while the mempool was full, owner,
+        # 2026-11-29) is asked again at the next poll: the bundle is already pushed, and the wait
+        # ends only at its deadline, as a RuntimeError the caller cleans up after.
         deadline = time.time() + wait
+        last_error = None
         while True:
-            at = self.chain.confirmed_at(coin_id)
+            try:
+                at = self.chain.confirmed_at(coin_id)
+            except Exception as e:  # noqa: BLE001 -- a read error is not the bundle's
+                at, last_error = None, e
             if at:
                 return at
             if time.time() > deadline:
-                raise RuntimeError(f"not confirmed within {wait:.0f} s")
+                more = f" (the node's last answer: {last_error})" if last_error is not None else ""
+                raise RuntimeError(f"not confirmed within {wait:.0f} s{more}")
             time.sleep(poll)
