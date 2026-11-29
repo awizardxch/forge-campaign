@@ -121,6 +121,9 @@ class ClaimSequencer:
         # (owner, 2026-11-27: "the next batch should be triggered because of use"): the HTTP
         # route kicks a batch the moment a request is queued.
         self.batch_on_submit = batch_on_submit
+        # Coins held by requests outside this queue (flpcr.service.joint: the fleet's joint claims),
+        # so a coin never pays for two requests that could land in one bundle.
+        self.extra_taken: Optional[Callable[[], set]] = None
         self._kicking = False
         self._again = False
 
@@ -180,15 +183,19 @@ class ClaimSequencer:
         engine = svc.d.engine_at(svc.chain.peak())
         return engine if engine in svc.operators else None
 
-    def submit(self, body: dict) -> dict:
-        clvm = Clvm()
+    def taken(self) -> set:
+        """Every coin a queued request already pays with: this queue's and the fleet's joint claims'."""
+        with self.lock:
+            out = {s.coin.coin_id() for p in self.queue.values() if p.status == "queued" for s in p.spends}
+        if self.extra_taken is not None:
+            out |= set(self.extra_taken())
+        return out
+
+    def parse_claims(self, claims: list, conds: List[tuple]):
+        """Each claim of a request checked against this distributor's claimable root: (requests,
+        key claims' public keys, the leaves they sign). Shared by `submit` and the fleet's joint
+        claims (flpcr.service.joint), so both hold a claim to exactly the same checks."""
         svc = self.service
-        claims = body.get("claims") or []
-        if not claims or len(claims) > MAX_REQUEST_CLAIMS:
-            raise ValueError(f"a request carries 1 to {MAX_REQUEST_CLAIMS} claims")
-        spends, bundle_sig = _bundle(clvm, body.get("spend_bundle"))
-        combined = bundle_sig is None  # the leaves' and the fee spend's signatures in one aggregate
-        conds = self._conditions(clvm, spends)
         pks, msgs = [], []
         requests: List[ClaimRequest] = []
         seen = set()
@@ -216,13 +223,29 @@ class ClaimSequencer:
                     raise ValueError(f"no spend sends the claim message from {ph.hex()[:12]}… (mode 16)")
                 auth = ByMessage()
             requests.append(ClaimRequest(cid, ph, leaf["cumulative"], proof, auth))
+        return requests, pks, msgs
 
-        # The bundle's own signatures: every AGG_SIG its spends require, and nothing else.
+    @staticmethod
+    def bundle_signers(conds: List[tuple], network: str):
+        """The bundle's own signatures: every AGG_SIG its spends require, and nothing else."""
         req_pks, req_msgs = [], []
-        extra = ADDITIONAL_DATA[svc.network]
+        extra = ADDITIONAL_DATA[network]
         for coin_id, op, pk, msg in [(c[4], c[0], c[1], c[2]) for c in conds if c[0] in (AGG_SIG_ME, AGG_SIG_UNSAFE)]:
             req_pks.append(PublicKey.from_bytes(pk))
             req_msgs.append(msg + coin_id + extra if op == AGG_SIG_ME else msg)
+        return req_pks, req_msgs
+
+    def submit(self, body: dict) -> dict:
+        clvm = Clvm()
+        svc = self.service
+        claims = body.get("claims") or []
+        if not claims or len(claims) > MAX_REQUEST_CLAIMS:
+            raise ValueError(f"a request carries 1 to {MAX_REQUEST_CLAIMS} claims")
+        spends, bundle_sig = _bundle(clvm, body.get("spend_bundle"))
+        combined = bundle_sig is None  # the leaves' and the fee spend's signatures in one aggregate
+        conds = self._conditions(clvm, spends)
+        requests, pks, msgs = self.parse_claims(claims, conds)
+        req_pks, req_msgs = self.bundle_signers(conds, svc.network)
         claim_sig = Signature.infinity()
         if combined:
             claim_sig = Signature.from_bytes(bytes.fromhex(str(body.get("signature", "")).removeprefix("0x")))
@@ -241,8 +264,7 @@ class ClaimSequencer:
         ids = [s.coin.coin_id() for s in spends]
         if len(set(ids)) != len(ids):
             raise ValueError("a coin is spent twice in one request")
-        with self.lock:
-            taken = {s.coin.coin_id() for p in self.queue.values() if p.status == "queued" for s in p.spends}
+        taken = self.taken()
         for cid in ids:
             if cid in taken:  # one coin, one request: two would be a double spend in their batch
                 raise ValueError(f"coin {cid.hex()[:12]}… already pays for another queued request")
@@ -264,6 +286,7 @@ class ClaimSequencer:
         pending = Pending(secrets.token_hex(8), requests, Signature.aggregate([claim_sig, bundle_sig]), spends, fee)
         with self.lock:
             taken = {s.coin.coin_id() for p in self.queue.values() if p.status == "queued" for s in p.spends}
+            taken |= set(self.extra_taken()) if self.extra_taken is not None else set()
             if taken & set(ids):  # checked again under the lock: two submits may race
                 raise ValueError("a coin of this request already pays for another queued request")
             self.queue[pending.id] = pending

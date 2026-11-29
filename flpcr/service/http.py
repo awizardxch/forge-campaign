@@ -20,6 +20,9 @@
                                          posted root that is not claimable yet
     POST /api/v1/claims                  the sequencer (flpcr.service.sequencer): signed claims
     GET  /api/v1/claims/<request id>     a submitted claim's progress
+    POST /api/v1/claims/joint            (fleet) one holder's claims on several distributors, one
+                                         bundle (flpcr.service.joint)
+    GET  /api/v1/claims/joint/<id>       (fleet) a joint claim's progress
     GET  /api/v1/watch                   the watcher's last report on the pending root (FLPCR_WATCH=1)
     POST /api/v1/campaigns/quote         the create intake (flpcr.service.intake): a campaign's
                                          terms, the creator's conditions and a lease
@@ -163,6 +166,9 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
             try:
                 if fleet is not None and full == "/api/v1/fleet":
                     return self.send_json(200, {"success": True, **fleet.describe()})
+                if fleet is not None and full.startswith("/api/v1/claims/joint/"):
+                    found = fleet.joint.status_of(full.rsplit("/", 1)[1])
+                    return self.send_json(200 if found else 404, {"success": bool(found), **(found or {"error": "unknown request"})})
                 if fleet is not None and full.startswith("/api/v1/launch/terms/"):
                     asset = _hex32(full.rsplit("/", 1)[1])
                     if asset is None:
@@ -241,6 +247,10 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                     return self.send_json(200, {"success": True, **fleet.launches.quote(body)})
                 if fleet is not None and full == "/api/v1/launch/create":
                     return self.send_json(200, {"success": True, **fleet.launches.create(body)})
+                if fleet is not None and full == "/api/v1/claims/joint":
+                    if not fleet.booted:
+                        return self.send_json(503, {"success": False, "error": "booting: resyncing from chain"})
+                    return self.send_json(202, {"success": True, **fleet.joint.submit(body)})
                 found = resolve(full)
                 if found is None:
                     return self.send_json(404, {"success": False, "error": "this service hosts no such distributor"})
