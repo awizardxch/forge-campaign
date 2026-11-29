@@ -50,6 +50,7 @@ from .core import CampaignService, OperatorKey
 from .intake import CampaignIntake, RouterCoins
 from .launch import LaunchIntake
 from .lease import LEASE_SECONDS
+from .joint import JointClaims
 from .sequencer import ClaimSequencer
 
 MAX_NEW_PER_PASS = 16  # discovered launchers tried per pass: hinting coins is free, booting is not
@@ -104,6 +105,7 @@ class Fleet:
         self.pin: Optional[BuildPin] = None
         self.lock = threading.RLock()
         self.launches = LaunchIntake(self, self.lease_seconds)
+        self.joint = JointClaims(self)  # one holder's rewards from several distributors in one bundle
         self.router_coins = RouterCoins()  # one router address, many coins: one per create in a block
         self.pins = self.pins or pins_fingerprint()
 
@@ -170,6 +172,7 @@ class Fleet:
         state = self.chain.reader.coin_state(launcher_id)
         h = Hosted(launcher_id, service, None, ClaimSequencer(service, batch_on_submit=True, mempool_fill=self.mempool_fill, root_fee=self.claim_root_fee), asset=d.cfg.reward_asset,
                    launched_at=state.created_height if state is not None else 0)
+        h.sequencer.extra_taken = self.joint.taken  # a joint claim's coin pays for nothing else
         try:
             if self.pin is None:
                 raise NotPinned("no build pin")
