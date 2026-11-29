@@ -13,7 +13,7 @@ import unittest
 
 from test_intake import HAVE_CHAIN, IntakeWorld
 
-from flpcr.router import EXTRA_POSTS, RouterRules, operator_fee
+from flpcr.router import DEFAULT_MIN_OPERATOR_FEE, EXTRA_POSTS, RouterRules, operator_fee
 
 if HAVE_CHAIN:
     from chia_wallet_sdk import Clvm, Signature
@@ -35,12 +35,23 @@ def coin_spends(raw):
 
 class TestOperatorFee(unittest.TestCase):
     def test_one_post_per_every_blocks_plus_the_final_and_a_repost(self):
-        r = RouterRules(post_fee=2_000_000_000)
+        r = RouterRules(post_fee=2_000_000_000, min_operator_fee=0)
         self.assertEqual(operator_fee(r, 180, 180), 2_000_000_000 * (1 + EXTRA_POSTS))
         self.assertEqual(operator_fee(r, 181, 180), 2_000_000_000 * (2 + EXTRA_POSTS))
         self.assertEqual(operator_fee(r, 7 * 4608, 180), 2_000_000_000 * (180 + EXTRA_POSTS))  # 7 days: 0.364 XCH
-        self.assertEqual(operator_fee(RouterRules(post_fee=0), 4608, 180), 0)
+        self.assertEqual(operator_fee(RouterRules(post_fee=0, min_operator_fee=0), 4608, 180), 0)
         self.assertEqual(RouterRules.permissive().post_fee, 0)
+
+    def test_every_create_pays_the_operator_at_least_the_minimum(self):
+        """Owner, 2026-11-28: at least 1 XCH to the operator, so campaigns are not spammed."""
+        self.assertEqual(DEFAULT_MIN_OPERATOR_FEE, 10**12)
+        r = RouterRules(post_fee=2_000_000_000)
+        self.assertEqual(operator_fee(r, 40, 180), 10**12, "a short campaign pays the floor")
+        self.assertEqual(operator_fee(RouterRules(post_fee=0), 40, 180), 10**12, "even with no post fee")
+        big = RouterRules(post_fee=2_000_000_000, min_operator_fee=10**9)
+        self.assertEqual(operator_fee(big, 7 * 4608, 180), 2_000_000_000 * (180 + EXTRA_POSTS), "posts above the floor")
+        self.assertEqual(operator_fee(r, 0, 180), 0, "no length, nothing to prepay")
+        self.assertEqual(RouterRules.permissive().min_operator_fee, 0)
 
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
@@ -83,6 +94,18 @@ class TestOperatorPrepay(unittest.TestCase):
         self.assertEqual(got, want, "the operator's address received the prepaid posts")
         self.assertEqual(x.svc.d.reserve_coin.amount, 970_000, "the deposit is the campaign's, not the posts'")
         del before
+
+    def test_the_minimum_is_quoted_named_in_the_terms_and_enforced(self):
+        x = self.x
+        x.intake.rules = RouterRules.permissive(post_fee=1_000_000, min_operator_fee=50_000_000)
+        q = x.intake.quote(x.request())  # 40 blocks: 6 posts = 6,000,000, under the floor
+        self.assertEqual(q["operator_fee"], 50_000_000)
+        self.assertEqual(q["conditions"]["operator_payment"]["amount"], 50_000_000)
+        self.assertEqual(x.intake.terms()["min_operator_fee"], 50_000_000)
+        with self.assertRaisesRegex(ValueError, "pay the operator 6,000,000 mojos"):
+            x.intake.create({"quote": q["quote"], "spend_bundle": self.bundle(q, 6_000_000)})
+        out = x.intake.create({"quote": q["quote"], "spend_bundle": self.bundle(q, 50_000_000)})
+        self.assertEqual(out["status"], "created")
 
     def test_a_create_prepays_at_its_own_interval_when_roots_post_more_often(self):
         """Owner, 2026-11-28: roots go hourly while creators prepay the slower cadence; claims pay

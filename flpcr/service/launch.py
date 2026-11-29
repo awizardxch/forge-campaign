@@ -108,8 +108,9 @@ class LaunchIntake:
         state = reader.coin_state(seed_id)
         if state is None or state.spent_height is not None:
             raise ValueError("seed_coin is not an unspent coin on chain")
-        if state.coin.puzzle_hash != cat_puzzle_hash(asset, creator):
-            raise ValueError("seed_coin is not a coin of the reward CAT at the creator's address")
+        # The seed may sit at any of the creator's addresses (owner, 2026-11-28: a Sage wallet holds
+        # its CAT and its XCH at different derivations). Its own signature spends it, and the
+        # creator's consent comes from the funding coin, so only its asset is checked here.
         parent = reader.coin_state(state.coin.parent_coin_info)
         parent_spend = reader.coin_spend(state.coin.parent_coin_info)
         if parent is None or parent_spend is None:
@@ -117,8 +118,10 @@ class LaunchIntake:
         puzzle = clvm.deserialize(parent_spend.puzzle_reveal).puzzle()
         cats = puzzle.parse_child_cats(parent.coin, clvm.deserialize(parent_spend.solution)) or []
         match = [c for c in cats if c.coin.coin_id() == seed_id]
-        if not match:
-            raise ValueError("seed_coin is not a CAT child of its parent's spend")
+        if not match or match[0].info.asset_id != asset:
+            raise ValueError("seed_coin is not a coin of the reward CAT")
+        if state.coin.puzzle_hash != cat_puzzle_hash(asset, match[0].info.p2_puzzle_hash):
+            raise ValueError("seed_coin is not a coin of the reward CAT")
         return match[0]
 
     # --- quote ----------------------------------------------------------------------------

@@ -104,6 +104,14 @@ class TestTestnetPostFee(unittest.TestCase):
         with self.assertRaises(ValueError):
             rules_from_env("", "-1")
 
+    def test_flpcr_min_operator_fee_sets_the_floor(self):
+        from flpcr.service.main import rules_from_env
+        self.assertEqual(rules_from_env("").min_operator_fee, 10**12)
+        self.assertEqual(rules_from_env("", "", "10000000").min_operator_fee, 10_000_000)
+        self.assertEqual(rules_from_env('{"min_operator_fee": 7}', "", "").min_operator_fee, 7)
+        with self.assertRaises(ValueError):
+            rules_from_env("", "", "-1")
+
     def test_the_testnet_host_sets_it(self):
         import pathlib
         compose = pathlib.Path(__file__).resolve().parents[2] / "chia-cfmm" / "deploy" / "hetzner" / "compose.yaml"

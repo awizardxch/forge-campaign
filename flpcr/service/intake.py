@@ -382,6 +382,7 @@ class CampaignIntake:
                "max_start_lead": self.rules.max_start_lead,
                "max_live_per_creator": self.rules.max_live_per_creator,
                "router_ready": self.router_sk is not None, "post_fee": self.rules.post_fee,
+               "min_operator_fee": self.rules.min_operator_fee,
                # `every`: the interval a create prepays roots at (the page's operatorFeeFor);
                # `root_every`: how often roots actually post.
                "every": self.prepay_interval(),
