@@ -19,6 +19,11 @@ Environment (the host's service variables):
                          with the build pin's hint on chain) that passes the build pin; 0: off
     FLPCR_DISCOVER_EVERY loop passes between discovery passes (default 5)
     FLPCR_NODE_URL       full node or coinset RPC (default: coinset for the network)
+    FLPCR_NODE_FAILOVER_URLS  more nodes of the same network, comma-separated https URLs, asked
+                         in order when the node does not answer, and sent every push it takes
+                         (flpcr.nodes; owner, 2026-11-29: coinset answered 503 for 15 minutes)
+    COINSET_API_KEY      coinset's key (Authorization: Bearer cs_<key_id>_<secret>), sent to
+                         coinset hosts only; dropped, said once, if coinset refuses it
     FLPCR_FORGE_API      Forge router for pool -> LP asset ids, and for each CAT reward's terms
                          (/api/campaign-assets: the operator's switch and minimum, the Forge price
                          the $1 floor is set from) (default: the network's router)
@@ -104,6 +109,7 @@ from .core import OperatorKey
 from .fleet import Fleet
 from .keys import from_env as keys_from_env
 from .http import serve
+from ..nodes import NodeSet
 from .intake import forge_mempool_fill, cached, forge_cat_policies, forge_pool_infos, router_create_gate
 from ..registry import Registry
 from ..router import RouterRules
@@ -193,7 +199,7 @@ def main() -> int:
         print("set FLPCR_NETWORK (testnet11|mainnet), and FLPCR_LAUNCHER (64 hex) or the template "
               "mode's FLPCR_GUARDIAN_ADDRESS", file=sys.stderr)
         return 2
-    node = env.get("FLPCR_NODE_URL", "").strip() or NODES[network]
+    node = NodeSet.from_env(env, env.get("FLPCR_NODE_URL", "").strip() or NODES[network])
     api = env.get("FLPCR_FORGE_API", "").strip() or ROUTERS[network]
     try:
         ring = keys_from_env(env, network)
@@ -248,7 +254,7 @@ def main() -> int:
     server = serve(None, port, None, None, watcher, fleet=fleet)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     where = f"primary distributor {launcher[:12]}…" if launcher else f"template mode (hint {template.hint.hex()[:12]}…)"
-    print(f"flpcr-service: {network} {where}, node {node}, port {port}, "
+    print(f"flpcr-service: {network} {where}, node {node.describe()}, port {port}, "
           f"operator {'set (' + operator.puzzle_hash.hex()[:12] + '…)' if operator else 'not set: reads and claims only'}, "
           f"router key {'set' if router_sk else 'not set: quotes only'}, discovery {'on' if fleet.discover else 'off'}",
           flush=True)

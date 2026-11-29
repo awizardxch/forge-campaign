@@ -15,15 +15,13 @@ singleton: one coin-record lookup, never cached for an unspent coin.
 
 from __future__ import annotations
 
-import json
-import time
 import urllib.error
-import urllib.request
 from typing import List, Optional, Sequence
 
 from chia_wallet_sdk import Coin, CoinSpend, Signature, SpendBundle
 
 from ..chain.node_reader import NodeReader
+from ..nodes import as_nodes
 
 
 def bundle_json(spends: Sequence[CoinSpend], signature: Signature) -> dict:
@@ -56,27 +54,16 @@ def push_refusal(error: str) -> PushRefused:
 
 
 class NodeChain:
-    def __init__(self, url: str):
-        self.url = url.rstrip("/")
+    def __init__(self, node):
+        """`node`: a node URL, or a flpcr.nodes.NodeSet (fallback nodes and coinset's key)."""
+        self.nodes = as_nodes(node)
+        self.url = self.nodes.primary
         self.reader = NodeReader(self.rpc)
 
     def rpc(self, endpoint: str, body: dict, attempts: int = 3) -> dict:
-        req = urllib.request.Request(f"{self.url}/{endpoint}", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json", "User-Agent": "flpcr-service/1.0"},
-                                     method="POST")
-        tries = 1 if endpoint == "push_tx" else attempts
-        for attempt in range(tries):
-            try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    out = json.loads(resp.read().decode())
-                if not out.get("success", True) and endpoint != "push_tx":
-                    raise RuntimeError(f"{endpoint}: {out.get('error')}")
-                return out
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
-                if attempt + 1 >= tries:
-                    raise
-                time.sleep(5 * (attempt + 1))
-        raise RuntimeError("unreachable")
+        if endpoint == "push_tx":  # once, through every node (flpcr.nodes.NodeSet.push)
+            return self.nodes.push(endpoint, body)
+        return self.nodes.rpc(attempts)(endpoint, body)
 
     def peak(self) -> int:
         block = self.rpc("get_blockchain_state", {})["blockchain_state"]["peak"]

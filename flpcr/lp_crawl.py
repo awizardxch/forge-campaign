@@ -18,8 +18,6 @@ later `update` only reads coins created or spent since.
 
 from __future__ import annotations
 
-import json
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
@@ -38,17 +36,10 @@ CUSTODY = frozenset({LP_MINT_INNER_HASH, LP_MELT_INNER_HASH, OFFER_MOD_HASH, BUR
 Rpc = Callable[[str, dict], dict]
 
 
-def node_rpc(url: str) -> Rpc:
-    def call(endpoint: str, body: dict) -> dict:
-        req = urllib.request.Request(f"{url.rstrip('/')}/{endpoint}", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json", "User-Agent": "flpcr-crawl/1.0"},
-                                     method="POST")
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            out = json.loads(resp.read().decode())
-        if not out.get("success", True):
-            raise RuntimeError(f"{endpoint}: {out.get('error')}")
-        return out
-    return call
+def node_rpc(url) -> Rpc:
+    """Reads over `url`: a bare node URL, or a flpcr.nodes.NodeSet (its fallbacks and coinset key)."""
+    from .nodes import as_nodes
+    return as_nodes(url).rpc()
 
 
 def _hex(value: str) -> bytes:
