@@ -336,6 +336,10 @@ class Fleet:
                 posted = svc.operator_step()
                 if posted:
                     log(f"{key[:12]}…: posted root {posted['root_id']} [{posted['start']}, {posted['end']}) fee {posted['fee']:,}")
+                try:  # the live view between roots; a failure here never stops roots or claims
+                    svc.refresh_preview()
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
                 paid = h.sequencer.run_batch()
                 if paid:
                     log(f"{key[:12]}…: claims {paid}")

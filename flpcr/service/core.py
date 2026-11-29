@@ -55,7 +55,7 @@ from ..chain.driver import HEIGHT_WINDOW, Distributor, Puzzles
 from ..chain.resync import Resynced, resync
 from ..chain.signer import KeySigner
 from ..chain.values import to_bytes, to_int, to_list
-from ..engine import EngineState, Root, run_epoch
+from ..engine import EngineState, Root, preview_accrued, run_epoch
 from ..manifest import manifest_hash, publish_manifest, root_to_json
 from ..merkle import claim_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
@@ -221,6 +221,10 @@ class CampaignService:
         self.manifests_dir = pathlib.Path(manifests_dir) if manifests_dir else None  # <hash>.json per posted root
         self.registry = registry  # flpcr.registry.Registry for this network, or None
         self._holder_index: Dict[int, tuple] = {}  # id(root) -> (root, holder -> its leaves)
+        # The live view between roots (refresh_preview): every holder's accrual through a recent
+        # settled height, never posted. {"through", "base", "by": {(campaign, holder): mojos}}.
+        self._preview: Optional[dict] = None
+        self._preview_lock = threading.Lock()  # one computation at a time
 
     @property
     def reclaims(self):
@@ -530,7 +534,86 @@ class CampaignService:
                 "proofs_through_root": max(self.s.roots, default=0), "proof_gap": self.s.mismatch,
                 "operator": (self.operators.get(d.engine_at(h)) or self.operator).puzzle_hash.hex() if self.operator else None,
                 "roots": "on-demand" if self.on_demand else "scheduled", "root_requested": self.root_requested,
+                "schedule": self._schedule(h),
+                "accrued_through": self._preview["through"] if self._preview else None,
             }
+
+    def _schedule(self, h: int) -> Optional[dict]:
+        """When the next root goes up and when what it posts becomes claimable (owner, 2026-11-28:
+        "add the next root time to the page"), by the same rule as `due`. Heights; a page turns
+        them into times. None with nothing to post. Call under `lock`."""
+        st = self.d.chain_state
+        live = [c for c in st.campaigns if c.id in self.s.campaigns]
+        if not live:
+            return None
+        last_end = self.s.engine.height if self.s.engine.height is not None else min(c.start for c in live)
+        final = max(c.end for c in live)
+        if last_end >= final:
+            return None  # every campaign's final root is up
+        # A root covering through `end` is due once `end` has settled (root_margin behind the tip).
+        if self.on_demand and not self.root_requested:
+            end = final  # only the final root is certain; a holder's request brings one sooner
+        else:
+            end = min(last_end + self.every, final)
+        posts_at = max(end + self.root_margin, min(c.start for c in live) + self.root_margin + 1)
+        if st.pending is not None and st.dispute is None:
+            posts_at = max(posts_at, st.pending.activates_at)  # a root in its window holds the next
+        posts_at = max(posts_at, h)  # overdue: the operator's next pass (about a minute)
+        return {"every": self.every, "root_margin": self.root_margin, "last_end": last_end,
+                "next_root_at": posts_at, "next_end": end,
+                # The leaf's activation counts from its own height, which may trail by HEIGHT_WINDOW.
+                "claimable_from": posts_at + HEIGHT_WINDOW + self.d.cfg.dispute_blocks,
+                "dispute_blocks": self.d.cfg.dispute_blocks, "on_demand": self.on_demand}
+
+    PREVIEW_EVERY = 10  # blocks (~3 min) between live previews
+
+    def refresh_preview(self, h: Optional[int] = None, force: bool = False) -> bool:
+        """Recompute the live view if it is `PREVIEW_EVERY` blocks old or a root has gone up since.
+        Run by the fleet's loop, never by a read: accrual reads the chain's LP history, which can
+        take a while, and a read answers from the last preview meanwhile. Returns whether it ran."""
+        if h is None:
+            h = self.chain.peak()
+        with self.lock:
+            if self.s is None or self.s.mismatch:
+                return False
+            engine = self.s.engine
+            live = [self.s.campaigns[c.id] for c in self.d.chain_state.campaigns if c.id in self.s.campaigns]
+        settled = h - self.root_margin
+        prev = self._preview
+        if not force and prev is not None and prev["base"] == engine.height and settled - prev["through"] < self.PREVIEW_EVERY:
+            return False
+        if not self._preview_lock.acquire(blocking=False):
+            return False
+        try:
+            if not live:
+                self._preview = None
+                return True
+            end = min(settled, max(c.end for c in live))
+            accrued = preview_accrued(engine, live, self.source_for(live), end)
+            by: Dict[bytes, List[Tuple[bytes, int]]] = {}  # holder -> [(campaign, mojos)]: one lookup a read
+            for cid, holders in accrued.items():
+                for ph, x in holders.items():
+                    if int(x) > 0:  # int() floors, as a root's leaf does
+                        by.setdefault(ph, []).append((cid, int(x)))
+            self._preview = {"through": max(end, engine.height or 0), "base": engine.height, "by": by}
+            return True
+        finally:
+            self._preview_lock.release()
+
+    def _accrued_for(self, puzzle_hash: bytes) -> list:
+        """The holder's accrual through the live preview, per campaign: everything earned so far
+        (`accrued`, the cumulative a root through that height would hold) and what of it is not
+        claimed yet (`unclaimed`). An estimate until a root posts it. Call under `lock`."""
+        prev = self._preview
+        if prev is None:
+            return []
+        out = []
+        for cid, amount in prev["by"].get(puzzle_hash, []):
+            slot = self.d.claims.get(self.d.claim_key(cid, puzzle_hash))
+            claimed = slot.claimed if slot else 0
+            out.append({"campaign": cid.hex(), "accrued": amount, "unclaimed": max(amount - claimed, 0),
+                        "through": prev["through"]})
+        return out
 
     def distributors(self) -> dict:
         """The registry as loaded at start, and whether this distributor is in it. An index:
@@ -556,11 +639,13 @@ class CampaignService:
             d = self.d
             st = d.chain_state
             active = st.pending if st.pending and h >= st.pending.activates_at and st.dispute is None else st.active
+            accrued = self._accrued_for(puzzle_hash)
             if active is None:
-                return {"root_id": None, "claims": [], "pending": self._pending_for(puzzle_hash, None, None)}
+                return {"root_id": None, "claims": [], "pending": self._pending_for(puzzle_hash, None, None),
+                        "accrued": accrued}
             root = self.s.roots.get(active.root_id)
             if root is None:
-                return {"root_id": active.root_id, "claims": [], "pending": [],
+                return {"root_id": active.root_id, "claims": [], "pending": [], "accrued": accrued,
                         "note": self.s.mismatch or "no proofs for this root"}
             out = []
             for cl in self._leaves_of(root, puzzle_hash):
@@ -572,7 +657,8 @@ class CampaignService:
                             "leaf": claim_leaf(d.launcher_id, cl.campaign_id, puzzle_hash, cl.cumulative).hex(),
                             "proof": [cl.proof[0], [x.hex() for x in cl.proof[1]]],
                             "excluded": [x.hex() for x in d.excluded.get(cl.campaign_id, [])]})
-            return {"root_id": active.root_id, "claims": out, "pending": self._pending_for(puzzle_hash, active, root)}
+            return {"root_id": active.root_id, "claims": out, "pending": self._pending_for(puzzle_hash, active, root),
+                    "accrued": accrued}
 
     MAX_CLAIMABLE_BATCH = 6000  # a wallet scan's addresses (forge-ui's MAX_PAYER_KEYS)
 
@@ -587,9 +673,12 @@ class CampaignService:
             for ph in dict.fromkeys(puzzle_hashes):  # once each, in order
                 one = self.claimable(ph, h)
                 root_id = one.get("root_id", root_id)
-                if any(c["claimable"] > 0 for c in one["claims"]) or one.get("pending"):
+                # Or anything earned since the last root (the live view): a holder sees it grow.
+                if (any(c["claimable"] > 0 for c in one["claims"]) or one.get("pending")
+                        or any(a["unclaimed"] > 0 for a in one.get("accrued", []))):
                     holders.append({"puzzle_hash": ph.hex(), **{k: v for k, v in one.items() if k != "root_id"}})
-        return {"root_id": root_id, "holders": holders}
+            through = self._preview["through"] if self._preview else None
+        return {"root_id": root_id, "holders": holders, "accrued_through": through}
 
     def _leaves_of(self, root: Root, puzzle_hash: bytes) -> list:
         """A root's leaves for one holder, from an index built once per root: a whole-wallet
