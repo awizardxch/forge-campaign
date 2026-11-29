@@ -441,7 +441,7 @@ class TestFirstUseLaunch(unittest.TestCase):
         self.assertIn("leaves 999,999", str(e.exception))
         self.assertIsNone(fx.fleet.canonical(ASSET_A))
 
-    def test_the_funding_and_seed_coins_must_be_the_creators(self):
+    def test_the_funding_coin_must_be_the_creators_and_the_seed_the_reward_cat(self):
         fx = self.fx
         creator, other = fx.creator(), fx.creator()
         theirs = fx.w.sim.new_coin(other.puzzle_hash, 10**10)
@@ -449,11 +449,17 @@ class TestFirstUseLaunch(unittest.TestCase):
             fx.fleet.launches.quote(fx.request(creator, ASSET_A, funding_coin=theirs.coin_id().hex()))
         self.assertIn("creator's address", str(e.exception))
         mine = fx.w.sim.new_coin(creator.puzzle_hash, 10**10)
-        their_cat = fx.give_cat(other, ASSET_A, 10**6)
+        wrong_asset = fx.give_cat(creator, ASSET_B, 10**6)
         with self.assertRaises(ValueError) as e:
             fx.fleet.launches.quote(fx.request(creator, ASSET_A, funding_coin=mine.coin_id().hex(),
-                                               seed_coin=their_cat.coin.coin_id().hex()))
-        self.assertIn("reward CAT at the creator's address", str(e.exception))
+                                               seed_coin=wrong_asset.coin.coin_id().hex()))
+        self.assertIn("not a coin of the reward CAT", str(e.exception))
+        # The seed at another address of the wallet (owner, 2026-11-28: Sage holds its CAT and its
+        # XCH at different derivations) is quoted: its own signature spends it.
+        elsewhere = fx.give_cat(other, ASSET_A, 10**6)
+        q = fx.fleet.launches.quote(fx.request(creator, ASSET_A, funding_coin=mine.coin_id().hex(),
+                                               seed_coin=elsewhere.coin.coin_id().hex()))
+        self.assertEqual(q["launch"]["seed_coin"], elsewhere.coin.coin_id().hex())
 
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")

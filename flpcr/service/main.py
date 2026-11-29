@@ -41,6 +41,8 @@ Environment (the host's service variables):
     FLPCR_POST_FEE       mojos per root post a create prepays the operator, over FLPCR_ROUTER_RULES'
                          post_fee (default 0.002 XCH). Testnet sets a token amount so test
                          campaigns stay cheap (owner, 2026-11-26); its operator pays the posts.
+    FLPCR_MIN_OPERATOR_FEE  the least mojos any create prepays the operator, however short
+                         (default 1 XCH, owner 2026-11-28, against spam campaigns).
     FLPCR_LEASE_SECONDS  how long a create quote holds the singleton (default 120)
     FLPCR_CREATE_GATE    router: a creator must pass the Forge router's creation gate (the approved
                          wallets and NFT collections its Operator tab sets for pool deployment);
@@ -132,10 +134,12 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     return source_for
 
 
-def rules_from_env(text: str, post_fee: str = "") -> RouterRules:
+def rules_from_env(text: str, post_fee: str = "", min_operator_fee: str = "") -> RouterRules:
     raw = json.loads(text) if text.strip() else {}
-    if post_fee.strip():  # FLPCR_POST_FEE: the one rule an env line sets on its own
+    if post_fee.strip():  # FLPCR_POST_FEE and FLPCR_MIN_OPERATOR_FEE: rules an env line sets on its own
         raw["post_fee"] = int(post_fee)
+    if min_operator_fee.strip():
+        raw["min_operator_fee"] = int(min_operator_fee)
     per_asset = lambda m: {bytes.fromhex(k.removeprefix("0x")): int(v) for k, v in (m or {}).items()}  # noqa: E731
     given = {}  # only what the owner set; everything else keeps its default
     if "min_amount" in raw:
@@ -156,6 +160,10 @@ def rules_from_env(text: str, post_fee: str = "") -> RouterRules:
         given["post_fee"] = int(raw["post_fee"])
         if given["post_fee"] < 0:
             raise ValueError("post_fee cannot be negative")
+    if "min_operator_fee" in raw:
+        given["min_operator_fee"] = int(raw["min_operator_fee"])
+        if given["min_operator_fee"] < 0:
+            raise ValueError("min_operator_fee cannot be negative")
     return RouterRules(**given)
 
 
@@ -216,7 +224,8 @@ def main() -> int:
             return 2
     fleet = Fleet(chain, network, bytes.fromhex(launcher) if launcher else None, source_for, operator=operator,
                   operators=operators, router_sk=router_sk, template=template,
-                  rules=rules_from_env(env.get("FLPCR_ROUTER_RULES", ""), env.get("FLPCR_POST_FEE", "")), pools=cached(lambda: forge_pool_infos(api)),
+                  rules=rules_from_env(env.get("FLPCR_ROUTER_RULES", ""), env.get("FLPCR_POST_FEE", ""),
+                                       env.get("FLPCR_MIN_OPERATOR_FEE", "")), pools=cached(lambda: forge_pool_infos(api)),
                   cat_policies=cached(lambda: forge_cat_policies(api), 120), every=every, manifests_dir=manifests_dir,
                   mempool_fill=cached(lambda: forge_mempool_fill(api), 20),
                   on_demand=env.get("FLPCR_ROOTS", "scheduled").strip() == "on-demand",

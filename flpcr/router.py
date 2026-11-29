@@ -53,6 +53,9 @@ DEFAULT_POST_FEE = 2_000_000_000
 # Posts a campaign is charged beyond one per `every` blocks of its length: the final root, and one
 # repost after a veto or an upheld dispute.
 EXTRA_POSTS = 2
+# The least any create pays the operator, whatever its length (owner, 2026-11-28: "the xch fee
+# should be at least 1 xch to the operator wallet so we dont get spam created campaigns").
+DEFAULT_MIN_OPERATOR_FEE = 1_000_000_000_000
 CAT_FLOOR_USD = Decimal(1)  # the smallest CAT campaign, in dollars at the CAT's Forge price (owner, 2026-11-11)
 CAT_DECIMALS = 3  # 1000 mojos to a CAT token
 
@@ -150,6 +153,8 @@ class RouterRules:
     cat_policy_required: bool = True
     # Mojos of XCH per root post the creator prepays to the operator's address (0: none).
     post_fee: int = DEFAULT_POST_FEE
+    # The least a create prepays the operator (0: only its posts), against spam campaigns.
+    min_operator_fee: int = DEFAULT_MIN_OPERATOR_FEE
 
     def __post_init__(self) -> None:
         if self.min_fee_window < MIN_FEE_WINDOW:
@@ -160,7 +165,7 @@ class RouterRules:
         """No amount floor, every kind, the puzzle's own claim window and start bounds: for
         tests and probes. Never a service's rules."""
         base = dict(min_amount={}, kinds=frozenset(Kind), min_claim_window=0, max_claim_window=10**12, max_start_lead=10**12,
-                    cat_policy_required=False, post_fee=0)
+                    cat_policy_required=False, post_fee=0, min_operator_fee=0)
         base.update(kw)
         return cls(**base)
 
@@ -212,7 +217,9 @@ def check_campaign(campaign: Campaign, registry: ForgeRegistry, rules: RouterRul
 
 def operator_fee(rules: "RouterRules", length: int, every: int) -> int:
     """What a campaign of `length` blocks prepays the operator for its roots: one post per `every`
-    blocks (rounded up), plus the final root and one repost (EXTRA_POSTS), at `rules.post_fee` each."""
-    if rules.post_fee <= 0 or length <= 0:
+    blocks (rounded up), plus the final root and one repost (EXTRA_POSTS), at `rules.post_fee` each;
+    never under `rules.min_operator_fee`."""
+    if length <= 0:
         return 0
-    return rules.post_fee * (-(-length // max(1, every)) + EXTRA_POSTS)
+    posts = rules.post_fee * (-(-length // max(1, every)) + EXTRA_POSTS) if rules.post_fee > 0 else 0
+    return max(posts, rules.min_operator_fee)
