@@ -95,6 +95,8 @@ class Fleet:
     mempool_fill: Optional[Callable] = None  # () -> the mempool's fill 0..1 (intake.forge_mempool_fill), or None
     on_demand: bool = False  # roots when a holder asks and when a campaign ends, not on a clock
     root_margin: int = 0  # a root ends this many blocks behind the tip (main: FLPCR_ROOT_MARGIN, 32)
+    prepay_every: Optional[int] = None  # blocks per root a create prepays (main: FLPCR_PREPAY_EVERY); None: `every`
+    claim_root_fee: int = 0  # mojos each claim request pays the operator toward roots (FLPCR_CLAIM_ROOT_FEE)
 
     def __post_init__(self) -> None:
         self.hosted: Dict[bytes, Hosted] = {}
@@ -142,6 +144,7 @@ class Fleet:
                                 lease_seconds=self.lease_seconds, cat_policies=self.cat_policies,
                                 create_gate=self.create_gate)
         intake.every_default = self.every
+        intake.prepay_every = self.prepay_every
         return intake.terms(asset)
 
     # --- hosting --------------------------------------------------------------------------
@@ -157,7 +160,7 @@ class Fleet:
     def _host(self, launcher_id: bytes, service: CampaignService) -> Hosted:
         d = service.d
         state = self.chain.reader.coin_state(launcher_id)
-        h = Hosted(launcher_id, service, None, ClaimSequencer(service, batch_on_submit=True, mempool_fill=self.mempool_fill), asset=d.cfg.reward_asset,
+        h = Hosted(launcher_id, service, None, ClaimSequencer(service, batch_on_submit=True, mempool_fill=self.mempool_fill, root_fee=self.claim_root_fee), asset=d.cfg.reward_asset,
                    launched_at=state.created_height if state is not None else 0)
         try:
             if self.pin is None:
@@ -170,6 +173,7 @@ class Fleet:
                                   lease_seconds=self.lease_seconds, cat_policies=self.cat_policies,
                                   gate=lambda lid=launcher_id: self.gate(lid), router_coins=self.router_coins,
                                   create_gate=self.create_gate)
+        h.intake.prepay_every = self.prepay_every
         if self.watcher_factory is not None:
             h.watcher = self.watcher_factory(launcher_id)
         return h

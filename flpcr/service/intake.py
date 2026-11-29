@@ -228,6 +228,10 @@ class CampaignIntake:
         # creation gate, the one its Operator tab edits for pool deployment.
         self.create_gate = create_gate
         self.every_default = 180  # posting interval when there is no service yet (the fleet sets its own)
+        # The interval a create prepays roots at, when it is not the one roots post at (owner,
+        # 2026-11-28: roots go hourly on mainnet while creators keep prepaying the 8-hour cadence;
+        # claims pay a root fee toward the rest). None: the posting interval.
+        self.prepay_every: Optional[int] = None
         self.router_coins = router_coins or RouterCoins()
         # The fleet's word on whether this distributor takes new campaigns: None when it does, else
         # the launcher id of the reward asset's canonical distributor (flpcr.service.fleet).
@@ -334,7 +338,13 @@ class CampaignIntake:
         to the operator key the distributor answers to at `h`."""
         svc = self.service
         q.operator_ph = svc.d.engine_at(h)
-        q.operator_fee = operator_fee(self.rules, q.campaign.length, int(getattr(svc, "every", 180) or 180))
+        q.operator_fee = operator_fee(self.rules, q.campaign.length, self.prepay_interval())
+
+    def prepay_interval(self) -> int:
+        """Blocks per root a create prepays for: `prepay_every`, else the posting interval."""
+        if self.prepay_every:
+            return int(self.prepay_every)
+        return int(getattr(self.service, "every", None) or self.every_default or 180)
 
     def check_route(self, campaign: Campaign, height: Optional[int] = None) -> None:
         self.check_creator(campaign.creator)
@@ -372,7 +382,10 @@ class CampaignIntake:
                "max_start_lead": self.rules.max_start_lead,
                "max_live_per_creator": self.rules.max_live_per_creator,
                "router_ready": self.router_sk is not None, "post_fee": self.rules.post_fee,
-               "every": int(getattr(self.service, "every", None) or self.every_default),
+               # `every`: the interval a create prepays roots at (the page's operatorFeeFor);
+               # `root_every`: how often roots actually post.
+               "every": self.prepay_interval(),
+               "root_every": int(getattr(self.service, "every", None) or self.every_default),
                "create_gate": {"gated": self.create_gate is not None}}
         static = self.rules.min_amount.get(asset, 0)
         if asset == XCH:

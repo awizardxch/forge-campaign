@@ -56,11 +56,13 @@ class TestSequencer(unittest.TestCase):
     def leaf(self, ph):
         return next(x for x in self.svc.claimable(ph)["claims"] if x["campaign"] == self.c.id.hex())
 
-    def fee_bundle(self, fee, extra_spends=(), extra_sig=None):
+    def fee_bundle(self, fee, extra_spends=(), extra_sig=None, pay=None):
         clvm = Clvm()
         coin = self.w.sim.new_coin(self.funder.puzzle_hash, 10**11)
-        clvm.spend_standard_coin(coin, self.funder.pk, clvm.delegated_spend(
-            [to_program(clvm, [51, self.funder.puzzle_hash, coin.amount - fee])]))
+        conds = [[51, self.funder.puzzle_hash, coin.amount - fee - (pay[1] if pay else 0)]]
+        if pay:
+            conds.append([51, pay[0], pay[1]])
+        clvm.spend_standard_coin(coin, self.funder.pk, clvm.delegated_spend([to_program(clvm, c) for c in conds]))
         spends = list(clvm.coin_spends()) + list(extra_spends)
         sig = KeySigner([self.funder.sk], bytes.fromhex("37a90eb5185a9c4439a91ddc98bbadce7b4feba060d50116a067de66bf236615")).sign(spends)
         if extra_sig is not None:
@@ -103,6 +105,33 @@ class TestSequencer(unittest.TestCase):
         for ph, amount in owed.items():
             self.assertEqual(self.balance(ph) - before[ph], amount + change.get(ph, 0), ph.hex()[:8])
         self.assertEqual(self.leaf(self.holders[0].puzzle_hash)["claimable"], 0)
+
+    def test_a_claim_pays_the_root_fee_to_the_operator(self):
+        """Owner, 2026-11-28: "have claims deposit a small root fee on top of the network fee as a
+        contribution towards more often roots". Per request, to the operator posting the roots."""
+        root_fee = 200_000_000
+        seq = ClaimSequencer(self.svc, root_fee=root_fee)
+        terms = seq.terms()
+        op = self.svc.operator.puzzle_hash
+        self.assertEqual((terms["root_fee"], terms["root_fee_ph"]), (root_fee, op.hex()))
+        x = self.holders[0]
+        claims = lambda: [{"campaign": self.c.id.hex(), "puzzle_hash": x.puzzle_hash.hex(),  # noqa: E731
+                           "public_key": x.pk.to_bytes().hex()}]
+        sig = x.sk.sign(bytes.fromhex(self.leaf(x.puzzle_hash)["leaf"])).to_bytes().hex()
+        with self.assertRaisesRegex(ValueError, "root fee of 200,000,000 mojos"):
+            seq.submit({"claims": claims(), "signature": sig, "spend_bundle": self.fee_bundle(FEE_PER_CLAIM)})
+        with self.assertRaisesRegex(ValueError, "this one pays 199,999,999"):
+            seq.submit({"claims": claims(), "signature": sig,
+                        "spend_bundle": self.fee_bundle(FEE_PER_CLAIM, pay=(op, root_fee - 1))})
+        owed = self.leaf(x.puzzle_hash)["claimable"]
+        before, before_op = self.balance(x.puzzle_hash), self.balance(op)
+        seq.submit({"claims": claims(), "signature": sig, "spend_bundle": self.fee_bundle(FEE_PER_CLAIM, pay=(op, root_fee))})
+        out = seq.run_batch(wait=5, poll=0)
+        self.assertTrue(out["pushed"], out)
+        self.assertEqual(self.balance(x.puzzle_hash) - before, owed)
+        self.assertEqual(self.balance(op) - before_op, root_fee)
+        # No root fee asked: the sequencer's terms say so and a plain claim is taken.
+        self.assertEqual(ClaimSequencer(self.svc).terms()["root_fee"], 0)
 
     def test_one_combined_signature(self):
         """A wallet that signs the claim stand-in and the fee spend in one chip0002_signCoinSpends

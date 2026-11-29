@@ -105,8 +105,12 @@ def _bundle(clvm: Clvm, body: Optional[dict]):
 
 class ClaimSequencer:
     def __init__(self, service, fee_per_claim: int = FEE_PER_CLAIM, batch_on_submit: bool = False,
-                 mempool_fill: Optional[Callable[[], Optional[float]]] = None):
+                 mempool_fill: Optional[Callable[[], Optional[float]]] = None, root_fee: int = 0):
         self.service = service
+        # Each claim request's contribution toward the roots, paid to the operator beside the
+        # network fee (owner, 2026-11-28: "we can also have claims deposit a small root fee on top
+        # of the network fee as a contribution towards more often roots"). 0: none asked.
+        self.root_fee = max(0, int(root_fee))
         # The mempool's fill, 0..1 (the Forge router's /api/mempool), or None when unknown: unknown
         # is read as quiet, as the router does, and the node itself is the last word.
         self.mempool_fill = mempool_fill
@@ -159,9 +163,22 @@ class ClaimSequencer:
     def terms(self) -> dict:
         """What the page sizes a claim's fee from: the cost of one claim, the least a claim may pay,
         and the floor rate the sequencer holds a request to while the mempool is busy."""
+        to = self.root_fee_to()
         return {"cost_per_claim": CLAIM_COST, "min_fee_per_claim": self.fee_per_claim,
                 "busy_fee_per_cost": MIN_FEE_PER_COST, "busy_fill": BUSY_FILL, "busy": self._busy(),
-                "max_request_claims": MAX_REQUEST_CLAIMS}
+                "max_request_claims": MAX_REQUEST_CLAIMS,
+                # Per request (not per claim): a CREATE_COIN of at least this to `root_fee_ph`.
+                "root_fee": self.root_fee if to is not None else 0,
+                "root_fee_ph": to.hex() if to is not None and self.root_fee else None}
+
+    def root_fee_to(self) -> Optional[bytes]:
+        """The address a claim's root fee goes to: the operator that posts the distributor's roots
+        now. None with no operator key on this host (it posts no roots, so it asks for no fee)."""
+        svc = self.service
+        if svc.s is None or not getattr(svc, "operators", None):
+            return None
+        engine = svc.d.engine_at(svc.chain.peak())
+        return engine if engine in svc.operators else None
 
     def submit(self, body: dict) -> dict:
         clvm = Clvm()
@@ -238,6 +255,12 @@ class ClaimSequencer:
         need = self.fee_per_claim * len(requests)
         if fee < need:
             raise ValueError(f"the bundle pays a fee of {fee:,} mojos; {len(requests)} claim(s) need {need:,}")
+        to = self.root_fee_to() if self.root_fee else None
+        if to is not None:
+            paid = sum(c[2] for c in conds if c[0] == 51 and c[1] == to)
+            if paid < self.root_fee:
+                raise ValueError(f"a claim pays a root fee of {self.root_fee:,} mojos to the operator "
+                                 f"({to.hex()[:12]}…) beside the network fee; this one pays {paid:,}")
         pending = Pending(secrets.token_hex(8), requests, Signature.aggregate([claim_sig, bundle_sig]), spends, fee)
         with self.lock:
             taken = {s.coin.coin_id() for p in self.queue.values() if p.status == "queued" for s in p.spends}
