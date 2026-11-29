@@ -329,6 +329,29 @@ def committed_links(state: EngineState, links: Iterable[Link], end: int) -> List
     return [link for link in log if link.height < end]
 
 
+def preview_accrued(
+    state: EngineState,
+    campaigns: Iterable[Campaign],
+    source: Source,
+    end: int,
+) -> Dict[bytes, Dict[bytes, Fraction]]:
+    """What every holder has accrued through `end`, counted as `run_epoch` counts it, with no
+    root built and `state` untouched: the page's live view between roots (owner, 2026-11-28:
+    "on merkl i was always able to go see my rewards"). Campaign id -> holder -> amount."""
+    campaigns = [c for c in campaigns if c.distributor_id == state.distributor_id]
+    accrued = {cid: dict(v) for cid, v in state.accrued.items()}
+    if campaigns:
+        start = state.height if state.height is not None else min(c.start for c in campaigns)
+        if end > start:
+            for c in campaigns:
+                acc = accrued.setdefault(c.id, {})
+                for ph, x in accrue(c, source, start, end).items():
+                    if x:
+                        acc[ph] = acc.get(ph, Fraction(0)) + x
+    live = {c.id for c in campaigns}
+    return {cid: v for cid, v in accrued.items() if cid in live}
+
+
 def run_epoch(
     state: EngineState,
     campaigns: Iterable[Campaign],

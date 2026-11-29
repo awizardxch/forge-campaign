@@ -159,7 +159,51 @@ class TestService(unittest.TestCase):
         second = svc.s.roots[2].claim_for(self.c.id, self.alice).cumulative
         self.assertEqual(mine["pending"][0]["amount"], second - first)  # only what root 2 adds
         self.assertEqual([r["state"] for r in svc.campaign(self.c.id)["roots"]], ["active", "pending"])
-        self.assertEqual(svc.claimable(b"\x77" * 32), {"root_id": 1, "claims": [], "pending": []})
+        self.assertEqual(svc.claimable(b"\x77" * 32), {"root_id": 1, "claims": [], "pending": [], "accrued": []})
+
+    def test_the_live_view_between_roots(self):
+        """Owner, 2026-11-28: "on merkl i was always able to go see my rewards but the next claim
+        time estimate would show". Before any root, a holder's accrual through the settled tip and
+        the next root's time are read; the preview is what a root through that height would hold."""
+        w = self.w
+        svc = self.service(every=20, root_margin=2)
+        w.d = svc.d
+        self.assertTrue(svc.refresh_preview())
+        self.assertEqual(svc.claimable(self.alice)["accrued"], [], "nothing accrues before the start")
+        sched = svc.status()["schedule"]
+        self.assertEqual((sched["last_end"], sched["next_end"]), (self.c.start, self.c.start + 20))
+        self.assertEqual(sched["next_root_at"], self.c.start + 20 + 2)
+        self.assertEqual(sched["claimable_from"], sched["next_root_at"] + HEIGHT_WINDOW + svc.d.cfg.dispute_blocks)
+
+        w.advance_to(self.c.start + 12)
+        self.assertIsNone(svc.operator_step(wait=5, poll=0), "no root before `every` blocks")
+        self.assertTrue(svc.refresh_preview())
+        self.assertFalse(svc.refresh_preview(), "a fresh preview is not recomputed")
+        mine = svc.claimable(self.alice)
+        through = svc.status()["accrued_through"]
+        self.assertEqual(through, self.c.start + 10)  # the tip less the root margin
+        _, expect = run_epoch(EngineState(w.launcher_id, height=self.c.start), [self.c], self.src, through)
+        alice = expect.claim_for(self.c.id, self.alice).cumulative
+        self.assertEqual([(a["campaign"], a["accrued"], a["unclaimed"], a["through"]) for a in mine["accrued"]],
+                         [(self.c.id.hex(), alice, alice, through)])
+        self.assertEqual(mine["claims"], [], "an estimate is never a claim")
+        many = svc.claimable_many([b"\x77" * 32, self.alice])
+        self.assertEqual([h["puzzle_hash"] for h in many["holders"]], [self.alice.hex()], "a holder with only accrual is listed")
+        self.assertEqual(many["accrued_through"], through)
+
+        w.advance_to(self.c.start + 23)
+        posted = svc.operator_step(wait=5, poll=0)
+        self.assertEqual((posted["start"], posted["end"]), (self.c.start, self.c.start + 21))
+        self.assertTrue(svc.refresh_preview(), "a new root makes the preview stale at once")
+        sched = svc.status()["schedule"]
+        self.assertEqual(sched["last_end"], self.c.start + 21)
+        self.assertGreaterEqual(sched["next_root_at"], svc.status()["pending"]["activates_at"], "the pending root holds the next")
+
+        w.advance_to(self.c.end + 3)
+        svc.refresh_preview(force=True)
+        total = sum(a["accrued"] for ph in (self.alice, self.bob) for a in svc.claimable(ph)["accrued"])
+        self.assertLessEqual(total, self.c.budget)
+        self.assertGreater(total, self.c.budget * 99 // 100, "through the end, the whole budget less rounding")
 
     def test_a_wrong_key_does_not_post(self):
         w = self.w
