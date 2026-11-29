@@ -152,6 +152,7 @@ class LaunchIntake:
         intake = CampaignIntake(shim, fleet.pools, fleet.rules, router_sk=fleet.router_sk,
                                 lease_seconds=self.lease_seconds, cat_policies=fleet.cat_policies,
                                 create_gate=fleet.create_gate)
+        intake.prepay_every = getattr(fleet, "prepay_every", None)
         campaign = intake.campaign_from(body, h)
         try:
             intake.check_route(campaign, h)

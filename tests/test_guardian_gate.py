@@ -84,6 +84,16 @@ class TestOperatorPrepay(unittest.TestCase):
         self.assertEqual(x.svc.d.reserve_coin.amount, 970_000, "the deposit is the campaign's, not the posts'")
         del before
 
+    def test_a_create_prepays_at_its_own_interval_when_roots_post_more_often(self):
+        """Owner, 2026-11-28: roots go hourly while creators prepay the slower cadence; claims pay
+        a root fee toward the rest. The quote and the router terms both use the prepay interval."""
+        x = self.x
+        x.intake.prepay_every = 20  # roots every 10 (IntakeWorld), prepaid every 20
+        q = x.intake.quote(x.request())  # 40 blocks: 2 prepaid posts + 2
+        self.assertEqual(q["operator_fee"], 1_000_000 * (2 + EXTRA_POSTS))
+        terms = x.intake.terms()
+        self.assertEqual((terms["every"], terms["root_every"]), (20, 10))
+
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
 class TestCreationGate(unittest.TestCase):
