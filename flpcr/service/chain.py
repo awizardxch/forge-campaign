@@ -85,7 +85,12 @@ class NodeChain:
         return int(block["prev_transaction_block_height"])
 
     def push(self, spends: Sequence[CoinSpend], signature: Signature) -> dict:
-        verdict = self.rpc("push_tx", {"spend_bundle": bundle_json(spends, signature)})
+        try:
+            verdict = self.rpc("push_tx", {"spend_bundle": bundle_json(spends, signature)})
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            # No answer (an HTTP 503 from a busy coinset): the node's state, not the bundle's.
+            raise NodeBusy(f"the node did not answer the push ({e}); nothing is known to be spent, "
+                           "try again shortly") from e
         if not verdict.get("success"):
             raise push_refusal(str(verdict.get("error") or verdict))
         return verdict
