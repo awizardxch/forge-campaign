@@ -610,6 +610,11 @@ class TestFleetLoop(unittest.TestCase):
         fx.fleet.step(discover=False, log=lambda m: None)
         paid = sum(c.amount for c in fx.w.sim.unspent_coins(cat_puzzle_hash(ASSET_A, fx.alice.puzzle_hash), False))
         self.assertEqual(paid, leaf["claimable"])
+        # The status names where the reserve sits: the CAT reserve coin is at CAT(asset, that hash).
+        st = hosted.service.status()
+        reserve_ph = bytes.fromhex(st["reserve_puzzle_hash"])
+        held = [c for c in fx.w.sim.unspent_coins(cat_puzzle_hash(ASSET_A, reserve_ph), False)]
+        self.assertEqual(sum(c.amount for c in held), st["reserve"])
         # A fresh service, from the chain alone, hosts all three with the same canonical choices.
         cold = fx.new_fleet()
         cold.boot()
