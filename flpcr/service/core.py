@@ -527,6 +527,9 @@ class CampaignService:
             return {
                 "network": self.network, "launcher_id": self.launcher_id.hex(), "peak": h,
                 "coin": d.coin.coin_id().hex(), "reserve": d.reserve_coin.amount,
+                # Where the reserve sits (its inner puzzle hash: the address a holder list shows), so
+                # the Forge's top-holder lists can name it (owner, 2026-11-29).
+                "reserve_puzzle_hash": d.reserve_ph.hex(),
                 "reward_asset": d.cfg.reward_asset.hex(), "campaigns": camps,
                 "active": root(st.active), "pending": root(st.pending),
                 "dispute": st.dispute and {"root_id": st.dispute.root_id, "disputer": st.dispute.disputer_ph.hex()},
