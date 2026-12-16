@@ -5,6 +5,8 @@
   beside the guardian's message alone;
 * the creation gate: only the wallets the Forge router approves for deployment (or, when it is
   NFT-gated, the holders of its collections) may create, read from the router's own gate;
+  and (owner, 2026-12-15) any 🪄⚡️ Spellpower NFT holder, whose wallet proof the router checks
+  against the chain at quote and again at create;
 * every create prepays its campaign's root posts to the operator, as a pool's creator pays for
   its whole creation.
 """
@@ -20,7 +22,7 @@ if HAVE_CHAIN:
 
     from flpcr.chain.values import to_program
     from flpcr.service.chain import bundle_json
-    from flpcr.service.intake import router_create_gate
+    from flpcr.service.intake import gate_proof_of, router_create_gate
     from flpcr.service.lease import LeaseBusy
     from flpcr.service.sequencer import ClaimSequencer, Pending
 
@@ -138,11 +140,13 @@ class TestCreationGate(unittest.TestCase):
         self.assertEqual(len(calls), 1, "kept for the ttl")
         self.assertIn("/api/forge-create?probe=gate&address=xch1", calls[0])
         no, _ = self.probe(allowed=False)
-        allowed, why = router_create_gate("https://router.test", "mainnet", fetch=no)(b"\x11" * 32)
+        allowed, why = router_create_gate("https://router.test", "mainnet", fetch=no, spellpower=False)(b"\x11" * 32)
         self.assertFalse(allowed)
         self.assertIn("wallets the Forge approved", why)
         nft, _ = self.probe(allowed=False, collections=[{"id": "col1abc", "label": "aWizard"}])
-        self.assertIn("an NFT from aWizard", router_create_gate("https://r", "mainnet", fetch=nft)(b"\x11" * 32)[1])
+        self.assertIn("an NFT from aWizard", router_create_gate("https://r", "mainnet", fetch=nft, spellpower=False)(b"\x11" * 32)[1])
+        self.assertIn("Spellpower wizard NFT", router_create_gate("https://r", "mainnet", fetch=nft)(b"\x11" * 32)[1],
+                      "a non-holder is told plainly what opens creation")
         down, calls = self.probe(fail=True)
         gate = router_create_gate("https://r", "mainnet", fetch=down)
         self.assertFalse(gate(b"\x11" * 32)[0])
@@ -163,6 +167,98 @@ class TestCreationGate(unittest.TestCase):
         q = x.intake.quote(x.request())
         self.assertEqual(x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})["status"], "created")
         self.assertTrue(x.intake.terms()["create_gate"]["gated"])
+
+
+PROOF = {"message": "Forge fee proof ...", "keys": ["aa" * 48], "payers": [], "signature": "bb" * 96}
+
+
+@unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
+class TestSpellpowerCreateGate(unittest.TestCase):
+    """A creator the router's list does not admit, carrying the wallet's connect-time proof: the
+    router (api/spellpower.js campaign-gate) says whether a proven address holds a 🌱🧙‍♂️ NFT now."""
+
+    def router(self, holds):
+        """The router's two answers: the list refuses everyone; the Spellpower check follows `holds`
+        (a set of creator addresses, or an exception to raise). Records every POST."""
+        posts = []
+
+        def fetch(url):
+            return {"success": True, "gated": True, "mode": "list", "collections": [], "allowed": False}
+
+        def post(url, body):
+            posts.append((url, body))
+            if isinstance(holds, Exception):
+                raise holds
+            if body["creator"] in holds:
+                return 200, {"success": True, "allowed": True, "holder": {}}
+            return 403, {"success": False, "allowed": False,
+                         "error": "Creating LP reward campaigns needs a 🌱🧙‍♂️ Spellpower wizard NFT. The indexer lists "
+                                  "this wallet as a 🌱🧙‍♂️ holder, but the chain shows that NFT owned elsewhere."}
+        return fetch, post, posts
+
+    def test_the_gate_asks_the_router_and_never_keeps_its_answer(self):
+        from chia_wallet_sdk import Address
+        creator = b"\x11" * 32
+        address = Address(creator, "xch").encode()
+        fetch, post, posts = self.router({address})
+        gate = router_create_gate("https://router.test", "mainnet", fetch=fetch, post=post)
+        self.assertEqual(gate(creator, PROOF), (True, ""))
+        self.assertEqual(gate(creator, PROOF), (True, ""))
+        self.assertEqual(len(posts), 2, "the holder check is asked every time: an NFT can move")
+        self.assertEqual(posts[0][0], "https://router.test/api/spellpower")
+        self.assertEqual(posts[0][1], {"action": "campaign-gate", "proof": PROOF, "creator": address})
+        allowed, why = gate(creator)
+        self.assertFalse(allowed, "no proof, no holder check")
+        self.assertIn("Spellpower wizard NFT", why)
+        self.assertEqual(len(posts), 2)
+        allowed, why = router_create_gate("https://r", "mainnet", fetch=fetch, post=post)(b"\x22" * 32, PROOF)
+        self.assertFalse(allowed, "a non-holder is refused")
+        self.assertIn("Spellpower wizard NFT", why)
+        down = router_create_gate("https://r", "mainnet", fetch=fetch, post=self.router(OSError("down"))[1])
+        self.assertFalse(down(creator, PROOF)[0], "an unreadable router admits nobody")
+        off = router_create_gate("https://r", "mainnet", fetch=fetch, post=post, spellpower=False)
+        self.assertFalse(off(creator, PROOF)[0], "FLPCR_CREATE_SPELLPOWER=0: the list alone")
+        self.assertFalse(off.spellpower)
+
+    def test_an_approved_wallet_needs_no_proof_and_no_holder_check(self):
+        posts = []
+        gate = router_create_gate("https://r", "mainnet", fetch=lambda url: {"success": True, "allowed": True},
+                                  post=lambda url, body: posts.append(body) or (500, {}))
+        self.assertEqual(gate(b"\x11" * 32, PROOF), (True, gate(b"\x11" * 32)[1]))
+        self.assertEqual(posts, [])
+
+    def test_a_proof_is_shape_checked_and_optional(self):
+        self.assertIsNone(gate_proof_of({}))
+        self.assertIs(gate_proof_of({"spellpower_proof": PROOF}), PROOF)
+        for bad in ("x", {"keys": []}, {"message": "m", "keys": []}, {"message": "m", "keys": ["k"] * 601}):
+            with self.assertRaisesRegex(ValueError, "spellpower_proof"):
+                gate_proof_of({"spellpower_proof": bad})
+
+    def test_holder_creates_non_holder_is_refused_and_a_moved_nft_fails_at_create(self):
+        from chia_wallet_sdk import Address
+        x = IntakeWorld()
+        address = Address(x.creator.puzzle_hash, "txch").encode()
+        holds = {address}
+        fetch, post, posts = self.router(holds)
+        x.intake.create_gate = router_create_gate("https://r", "testnet11", fetch=fetch, post=post)
+        self.assertTrue(x.intake.terms()["create_gate"]["spellpower"])
+        # A non-holder: no proof, or a proof the router refuses.
+        with self.assertRaisesRegex(ValueError, "not routable: creating LP reward campaigns needs a 🪄⚡️ Spellpower"):
+            x.intake.quote(x.request())
+        holds.clear()
+        with self.assertRaisesRegex(ValueError, "not routable: .*owned elsewhere"):
+            x.intake.quote(x.request(spellpower_proof=PROOF))
+        # A holder: the quote and the create each ask the router.
+        holds.add(address)
+        q = x.intake.quote(x.request(spellpower_proof=PROOF))
+        self.assertEqual(len([p for p in posts if p[1]["proof"] is PROOF]), 2)
+        # The NFT moves after the quote, before the signed create arrives.
+        holds.clear()
+        with self.assertRaisesRegex(ValueError, "owned elsewhere"):
+            x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})
+        holds.add(address)
+        q = x.intake.quote(x.request(spellpower_proof=PROOF))
+        self.assertEqual(x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})["status"], "created")
 
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")

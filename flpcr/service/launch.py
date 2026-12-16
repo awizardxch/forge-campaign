@@ -55,7 +55,7 @@ from ..router import XCH, NotRoutable
 from .chain import PushRefused
 from .core import FEE_PER_COST, MIN_FEE
 from .http import puzzle_hash_of
-from .intake import H_MARGIN, MODE_CREATE, CampaignIntake, Moved, Quote, Requote, _hex
+from .intake import H_MARGIN, MODE_CREATE, CampaignIntake, Moved, Quote, Requote, _hex, gate_proof_of
 from .lease import LEASE_SECONDS, LeaseBusy, SingletonLease
 
 OP_CREATE_COIN = 51
@@ -157,12 +157,13 @@ class LaunchIntake:
                                 create_gate=fleet.create_gate)
         intake.prepay_every = getattr(fleet, "prepay_every", None)
         campaign = intake.campaign_from(body, h)
+        proof = gate_proof_of(body)
         try:
-            intake.check_route(campaign, h)
+            intake.check_route(campaign, h, proof)
         except NotRoutable as e:
             raise ValueError(f"not routable: {e}") from e
         qid = "L" + secrets.token_hex(8)
-        q = Quote(qid, campaign, h, d.coin.coin_id(), self.clock() + self.lease_seconds)
+        q = Quote(qid, campaign, h, d.coin.coin_id(), self.clock() + self.lease_seconds, gate_proof=proof)
         intake.price(q, h)
         lq = LaunchQuote(q, d, funding, seed, d.coin, intake)
         q.network_fee = self.estimate_network_fee(lq)
