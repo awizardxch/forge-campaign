@@ -49,6 +49,7 @@ import json
 import secrets
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
@@ -165,6 +166,9 @@ class Quote:
     network_fee: int = 0  # what the creator's spends must RESERVE_FEE, estimated at quote time
     operator_ph: bytes = b""  # where the creator prepays the operator's root posts
     operator_fee: int = 0  # how much (flpcr.router.operator_fee); 0: nothing to prepay
+    # The wallet's connect-time proof the quote came with (gate_proof_of): the creation gate asks
+    # the router with it again when the signed create arrives, so an NFT sold meanwhile is refused.
+    gate_proof: Optional[dict] = None
 
 
 class RouterCoins:
@@ -325,11 +329,12 @@ class CampaignIntake:
                 break
         return campaign
 
-    def check_creator(self, creator: bytes) -> None:
-        """The creation gate, if there is one: refuses a creator it does not admit."""
+    def check_creator(self, creator: bytes, proof: Optional[dict] = None) -> None:
+        """The creation gate, if there is one: refuses a creator it does not admit. `proof` is the
+        wallet's connect-time proof (gate_proof_of), which lets a 🪄⚡️ Spellpower NFT holder in."""
         if self.create_gate is None:
             return
-        allowed, why = self.create_gate(creator)
+        allowed, why = self.create_gate(creator, proof) if proof is not None else self.create_gate(creator)
         if not allowed:
             raise NotRoutable(why)
 
@@ -346,8 +351,8 @@ class CampaignIntake:
             return int(self.prepay_every)
         return int(getattr(self.service, "every", None) or self.every_default or 180)
 
-    def check_route(self, campaign: Campaign, height: Optional[int] = None) -> None:
-        self.check_creator(campaign.creator)
+    def check_route(self, campaign: Campaign, height: Optional[int] = None, proof: Optional[dict] = None) -> None:
+        self.check_creator(campaign.creator, proof)
         pools = self.pools()
         if campaign.kind == Kind.LP_HOLD:
             info = pools.get(campaign.target)
@@ -387,7 +392,9 @@ class CampaignIntake:
                # `root_every`: how often roots actually post.
                "every": self.prepay_interval(),
                "root_every": int(getattr(self.service, "every", None) or self.every_default),
-               "create_gate": {"gated": self.create_gate is not None}}
+               "create_gate": {"gated": self.create_gate is not None,
+                               # a 🪄⚡️ Spellpower NFT holder may create (router_create_gate)
+                               "spellpower": self.create_gate is not None and bool(getattr(self.create_gate, "spellpower", False))}}
         static = self.rules.min_amount.get(asset, 0)
         if asset == XCH:
             return {**out, "enabled": True, "min_amount": static, "source": "rules"}
@@ -412,15 +419,16 @@ class CampaignIntake:
             svc.follow()  # quote on the singleton as it is on chain, not as this service last moved it
             h = svc.chain.peak()
             campaign = self.campaign_from(body, h)
+            proof = gate_proof_of(body)
             try:
-                self.check_route(campaign, h)
+                self.check_route(campaign, h, proof)
             except NotRoutable as e:
                 raise ValueError(f"not routable: {e}") from e
             self._prune()
             qid = secrets.token_hex(8)
             coin_id = svc.d.coin.coin_id()
             lease = self.lease.take(qid, coin_id, self.lease_seconds)
-            q = self.quotes[qid] = Quote(qid, campaign, h, coin_id, lease.expires_at)
+            q = self.quotes[qid] = Quote(qid, campaign, h, coin_id, lease.expires_at, gate_proof=proof)
             self.price(q, h)
             q.network_fee = self.estimate_network_fee(q)
         finally:
@@ -524,8 +532,8 @@ class CampaignIntake:
         if not spends:
             raise ValueError("the spend bundle has no coin spends")
         is_cat = c.reward_asset != XCH
-        try:  # the gate may have changed since the quote
-            self.check_creator(c.creator)
+        try:  # the gate may have changed since the quote, and the NFT that opened it may have moved
+            self.check_creator(c.creator, q.gate_proof)
         except NotRoutable as e:
             raise ValueError(f"not routable: {e}") from e
         xch, cats = [], []
@@ -725,12 +733,37 @@ class CampaignIntake:
         return {**page, "status": "created"}
 
 
-def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None) -> Callable[[bytes], Tuple[bool, str]]:
+MAX_GATE_PROOF_KEYS = 600  # the router's own bound on a proof's keys (forge_fee_identity.MAX_KEYS)
+
+
+def gate_proof_of(body: dict) -> Optional[dict]:
+    """The wallet's connect-time proof a quote may carry as `spellpower_proof` (the page's fee proof:
+    its keys signed a message naming them and the wallet's payer addresses). Only its shape is
+    checked here; the router verifies it. None when absent."""
+    raw = body.get("spellpower_proof")
+    if raw in (None, ""):
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("message"), str) or not isinstance(raw.get("keys"), list):
+        raise ValueError("spellpower_proof is the wallet's connect-time proof: {message, keys, payers, signature(s)}")
+    if not raw["keys"] or len(raw["keys"]) > MAX_GATE_PROOF_KEYS:
+        raise ValueError(f"spellpower_proof names 1 to {MAX_GATE_PROOF_KEYS} keys")
+    return raw
+
+
+def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, post=None,
+                       spellpower: bool = True) -> Callable[..., Tuple[bool, str]]:
     """The Forge router's creation gate as a campaign gate (owner, 2026-11-25): the creator passes
     when the router's GET /api/forge-create?probe=gate&address=<creator> answers `allowed`, the
     same list and NFT collections its Operator tab sets for pool deployment ("open", "list" or
     "admin-only"). Answers are kept `ttl` seconds per creator. A router that cannot be read admits
-    nobody: the gate fails closed."""
+    nobody: the gate fails closed.
+
+    With `spellpower` (owner, 2026-12-15: "open up the lp reward deployments to anyone that has the
+    wizard spellpower nfts"), a creator the list does not admit passes when the quote carried the
+    wallet's connect-time proof and the router's POST /api/spellpower {action: "campaign-gate"}
+    answers `allowed`: the proof verifies, the creator address is one it signs for, and a proven
+    address holds a 🌱🧙‍♂️ NFT on chain at that moment. That answer is never kept: the quote and
+    the create each ask, so an NFT moved away in between is refused at create."""
     import time as _time
     import urllib.parse
 
@@ -747,14 +780,50 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None) ->
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.loads(r.read())
 
+    def send(url: str, body: dict) -> Tuple[int, dict]:
+        if post is not None:
+            return post(url, body)
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                     headers={"User-Agent": "flpcr-intake/1.0", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:  # the router walks the NFT on chain
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:  # a refusal answers 401/403 with its reason
+            try:
+                return e.code, json.loads(e.read())
+            except Exception:  # noqa: BLE001
+                return e.code, {}
+
     def why_not(probe: dict) -> str:
+        if spellpower:
+            return ("creating LP reward campaigns needs a 🪄⚡️ Spellpower wizard NFT (or one of the wallets "
+                    "the Forge approved); connect the wallet that holds the NFT and sign its connect proof")
         names = [c.get("label") or c.get("id") for c in probe.get("collections") or [] if c.get("id")]
         if probe.get("mode") == "list" and names:
             return ("campaign creation needs a wallet the Forge approved, or an NFT from "
                     f"{', '.join(names)}; this creator address has neither")
         return "campaign creation is limited to wallets the Forge approved, and this creator address is not one"
 
-    def gate(creator: bytes) -> Tuple[bool, str]:
+    def holder(creator: bytes, address: str, proof: dict) -> Tuple[bool, str]:
+        try:
+            status, answer = send(f"{api.rstrip('/')}/api/spellpower",
+                                  {"action": "campaign-gate", "proof": proof, "creator": address})
+        except Exception:  # noqa: BLE001 -- fail closed
+            return False, "the Forge's Spellpower check could not be read; try again shortly"
+        if status == 200 and answer.get("success") is True and answer.get("allowed") is True:
+            return True, ""
+        reason = answer.get("error") if isinstance(answer.get("error"), str) else None
+        if status in (400, 401, 403) and reason:
+            return False, reason.rstrip(".")
+        return False, "the Forge's Spellpower check could not be read; try again shortly"
+
+    def gate(creator: bytes, proof: Optional[dict] = None) -> Tuple[bool, str]:
+        verdict = listed(creator)
+        if verdict[0] or not spellpower or proof is None:
+            return verdict
+        return holder(creator, Address(creator, prefix).encode(), proof)
+
+    def listed(creator: bytes) -> Tuple[bool, str]:
         now = _time.time()
         with lock:
             hit = seen.get(creator)
@@ -771,4 +840,5 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None) ->
             seen[creator] = (now, verdict)
         return verdict
 
+    gate.spellpower = spellpower  # type: ignore[attr-defined] -- terms() says so to the page
     return gate

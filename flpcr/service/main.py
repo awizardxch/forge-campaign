@@ -53,6 +53,9 @@ Environment (the host's service variables):
                          wallets and NFT collections its Operator tab sets for pool deployment);
                          unset or off: anyone may create (owner, 2026-11-25: router while mainnet
                          is tested)
+    FLPCR_CREATE_SPELLPOWER  with FLPCR_CREATE_GATE=router, a 🪄⚡️ Spellpower NFT holder may create
+                         too, checked on chain by the router at quote and at create (default 1,
+                         owner 2026-12-15); 0: the router's list alone
     FLPCR_EVERY          blocks between roots while campaigns run (default 180, ~1 h); with
                          on-demand roots, the shortest stretch a requested root covers
     FLPCR_PREPAY_EVERY   blocks per root a create prepays the operator for (default FLPCR_EVERY).
@@ -240,7 +243,7 @@ def main() -> int:
                   claim_root_fee=int(env.get("FLPCR_CLAIM_ROOT_FEE", "0") or 0),
                   registry=Registry.load(network, env.get("FLPCR_REGISTRY_DIR", "").strip() or None),
                   configured=more, discover=env.get("FLPCR_DISCOVER", "1").strip() != "0",
-                  create_gate=router_create_gate(api, network) if env.get("FLPCR_CREATE_GATE", "").strip() == "router" else None,
+                  create_gate=router_create_gate(api, network, spellpower=env.get("FLPCR_CREATE_SPELLPOWER", "1").strip() != "0") if env.get("FLPCR_CREATE_GATE", "").strip() == "router" else None,
                   lease_seconds=float(env.get("FLPCR_LEASE_SECONDS", "120")))
     discover_every = max(1, int(env.get("FLPCR_DISCOVER_EVERY", "5")))
     watcher = sink = None
