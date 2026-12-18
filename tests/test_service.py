@@ -87,14 +87,14 @@ class TestService(unittest.TestCase):
         w.d = svc.d
         w.advance_to(self.c.start + 12)
         in_wait, release = threading.Event(), threading.Event()
-        real_wait = svc._wait
+        real_wait = svc._wait_pushed
 
-        def held_wait(coin_id, wait, poll):
+        def held_wait(spends, signature, coin_id, wait, poll, **kw):
             in_wait.set()
             release.wait(10)
-            return real_wait(coin_id, wait, poll)
+            return real_wait(spends, signature, coin_id, wait, poll, **kw)
 
-        svc._wait = held_wait
+        svc._wait_pushed = held_wait
         posted = {}
         builder = threading.Thread(target=lambda: posted.update(svc.operator_step(wait=5, poll=0) or {}))
         builder.start()

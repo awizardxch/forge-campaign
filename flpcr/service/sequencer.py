@@ -67,6 +67,11 @@ from .http import puzzle_hash_of
 # (BUSY_FILL, as the router's api/_feeFloor.js) the sequencer refuses a request under that floor.
 CLAIM_COST = 160_000_000
 MIN_FEE_PER_COST = 5  # the floor the node keeps for a full mempool
+# How long a pushed claim bundle may wait for its block, holding the distributor, before the
+# service gives it up and rebuilds from the chain (owner, 2026-12-18: "30 min timer seems way to
+# long. why not drop after 10-15 max"). A bundle that drops out of the mempool meanwhile is pushed
+# again (FlpcrService._wait_pushed), so a claim that can land does so well inside this.
+CLAIM_WAIT_SECONDS = 600
 BUSY_FILL = 0.7
 FEE_PER_CLAIM = CLAIM_COST  # the least a claim may pay: 1 mojo per cost (no free claims), 0.00016 XCH
 MAX_REQUEST_CLAIMS = 32
@@ -127,7 +132,7 @@ class ClaimSequencer:
         self._kicking = False
         self._again = False
 
-    def kick(self, wait: float = 1800, poll: float = 15) -> bool:
+    def kick(self, wait: float = CLAIM_WAIT_SECONDS, poll: float = 15) -> bool:
         """Run a batch now, on a thread of its own. One kick runs at a time per distributor; a
         request queued while it runs gets one more batch after it. Returns whether a thread was
         started. The loop's own batches still run: both take the service's write lock."""
@@ -322,7 +327,7 @@ class ClaimSequencer:
 
     # --- batching -----------------------------------------------------------------------
 
-    def run_batch(self, wait: float = 1800, poll: float = 15) -> Optional[dict]:
+    def run_batch(self, wait: float = CLAIM_WAIT_SECONDS, poll: float = 15) -> Optional[dict]:
         """Pay every queued request that fits one bundle. Returns what was pushed, or None."""
         svc = self.service
         with self.lock:
@@ -400,7 +405,10 @@ class ClaimSequencer:
                 svc.boot()  # the distributor may have moved under us; rebuild from chain
                 return {"pushed": False, "error": str(e)}
             try:
-                at = svc._wait(successor.coin_id(), wait, poll)
+                def note(text: str) -> None:
+                    for p in take:
+                        p.detail = text
+                at = svc._wait_pushed(spends, signature, successor.coin_id(), wait, poll, note=note)
             except RuntimeError as e:
                 for p in take:
                     p.detail = f"pushed but not confirmed, will retry: {e}"

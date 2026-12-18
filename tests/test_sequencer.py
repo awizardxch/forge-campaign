@@ -309,20 +309,20 @@ class TestSequencer(unittest.TestCase):
         second_req = self.key_request([b])  # built now: its leaf is read before the first lands
         first = self.seq.submit(self.key_request([a]))
         seen = {}
-        real_wait = self.svc._wait
+        real_wait = self.svc._wait_pushed
 
-        def wait_then_submit(coin_id, wait, poll):  # the first batch has read the queue: queue another
+        def wait_then_submit(spends, signature, coin_id, wait, poll, **kw):  # the first batch has read the queue: queue another
             if "second" not in seen:
                 seen["second"] = self.seq.submit(second_req)
                 seen["kicked"] = self.seq.kick(wait=5, poll=0)  # one at a time: asks for one more
-            return real_wait(coin_id, wait, poll)
+            return real_wait(spends, signature, coin_id, wait, poll, **kw)
 
-        self.svc._wait = wait_then_submit
+        self.svc._wait_pushed = wait_then_submit
         try:
             self.assertTrue(self.seq.kick(wait=5, poll=0))
             self.assertTrue(self.until(lambda: not self.seq._kicking))
         finally:
-            self.svc._wait = real_wait
+            self.svc._wait_pushed = real_wait
         self.assertFalse(seen["kicked"])
         self.assertEqual(self.seq.status_of(first["request"])["status"], "confirmed")
         self.assertEqual(self.seq.status_of(seen["second"]["request"])["status"], "confirmed",

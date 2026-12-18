@@ -87,6 +87,18 @@ class NodeChain:
         self.reader.refresh()
         return state.created_height if state is not None else None
 
+    def in_mempool(self, bundle_id: bytes) -> Optional[bool]:
+        """Whether the node's mempool holds the bundle `bundle_id` (its spend bundle hash): False
+        only when the node says it does not ("Tx 0x... not in mempool"), None when it did not answer.
+        A bundle the node took can leave its mempool unconfirmed (owner, 2026-12-18: an 11-claim
+        joint claim at 5.5 mojos/cost was gone from a full mempool of zero-fee spam within minutes)."""
+        try:
+            self.rpc("get_mempool_item_by_tx_id", {"tx_id": "0x" + bundle_id.hex()}, attempts=1)
+            return True
+        except Exception as e:  # noqa: BLE001 -- a missing item and a failed read look alike here
+            text = str(e).lower()
+            return False if ("not in mempool" in text or "not in the mempool" in text) else None
+
     def spent(self, coin_id: bytes) -> bool:
         """True once the coin is spent on chain (a fresh lookup: the reader forgets unspent coins first)."""
         self.reader.refresh()
@@ -134,6 +146,9 @@ class SimChain:
     def confirmed_at(self, coin_id: bytes) -> Optional[int]:
         state = self.sim.coin_state(coin_id)
         return state.created_height if state is not None else None
+
+    def in_mempool(self, bundle_id: bytes) -> Optional[bool]:
+        return None  # every push is a block: nothing ever waits in a mempool here
 
     def spent(self, coin_id: bytes) -> bool:
         state = self.sim.coin_state(coin_id)

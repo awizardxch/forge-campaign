@@ -80,6 +80,38 @@ class TestJointClaims(unittest.TestCase):
         for lid, q in ((self.la, self.qa), (self.lb, self.qb)):
             self.assertEqual(self.leaf(lid, q)["claimable"], 0, "each distributor took in its own batch")
 
+    def test_a_claim_waiting_for_a_distributor_says_so(self):
+        """Owner, 2026-12-18: a claim showed only "waiting for a block" for 15 minutes. One queued
+        behind another transaction on its distributor now says it is waiting its turn, then lands."""
+        import threading
+        fx = self.fx
+        out = fx.fleet.joint.submit(self.body(), run=False)
+        p = fx.fleet.joint.queue[out["request"]]
+        held = fx.fleet.get(self.lb).service.write_lock
+        taken, release = threading.Event(), threading.Event()
+
+        def hold():  # another builder's confirmation wait, on a thread of its own (the lock is re-entrant)
+            with held:
+                taken.set()
+                release.wait(10)
+        other = threading.Thread(target=hold)
+        other.start()
+        self.assertTrue(taken.wait(10))
+        done = {}
+        runner = threading.Thread(target=lambda: done.update(fx.fleet.joint.run(p)))
+        runner.start()
+        for _ in range(200):
+            if p.detail:
+                break
+            runner.join(0.01)
+        self.assertIn("waiting its turn", fx.fleet.joint.status_of(p.id)["detail"] or "")
+        self.assertEqual(fx.fleet.joint.status_of(p.id)["status"], "queued")
+        release.set()
+        other.join(10)
+        runner.join(10)
+        self.assertTrue(done.get("pushed"), done)
+        self.assertEqual(fx.fleet.joint.status_of(p.id)["status"], "confirmed")
+
     def test_every_leaf_must_be_signed(self):
         with self.assertRaisesRegex(ValueError, "does not verify over every part"):
             self.fx.fleet.joint.submit(self.body(sign=("a",)), run=False)

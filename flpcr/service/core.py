@@ -49,7 +49,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from chia_wallet_sdk import Clvm, Coin, SecretKey, standard_puzzle_hash
+from chia_wallet_sdk import Clvm, Coin, SecretKey, SpendBundle, standard_puzzle_hash
 
 from ..chain.driver import HEIGHT_WINDOW, Distributor, Puzzles
 from ..chain.resync import Resynced, resync
@@ -59,7 +59,19 @@ from ..engine import EngineState, Root, preview_accrued, run_epoch
 from ..manifest import manifest_hash, publish_manifest, root_to_json
 from ..merkle import claim_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
+from .chain import NodeBusy, PushRefused
 from .lease import SingletonLease
+
+# A pushed bundle the node no longer holds is pushed again (FlpcrService._wait_pushed): once this many
+# seconds have passed since its last push, at most MAX_REPUSH times; a coin spent elsewhere is believed
+# after SPENT_POLLS polls.
+REPUSH_SECONDS = 60
+MAX_REPUSH = 5
+SPENT_POLLS = 3
+# How long a root post may wait for its block holding `write_lock`. The fleet loop runs every
+# distributor's post and claim batch in turn, so a post that waited 30 minutes held up every claim on
+# every distributor (owner, 2026-12-18). It is posted again on the loop's next pass.
+POST_WAIT_SECONDS = 600
 
 MIN_FEE = 2_000_000_000  # 0.002 XCH: the floor the deploy scripts use
 FEE_PER_COST = 10  # mojos per unit of cost; under 5 the mempool refuses a nonzero fee
@@ -803,7 +815,7 @@ class CampaignService:
                 "claimable_from": posts_at + self.d.cfg.dispute_blocks,
                 "dispute_blocks": self.d.cfg.dispute_blocks, "every": self.every}
 
-    def operator_step(self, wait: float = 1800, poll: float = 15) -> Optional[dict]:
+    def operator_step(self, wait: float = POST_WAIT_SECONDS, poll: float = 15) -> Optional[dict]:
         """Post a root if one is due. Returns what was posted, or None."""
         if not self.operators:
             return None
@@ -836,8 +848,11 @@ class CampaignService:
                 own = self._message_spends(prepared, d.coin.coin_id(), fee, op=op)
                 spends = list(prepared.spends) + own
             successor = d.successor_coin(prepared)
-            self.chain.push(spends, self.signer.sign(own))
-            self._wait(successor.coin_id(), wait, poll)  # `write_lock` only: reads go on meanwhile
+            signature = self.signer.sign(own)
+            self.chain.push(spends, signature)
+            # `write_lock` only: reads go on meanwhile. Kept in the mempool, and given up early when
+            # it cannot land, so a stuck post does not hold the claims back for the whole wait.
+            self._wait_pushed(spends, signature, successor.coin_id(), wait, poll)
             self.root_requested = False  # this root answers every request made before it
             entry = {"step": "post_root", "root_id": root.root_id, "start": root.start, "end": root.end,
                      "time": int(time.time()), "fee": fee, "manifest_hash": mh.hex()}
@@ -884,6 +899,65 @@ class CampaignService:
         conds += [[51, op, coin.amount - fee, [op]], [52, fee]]
         clvm.spend_standard_coin(coin, key.public_key, clvm.delegated_spend([to_program(clvm, c) for c in conds]))
         return list(clvm.coin_spends())
+
+    def _wait_pushed(self, spends, signature, coin_id: bytes, wait: float, poll: float,
+                     note: Optional[Callable[[str], None]] = None, repush_every: float = REPUSH_SECONDS,
+                     max_repush: int = MAX_REPUSH) -> int:
+        """Wait for a pushed bundle's `coin_id` (the singleton's successor), keeping it in the mempool.
+
+        Owner, 2026-12-18: an 11-claim joint claim waited 15 minutes and more for a block while it
+        was in no mempool at all: the node took the push, then the bundle left a mempool full of
+        zero-fee spam, and the service waited out 30 minutes holding every distributor it spends.
+        Now, once `repush_every` seconds have passed since the last push, a bundle the node says is
+        not in its mempool is pushed again, the same signed bundle (nothing to re-sign), at most
+        `max_repush` times. The wait ends early, as a RuntimeError the caller cleans up after, when
+        the bundle is out of the mempool and a coin it spends was spent by something else, when the
+        node refuses it on a re-push, or when it has dropped out more than `max_repush` times.
+        `note` hears each re-push, for the request's status detail."""
+        bundle_id = SpendBundle(list(spends), signature).hash()
+        inputs = [s.coin.coin_id() for s in spends]
+        deadline = time.time() + wait
+        last_push = time.time()
+        repushes = 0
+        spent_seen = 0
+        last_error = None
+        in_mempool = getattr(self.chain, "in_mempool", None)
+        while True:
+            try:
+                at = self.chain.confirmed_at(coin_id)
+            except Exception as e:  # noqa: BLE001 -- a read error is not the bundle's
+                at, last_error = None, e
+            if at:
+                return at
+            if time.time() > deadline:
+                more = f" (the node's last answer: {last_error})" if last_error is not None else ""
+                raise RuntimeError(f"not confirmed within {wait:.0f} s{more}")
+            if in_mempool is not None and time.time() - last_push >= repush_every and in_mempool(bundle_id) is False:
+                try:
+                    gone = any(self.chain.spent(c) for c in inputs)
+                except Exception:  # noqa: BLE001
+                    gone = False
+                if gone:
+                    # Spent with no successor yet: our own block an indexer has not caught up with,
+                    # or another transaction. A few polls tell them apart.
+                    spent_seen += 1
+                    if spent_seen >= SPENT_POLLS:
+                        raise RuntimeError("it left the mempool and a coin it spends was spent by another transaction")
+                elif repushes >= max_repush:
+                    raise RuntimeError(f"it dropped out of the mempool {repushes + 1} times")
+                else:
+                    try:
+                        self.chain.push(spends, signature)
+                    except NodeBusy as e:
+                        last_error = e
+                    except PushRefused as e:
+                        raise RuntimeError(f"it dropped out of the mempool and the node refused it when pushed again: {e}") from e
+                    else:
+                        repushes += 1
+                        if note is not None:
+                            note(f"pushed again after it dropped out of the mempool ({repushes}); waiting for a block")
+                    last_push = time.time()
+            time.sleep(poll)
 
     def _wait(self, coin_id: bytes, wait: float, poll: float) -> int:
         # A node that fails a read (coinset answered HTTP 503 while the mempool was full, owner,
