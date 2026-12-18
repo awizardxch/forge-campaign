@@ -72,6 +72,11 @@ from .lease import SingletonLease
 REPUSH_SECONDS = 60
 MAX_REPUSH = 5
 SPENT_POLLS = 3
+# A re-push the node refuses as DOUBLE_SPEND names a coin of the bundle already spent: most often by
+# the bundle itself, in a block the reads have not indexed yet. The wait gives the successor this long
+# to appear before it calls the spend another transaction's (sooner when the reads show the coin spent
+# and still no successor).
+DOUBLE_SPEND_SETTLE_SECONDS = 180
 # How long a root post may wait for its block holding `write_lock`. The fleet loop runs every
 # distributor's post and claim batch in turn, so a post that waited 30 minutes held up every claim on
 # every distributor (owner, 2026-12-18). It is posted again on the loop's next pass.
@@ -965,7 +970,7 @@ class CampaignService:
 
     def _wait_pushed(self, spends, signature, coin_id: bytes, wait: float, poll: float,
                      note: Optional[Callable[[str], None]] = None, repush_every: float = REPUSH_SECONDS,
-                     max_repush: int = MAX_REPUSH) -> int:
+                     max_repush: int = MAX_REPUSH, settle: float = DOUBLE_SPEND_SETTLE_SECONDS) -> int:
         """Wait for a pushed bundle's `coin_id` (the singleton's successor), keeping it in the mempool.
 
         Owner, 2026-12-18: an 11-claim joint claim waited 15 minutes and more for a block while it
@@ -975,8 +980,18 @@ class CampaignService:
         not in its mempool is pushed again, the same signed bundle (nothing to re-sign), at most
         `max_repush` times. The wait ends early, as a RuntimeError the caller cleans up after, when
         the bundle is out of the mempool and a coin it spends was spent by something else, when the
-        node refuses it on a re-push, or when it has dropped out more than `max_repush` times.
-        `note` hears each re-push, for the request's status detail."""
+        node refuses it on a re-push (DOUBLE_SPEND aside, below), or when it has dropped out more than `max_repush` times.
+        `note` hears each re-push, for the request's status detail.
+
+        Owner, 2026-12-18 (flpcr-mainnet): a bundle leaves the mempool when it lands in a block, and
+        the reads can trail that block, so a confirmed bundle was pushed again and the node refused it
+        as DOUBLE_SPEND (its own coins, spent by itself). The wait raised, so a root post or claim
+        batch that landed was logged as a failure and the next pass resynced as if another builder
+        had spent the singleton. A DOUBLE_SPEND on a re-push is no longer an error by itself: the
+        wait stops pushing and watches for the successor, which only this bundle's spend creates
+        (it is the confirmation, logged as posted or paid as usual). It is another transaction's
+        spend when the reads show a coin of the bundle spent and still no successor for
+        SPENT_POLLS polls, or when no successor appears within `settle` seconds."""
         bundle_id = SpendBundle(list(spends), signature).hash()
         inputs = [s.coin.coin_id() for s in spends]
         deadline = time.time() + wait
@@ -984,22 +999,38 @@ class CampaignService:
         repushes = 0
         spent_seen = 0
         last_error = None
+        double_spend: Optional[PushRefused] = None  # the re-push's DOUBLE_SPEND refusal, once seen
+        double_spend_at = 0.0
         in_mempool = getattr(self.chain, "in_mempool", None)
+
+        def inputs_spent() -> bool:
+            try:
+                return any(self.chain.spent(c) for c in inputs)
+            except Exception:  # noqa: BLE001
+                return False
+
         while True:
             try:
                 at = self.chain.confirmed_at(coin_id)
             except Exception as e:  # noqa: BLE001 -- a read error is not the bundle's
                 at, last_error = None, e
             if at:
-                return at
+                return at  # after a DOUBLE_SPEND too: the successor is this bundle's own
             if time.time() > deadline:
                 more = f" (the node's last answer: {last_error})" if last_error is not None else ""
                 raise RuntimeError(f"not confirmed within {wait:.0f} s{more}")
-            if in_mempool is not None and time.time() - last_push >= repush_every and in_mempool(bundle_id) is False:
-                try:
-                    gone = any(self.chain.spent(c) for c in inputs)
-                except Exception:  # noqa: BLE001
-                    gone = False
+            if double_spend is not None:
+                # Nothing more to push: the node holds a coin of it spent. Its own block, or another's.
+                if inputs_spent():
+                    spent_seen += 1
+                    if spent_seen >= SPENT_POLLS:
+                        raise RuntimeError("the node refused it when pushed again and a coin it spends was spent "
+                                           f"by another transaction: {double_spend}") from double_spend
+                elif time.time() - double_spend_at >= settle:
+                    raise RuntimeError("it dropped out of the mempool and the node refused it when pushed again, "
+                                       f"with no successor within {settle:.0f} s: {double_spend}") from double_spend
+            elif in_mempool is not None and time.time() - last_push >= repush_every and in_mempool(bundle_id) is False:
+                gone = inputs_spent()
                 if gone:
                     # Spent with no successor yet: our own block an indexer has not caught up with,
                     # or another transaction. A few polls tell them apart.
@@ -1014,7 +1045,12 @@ class CampaignService:
                     except NodeBusy as e:
                         last_error = e
                     except PushRefused as e:
-                        raise RuntimeError(f"it dropped out of the mempool and the node refused it when pushed again: {e}") from e
+                        if "DOUBLE_SPEND" not in str(e):
+                            raise RuntimeError(f"it dropped out of the mempool and the node refused it when pushed again: {e}") from e
+                        double_spend, double_spend_at, last_error, spent_seen = e, time.time(), e, 0
+                        if note is not None:
+                            note("the node says its coins are spent (DOUBLE_SPEND); waiting to see whether it "
+                                 "was its own block")
                     else:
                         repushes += 1
                         if note is not None:

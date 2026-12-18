@@ -19,11 +19,13 @@ except ImportError:  # pragma: no cover
 
 
 class Node:
-    """A node for one pushed bundle: `script` says, per mempool check, whether it holds the bundle;
-    the successor confirms at `confirm_on` (that many confirmed_at calls), or never."""
+    """A node for one pushed bundle: `held` says, per mempool check, whether it holds the bundle, and
+    `then` what it says once `held` runs out; the successor confirms at `confirm_on` (that many
+    confirmed_at calls), or never. `spent` is a bool, or a callable of the node for a coin record
+    that changes over the wait."""
 
-    def __init__(self, held, confirm_on=None, refuse_repush=None, busy_repush=0, spent=False):
-        self.held, self.confirm_on = list(held), confirm_on
+    def __init__(self, held, confirm_on=None, refuse_repush=None, busy_repush=0, spent=False, then=False):
+        self.held, self.confirm_on, self.then = list(held), confirm_on, then
         self.refuse_repush, self.busy_repush, self.is_spent = refuse_repush, busy_repush, spent
         self.reads = self.pushes = self.checks = 0
 
@@ -33,10 +35,10 @@ class Node:
 
     def in_mempool(self, bundle_id):
         self.checks += 1
-        return self.held.pop(0) if self.held else False
+        return self.held.pop(0) if self.held else self.then
 
     def spent(self, coin_id):
-        return self.is_spent
+        return self.is_spent(self) if callable(self.is_spent) else self.is_spent
 
     def push(self, spends, signature):
         self.pushes += 1
@@ -76,10 +78,47 @@ class TestRepush(unittest.TestCase):
         self.assertIn("dropped out of the mempool (2)", self.notes[-1])
 
     def test_a_refusal_on_the_repush_ends_the_wait_at_once(self):
-        node = Node(held=[False], refuse_repush="DOUBLE_SPEND")
+        node = Node(held=[False], refuse_repush="ASSERT_BEFORE_HEIGHT_ABSOLUTE_FAILED")
         with self.assertRaises(RuntimeError) as e:
             self.wait(node, wait=10**6)
-        self.assertIn("refused it when pushed again: DOUBLE_SPEND", str(e.exception))
+        self.assertIn("refused it when pushed again: ASSERT_BEFORE_HEIGHT_ABSOLUTE_FAILED", str(e.exception))
+        self.assertEqual(node.pushes, 1)
+
+    # Owner, 2026-12-18 (flpcr-mainnet): root posts and claim batches confirmed, but the mempool
+    # check said "not in mempool" (it was in a block) before the reads had indexed that block, so
+    # the bundle was pushed again, the node answered DOUBLE_SPEND (its own coins, spent by itself),
+    # and the wait raised: no "posted root" or "claims" line, and the next pass resynced as if
+    # another builder had spent the singleton.
+
+    def test_double_spend_on_the_repush_from_its_own_block_is_confirmed(self):
+        # Reads lag: no coin of it reads spent, no successor yet; then the block is indexed.
+        node = Node(held=[False], confirm_on=6, refuse_repush="Failed to include transaction 56f8, error DOUBLE_SPEND")
+        self.assertEqual(self.wait(node, wait=10**6), 9_728_400)
+        self.assertEqual(node.pushes, 1)  # never pushed again after the node said its coins are spent
+        self.assertIn("its coins are spent", self.notes[-1])
+
+    def test_double_spend_with_its_coins_read_spent_and_the_successor_seen_late(self):
+        # The input reads spent a poll before the successor does: still its own block.
+        node = Node(held=[False], confirm_on=5, refuse_repush="error DOUBLE_SPEND",
+                    spent=lambda n: n.reads >= 3)
+        self.assertEqual(self.wait(node, wait=10**6), 9_728_400)
+        self.assertEqual(node.pushes, 1)
+
+    def test_double_spend_by_another_transaction_stays_an_error(self):
+        # The node says spent, the reads agree, and the successor never appears: someone else's spend.
+        node = Node(held=[False], refuse_repush="error DOUBLE_SPEND", spent=lambda n: n.pushes >= 1)
+        with self.assertRaises(RuntimeError) as e:
+            self.wait(node, wait=10**6)
+        self.assertIn("spent by another transaction", str(e.exception))
+        self.assertIn("DOUBLE_SPEND", str(e.exception))
+        self.assertEqual(node.pushes, 1)
+
+    def test_double_spend_with_nothing_indexed_gives_up_after_the_settle_window(self):
+        node = Node(held=[False], refuse_repush="error DOUBLE_SPEND")
+        with self.assertRaises(RuntimeError) as e:
+            self.wait(node, wait=10**6, settle=0.05)
+        self.assertIn("refused it when pushed again", str(e.exception))
+        self.assertIn("DOUBLE_SPEND", str(e.exception))
         self.assertEqual(node.pushes, 1)
 
     def test_a_busy_node_on_the_repush_is_asked_again(self):
@@ -107,10 +146,13 @@ class TestRepush(unittest.TestCase):
         self.assertEqual(self.wait(node, wait=10**6), 9_728_400)
 
     def test_the_deadline_still_ends_a_wait_in_the_mempool(self):
-        node = Node(held=[True] * 10**4)
+        # Held for good: a fast machine once ran through a finite list inside the deadline, and the
+        # wait ended as "dropped out" instead.
+        node = Node(held=[], then=True)
         with self.assertRaises(RuntimeError) as e:
             self.wait(node, wait=0.05)
         self.assertIn("not confirmed within", str(e.exception))
+        self.assertEqual(node.pushes, 0)
 
     def test_no_check_before_repush_every_has_passed(self):
         node = Node(held=[False] * 10, confirm_on=4)
