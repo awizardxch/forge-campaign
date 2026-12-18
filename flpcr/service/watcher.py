@@ -288,7 +288,7 @@ class Watcher:
     def __init__(self, chain, launcher_id: bytes, source_for: Callable[[Sequence[Campaign]], object],
                  network: str = "testnet11", role: str = "observer", disputer_ph: Optional[bytes] = None,
                  manifests: Optional[ManifestLookup] = None, require_manifest: bool = False,
-                 disputer_fee: int = 0, puzzles_factory=None):
+                 disputer_fee: int = 0, puzzles_factory=None, adoptions=None):
         if role not in ROLES:
             raise ValueError(f"role must be one of {ROLES}")
         if role == "disputer" and disputer_ph is None:
@@ -302,6 +302,9 @@ class Watcher:
         self.manifests = manifests
         self.require_manifest = require_manifest
         self.disputer_fee = disputer_fee  # what the disputer's coin must hold beyond the bond
+        # Earlier roots the owner named for adoption (flpcr.service.adopt): the replay carries on from
+        # their manifests, as the service does. Never the root under check.
+        self.adoptions = adoptions
         self.puzzles_factory = puzzles_factory or (lambda: Puzzles(Clvm()))
         self._got: Optional[Resynced] = None
         self._clvm: Optional[Clvm] = None
@@ -345,19 +348,50 @@ class Watcher:
             # in the totals was; one live now was too, or accrues nothing before its start.
             ids_in = {bytes.fromhex(k) for k in posted["totals"]} | live
             covered = [campaigns[c] for c in sorted(ids_in) if c in campaigns]
+            engine_before = engine
             try:
                 engine, root = run_epoch(engine, covered, self.source_for(covered), posted["end"])
             except Exception as e:  # noqa: BLE001
-                report.reasons.append(f"root {rid}: the engine could not replay it ({type(e).__name__}: {e})")
-                return None
+                adopted = self._adopt(engine_before, rid, posted, covered, report) if int(rid) < through else None
+                if adopted is None:
+                    report.reasons.append(f"root {rid}: the engine could not replay it ({type(e).__name__}: {e})")
+                    return None
+                engine, root = adopted
             if root is None:
                 report.reasons.append(f"root {rid}: the engine finds nothing claimable in [.., {posted['end']}): "
                                       "the source is missing data, or the root was made up")
                 return None
             if int(rid) < through and root.root.hex() != posted["root"]:
-                report.earlier.append({"root_id": int(rid), "posted": posted["root"], "expected": root.root.hex()})
+                adopted = self._adopt(engine_before, rid, posted, covered, report)
+                if adopted is not None:
+                    engine, root = adopted
+                else:
+                    report.earlier.append({"root_id": int(rid), "posted": posted["root"], "expected": root.root.hex()})
             expected = root
         return expected
+
+    def _adopt(self, engine: EngineState, rid: str, posted: dict, covered, report: "Report"):
+        """(engine, root) from the manifest of an earlier root the owner named for adoption, or None."""
+        from .adopt import AdoptionRefused, adopt
+        if self.adoptions is None or not self.adoptions.names(self.launcher_id, int(rid)):
+            return None
+        mh = posted.get("manifest_hash", ZERO)
+        found = self.adoptions.manifest(self.launcher_id, int(rid), mh)
+        if found is None and self.manifests is not None:
+            try:
+                found = self.manifests(int(rid), mh)
+            except Exception:  # noqa: BLE001
+                found = None
+        if found is None:
+            report.notes.append(f"root {rid} is named for adoption, but its manifest was not found")
+            return None
+        try:
+            adopted = adopt(engine, rid, posted, found, covered)
+        except AdoptionRefused as e:
+            report.notes.append(str(e))
+            return None
+        report.notes.append(f"root {rid} does not replay and is adopted from its manifest, as the owner named it")
+        return adopted
 
     # check -------------------------------------------------------------------------------
 

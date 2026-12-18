@@ -101,6 +101,7 @@ class Fleet:
     prepay_every: Optional[int] = None  # blocks per root a create prepays (main: FLPCR_PREPAY_EVERY); None: `every`
     claim_root_fee: int = 0  # mojos each claim request pays the operator toward roots (FLPCR_CLAIM_ROOT_FEE)
     boot_workers: int = BOOT_WORKERS  # distributors adopted at once (FLPCR_BOOT_WORKERS); 1: one after another
+    adoptions: object = None  # posted roots the owner named for adoption (flpcr.service.adopt; FLPCR_ADOPT_ROOTS)
 
     def __post_init__(self) -> None:
         self.hosted: Dict[bytes, Hosted] = {}
@@ -168,7 +169,7 @@ class Fleet:
         return CampaignService(self.chain, launcher_id, self.network, self.source_for, operator=self.operator,
                                operators=self.operators, every=self.every, manifests_dir=self.manifests_dir, registry=self.registry,
                                puzzles_factory=self.puzzles_factory, on_demand=self.on_demand,
-                               root_margin=self.root_margin)
+                               root_margin=self.root_margin, adoptions=self.adoptions)
 
     def _host(self, launcher_id: bytes, service: CampaignService) -> Hosted:
         d = service.d

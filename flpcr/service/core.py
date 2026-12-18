@@ -13,7 +13,10 @@ Boot needs no state file:
    is never handed a proof the chain would refuse, and the operator posts nothing
    on top of it. A later boot reuses the rebuilt roots (and the engine after each)
    while the chain still names them, and reruns the engine from the first that
-   changed.
+   changed. The one exception is a root the owner has named for adoption
+   (`flpcr.service.adopt`, FLPCR_ADOPT_ROOTS): one posted from data later found
+   incomplete, whose published manifest passes every check the chain allows; the
+   engine carries on from it, and the rebuild's disagreement is kept in `adopted`.
 
 Then:
 
@@ -59,6 +62,7 @@ from ..engine import EngineState, Root, preview_accrued, run_epoch
 from ..manifest import manifest_hash, publish_manifest, root_to_json
 from ..merkle import claim_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
+from .adopt import AdoptionRefused, Adoptions, adopt
 from .chain import NodeBusy, PushRefused
 from .lease import SingletonLease
 
@@ -187,13 +191,15 @@ class ServiceState:
     engines: Dict[int, EngineState] = field(default_factory=dict)  # the engine after each rebuilt root
     posted: Dict[int, Tuple[str, str]] = field(default_factory=dict)  # root id -> (root, manifest hash) as posted
     published: Dict[str, int] = field(default_factory=dict)  # manifest hash -> rebuilt root id
+    adopted: Dict[int, str] = field(default_factory=dict)  # root id -> why its rebuild disagreed (flpcr.service.adopt)
 
 
 class CampaignService:
     def __init__(self, chain, launcher_id: bytes, network: str, source_for: Callable[[Sequence[Campaign]], object],
                  operator: Optional[OperatorKey] = None, every: int = 180, puzzles_factory=None,
                  manifests_dir: Optional[pathlib.Path] = None, registry=None, on_demand: bool = False,
-                 root_margin: int = 0, operators: Sequence[OperatorKey] = ()):
+                 root_margin: int = 0, operators: Sequence[OperatorKey] = (),
+                 adoptions: Optional[Adoptions] = None):
         self.chain = chain
         self.launcher_id = launcher_id
         self.network = network
@@ -232,6 +238,7 @@ class CampaignService:
         self._reclaims = None  # the creator's reclaim desk (flpcr.service.reclaim), made on first use
         self.manifests_dir = pathlib.Path(manifests_dir) if manifests_dir else None  # <hash>.json per posted root
         self.registry = registry  # flpcr.registry.Registry for this network, or None
+        self.adoptions = adoptions or Adoptions()  # posted roots the owner named for adoption, if any
         self._holder_index: Dict[int, tuple] = {}  # id(root) -> (root, holder -> its leaves)
         # The live view between roots (refresh_preview): every holder's accrual through a recent
         # settled height, never posted. {"through", "base", "by": {(campaign, holder): mojos}}.
@@ -299,16 +306,29 @@ class CampaignService:
                 if (old is not None and int(rid) in prior.engines and old.root.hex() == posted["root"]
                         and (old.start, old.end) == (posted["start"], posted["end"])):
                     engine, root = prior.engines[int(rid)], old  # unchanged on chain: no rerun
+                    if int(rid) in prior.adopted:
+                        state.adopted[int(rid)] = prior.adopted[int(rid)]
                 else:
                     reuse = False  # from here on, rerun the engine
                     covered = root_campaigns(got, rid, campaigns, reclaimed)
                     try:
                         engine, root = run_epoch(state.engine, covered, source_for(covered), posted["end"])
                     except Exception as e:  # noqa: BLE001
-                        state.mismatch = f"root {rid}: the engine could not rebuild it ({type(e).__name__}: {e})"
-                        break
+                        engine, root = None, None
+                        why = f"the engine could not rebuild it ({type(e).__name__}: {e})"
+                        mismatch = f"root {rid}: {why}"
+                    else:
+                        why = root_disagrees(root, rid, posted)
+                        mismatch = (f"root {rid}: the engine's rebuild does not match the root posted on chain "
+                                    f"({why}); proofs stop at the root before it")
+                    if why:
+                        adopted = self._adopt(state, rid, posted, covered, why)
+                        if adopted is None:
+                            state.mismatch = mismatch if not state.mismatch else f"{mismatch}; {state.mismatch}"
+                            break
+                        engine, root = adopted
                 why = root_disagrees(root, rid, posted)
-                if why:
+                if why:  # never true of an adopted root (adopt checks it), nor of one reused unchanged
                     state.mismatch = (f"root {rid}: the engine's rebuild does not match the root posted on chain "
                                       f"({why}); proofs stop at the root before it")
                     break
@@ -319,6 +339,34 @@ class CampaignService:
             with self.lock:
                 self.s = state
             return state
+
+    def _adopt(self, state: ServiceState, rid: str, posted: dict, covered, why: str):
+        """(engine, root) from the published manifest of a posted root the owner named for adoption,
+        or None: not named, no manifest found, or a check failed (said in `state.mismatch`)."""
+        if not self.adoptions.names(self.launcher_id, int(rid)):
+            return None
+        # A pending root past its activation is the active one (as the leaf's prologue sees it).
+        pending = state.resynced.distributor.chain_state.pending
+        if pending is not None and pending.root_id == int(rid) and self.chain.peak() < pending.activates_at:
+            state.mismatch = (f"root {rid} is named for adoption, but it is still pending: a root in its dispute "
+                              "window is vetoed, never adopted")
+            return None
+        committed = posted.get("manifest_hash", ZERO_HASH)
+        found = self.adoptions.manifest(self.launcher_id, int(rid), committed)
+        if found is None and self.manifests_dir is not None and HASH_HEX.match(committed):
+            path = self.manifests_dir / f"{committed}.json"
+            found = json.loads(path.read_text()) if path.is_file() else None
+        if found is None:
+            state.mismatch = f"root {rid} is named for adoption, but no manifest {committed[:12]}… was found"
+            return None
+        try:
+            engine, root = adopt(state.engine, rid, posted, found, covered)
+        except AdoptionRefused as e:
+            state.mismatch = str(e)
+            return None
+        state.adopted[int(rid)] = why
+        state.log.append({"step": "adopted", "root_id": int(rid), "rebuild": why, "time": int(time.time())})
+        return engine, root
 
     def _publish(self, state: ServiceState, root: Root, committed: str = ZERO_HASH) -> str:
         """Index a rebuilt root's manifest; write its file if the chain committed it and it is not on disk."""
@@ -552,6 +600,8 @@ class CampaignService:
                 "dispute": st.dispute and {"root_id": st.dispute.root_id, "disputer": st.dispute.disputer_ph.hex()},
                 "rotation": st.rotation and {"engine_ph": st.rotation.engine_ph.hex(), "effective_at": st.rotation.effective_at},
                 "proofs_through_root": max(self.s.roots, default=0), "proof_gap": self.s.mismatch,
+                # Roots taken from their manifests, not rebuilt (flpcr.service.adopt): id -> why not.
+                "adopted_roots": {str(k): v for k, v in sorted(self.s.adopted.items())},
                 "operator": (self.operators.get(d.engine_at(h)) or self.operator).puzzle_hash.hex() if self.operator else None,
                 "roots": "on-demand" if self.on_demand else "scheduled", "root_requested": self.root_requested,
                 "schedule": self._schedule(h),
