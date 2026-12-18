@@ -95,10 +95,16 @@ def root_from_manifest(data: dict) -> Root:
                 int(links.get("count", 0)), h(links.get("sha256", EMPTY_LOG_HASH.hex())))
 
 
-def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns: Iterable) -> Tuple[EngineState, Root]:
+def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns: Iterable,
+          rebuilt: Optional[EngineState] = None) -> Tuple[EngineState, Root]:
     """The engine state after posted root `rid`, taken from its manifest; AdoptionRefused naming
     the first check the manifest fails. `state` is the engine after the root before; `campaigns`
-    the ones the rebuild covered (`core.root_campaigns`). `state` is not modified."""
+    the ones the rebuild covered (`core.root_campaigns`); `rebuilt` the engine's own state for the
+    same window (None if the rebuild raised). `state` is not modified.
+
+    What the manifest pays differs from what the engine computes; the difference is carried in
+    `owed` (`rebuilt.accrued + rebuilt.owed - adopted accrual`) and later roots settle it from new
+    emission (`engine.settle`), so holders the posted roots underpaid are made whole."""
     def refuse(why: str):
         raise AdoptionRefused(f"root {rid} cannot be adopted: {why}")
 
@@ -165,5 +171,14 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
         merged = {ph: x for ph, x in before.items() if (cid, ph) not in paid}
         merged.update({ph: Fraction(amount) for (c, ph), amount in paid.items() if c == cid})
         accrued[cid] = merged
-    engine = EngineState(state.distributor_id, root.root_id, root.end, accrued, root.link_count, root.links_hash)
+    owed = {cid: dict(v) for cid, v in (rebuilt.owed if rebuilt is not None else state.owed).items()}
+    if rebuilt is not None:
+        for cid in by_id:
+            exact, got = rebuilt.accrued.get(cid, {}), accrued.get(cid, {})
+            o = owed.setdefault(cid, {})
+            for ph in set(exact) | set(got):
+                o[ph] = o.get(ph, Fraction(0)) + exact.get(ph, Fraction(0)) - got.get(ph, Fraction(0))
+    owed = {cid: {ph: x for ph, x in v.items() if x} for cid, v in owed.items()}
+    owed = {cid: v for cid, v in owed.items() if v}
+    engine = EngineState(state.distributor_id, root.root_id, root.end, accrued, root.link_count, root.links_hash, owed)
     return engine, root

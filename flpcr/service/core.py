@@ -322,7 +322,7 @@ class CampaignService:
                         mismatch = (f"root {rid}: the engine's rebuild does not match the root posted on chain "
                                     f"({why}); proofs stop at the root before it")
                     if why:
-                        adopted = self._adopt(state, rid, posted, covered, why)
+                        adopted = self._adopt(state, rid, posted, covered, why, engine)
                         if adopted is None:
                             state.mismatch = mismatch if not state.mismatch else f"{mismatch}; {state.mismatch}"
                             break
@@ -340,7 +340,7 @@ class CampaignService:
                 self.s = state
             return state
 
-    def _adopt(self, state: ServiceState, rid: str, posted: dict, covered, why: str):
+    def _adopt(self, state: ServiceState, rid: str, posted: dict, covered, why: str, rebuilt=None):
         """(engine, root) from the published manifest of a posted root the owner named for adoption,
         or None: not named, no manifest found, or a check failed (said in `state.mismatch`)."""
         if not self.adoptions.names(self.launcher_id, int(rid)):
@@ -360,7 +360,7 @@ class CampaignService:
             state.mismatch = f"root {rid} is named for adoption, but no manifest {committed[:12]}… was found"
             return None
         try:
-            engine, root = adopt(state.engine, rid, posted, found, covered)
+            engine, root = adopt(state.engine, rid, posted, found, covered, rebuilt)
         except AdoptionRefused as e:
             state.mismatch = str(e)
             return None
@@ -602,6 +602,10 @@ class CampaignService:
                 "proofs_through_root": max(self.s.roots, default=0), "proof_gap": self.s.mismatch,
                 # Roots taken from their manifests, not rebuilt (flpcr.service.adopt): id -> why not.
                 "adopted_roots": {str(k): v for k, v in sorted(self.s.adopted.items())},
+                # What adopted roots underpaid (owed > 0) or overpaid (< 0), per campaign and holder, in
+                # mojos: later roots settle it from new emission (engine.settle).
+                "catch_up": {cid.hex(): {ph.hex(): int(x) for ph, x in sorted(v.items()) if int(x)}
+                             for cid, v in sorted(self.s.engine.owed.items())},
                 "operator": (self.operators.get(d.engine_at(h)) or self.operator).puzzle_hash.hex() if self.operator else None,
                 "roots": "on-demand" if self.on_demand else "scheduled", "root_requested": self.root_requested,
                 "schedule": self._schedule(h),

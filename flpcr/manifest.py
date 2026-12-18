@@ -79,6 +79,10 @@ def state_to_json(state: EngineState) -> dict:
         },
         "link_count": state.link_count,
         "links_hash": state.links_hash.hex(),
+        **({"owed": {
+            cid.hex(): {ph.hex(): [x.numerator, x.denominator] for ph, x in sorted(v.items())}
+            for cid, v in sorted(state.owed.items())
+        }} if state.owed else {}),
     }
 
 
@@ -94,4 +98,8 @@ def state_from_json(data: dict) -> EngineState:
         },
         link_count=data.get("link_count", 0),
         links_hash=h(data.get("links_hash", EMPTY_LOG_HASH.hex())),
+        owed={
+            h(cid): {h(ph): Fraction(n, d) for ph, (n, d) in v.items()}
+            for cid, v in data.get("owed", {}).items()
+        },
     )
