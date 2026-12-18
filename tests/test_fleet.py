@@ -20,6 +20,7 @@ import time
 import types
 import unittest
 import urllib.request
+from unittest import mock
 
 try:
     from chia_wallet_sdk import (Cat, CatInfo, CatSpend, Clvm, Coin, CoinSpend, Constants, LineageProof, SecretKey, Signature,
@@ -35,7 +36,7 @@ try:
     from flpcr.clvm import sha256tree
     from flpcr.registry import pins_fingerprint
     from flpcr.service.chain import SimChain, bundle_json
-    from flpcr.service.core import OperatorKey
+    from flpcr.service.core import CampaignService, OperatorKey
     from flpcr.service.fleet import Fleet
     from flpcr.service.http import PostLimit, serve
     from flpcr.service.intake import Moved, PoolInfo, Requote
@@ -336,6 +337,33 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(fx.fleet.canonical(XCH), fx.w.launcher_id)
         self.assertEqual(fx.fleet.gate(good), fx.w.launcher_id)
 
+
+    def test_discovered_distributors_boot_at_once(self):
+        """A restart boots the distributors it discovers `boot_workers` at a time, not one after
+        another: three boots that each wait for the other two all finish, and are all hosted."""
+        fx = self.fx
+        lids = [raw_launch(fx) for _ in range(3)]
+        meet = threading.Barrier(3, timeout=20)  # broken, and every boot fails, unless all three run at once
+        boot = CampaignService.boot
+
+        def boot_together(svc):
+            if svc.launcher_id in lids:
+                meet.wait()
+            return boot(svc)
+
+        fx.fleet.boot_workers = 3
+        with mock.patch.object(CampaignService, "boot", boot_together):
+            added = fx.fleet.discover_new()
+        self.assertEqual(sorted(added), sorted(lids))
+        self.assertTrue(all(fx.fleet.get(lid).build_pinned for lid in lids))
+        self.assertEqual(fx.fleet.rejected, {})
+
+    def test_one_worker_boots_one_after_another(self):
+        fx = self.fx
+        fx.fleet.boot_workers = 1
+        good, bad, good2 = raw_launch(fx), raw_launch(fx, router_ph=fx.w.keys.ph("router")), raw_launch(fx)
+        self.assertEqual(sorted(fx.fleet.discover_new()), sorted([good, good2]))
+        self.assertIn("wrong router", fx.fleet.rejected[bad])
 
     def test_discovery_still_finds_what_an_older_operator_launched(self):
         """After `keys new-operator` the host launches under the new key, and still finds and hosts

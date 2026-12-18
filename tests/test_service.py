@@ -57,6 +57,48 @@ class TestService(unittest.TestCase):
         self.assertEqual(svc.s.roots[1].root, r1.root)
         self.assertEqual(svc.d.snapshot(), w.d.snapshot())
 
+    def test_boot_reruns_ask_the_source_for_replay_after_the_resync(self):
+        """A source that can replay (flpcr.service.main) is asked for each rerun with the time the
+        resync finished, never as a plain source (a crawl refresh per root); the roots still match."""
+        import time
+        from unittest import mock
+
+        import flpcr.service.core as core
+
+        w = self.w
+        w.advance_to(self.c.start + 41)
+        engine, r1 = run_epoch(EngineState(w.launcher_id, height=self.c.start), [self.c], self.src, self.c.start + 20)
+        w.post(r1)
+        w.advance_to(w.d.chain_state.pending.activates_at + 1)
+        _, r2 = run_epoch(engine, [self.c], self.src, self.c.start + 40)
+        w.post(r2)
+        plain, replays, resynced = [], [], []
+
+        def source_for(cs):
+            plain.append(cs)
+            return self.src
+
+        def replay(cs, since):
+            replays.append(since)
+            return self.src
+
+        source_for.replay = replay
+        real = core.resync
+
+        def timed_resync(*a, **k):
+            out = real(*a, **k)
+            resynced.append(time.time())
+            return out
+
+        svc = CampaignService(SimChain(w.sim), w.launcher_id, "testnet11", source_for, operator=self.op, every=10)
+        with mock.patch.object(core, "resync", timed_resync):
+            svc.boot()
+        self.assertIsNone(svc.s.mismatch)
+        self.assertEqual([svc.s.roots[1].root, svc.s.roots[2].root], [r1.root, r2.root])
+        self.assertEqual(plain, [])
+        self.assertEqual(len(replays), 2)
+        self.assertTrue(all(since >= resynced[0] for since in replays))
+
     def test_operator_posts_and_holders_claim(self):
         w = self.w
         svc = self.service()
@@ -214,6 +256,47 @@ class TestService(unittest.TestCase):
         w.advance_to(self.c.start + 12)
         with self.assertRaisesRegex(RuntimeError, "not this distributor's engine"):
             svc.operator_step(wait=5, poll=0)
+
+
+@unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk missing")
+class TestLiveSourceRefresh(unittest.TestCase):
+    """The hosted service's LP source (flpcr.service.main.live_source_factory): a plain call
+    refreshes the crawl every time (a new root, the live view); a boot's reruns refresh each asset
+    once, after the resync, and not again for the rest of that boot."""
+
+    def setUp(self):
+        import pathlib
+        import tempfile
+        from unittest import mock
+
+        import flpcr.service.main as main
+
+        self.refreshed = []
+        fake = types.SimpleNamespace(lp_asset=lambda pool: LP,
+                                     refresh=lambda assets: self.refreshed.append(list(assets)))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(main.LiveLpSource, "connect", lambda *a, **k: fake):
+            self.source_for = main.live_source_factory("testnet11", "http://127.0.0.1:1", "http://127.0.0.1:1",
+                                                       pathlib.Path(tmp.name))
+        self.camps = [types.SimpleNamespace(kind=Kind.LP_HOLD, target=POOL, params=Params()),
+                      types.SimpleNamespace(kind=Kind.LP_HOLD, target=POOL, params=Params())]
+
+    def test_plain_calls_refresh_every_time(self):
+        self.source_for(self.camps)
+        self.source_for(self.camps)
+        self.assertEqual(self.refreshed, [[LP], [LP]])  # one asset, once a call
+
+    def test_a_boot_refreshes_once_and_a_later_boot_again(self):
+        import time
+
+        since = time.time()
+        for _ in range(5):  # five root reruns in one boot
+            self.source_for.replay(self.camps, since)
+        self.assertEqual(self.refreshed, [[LP]])
+        time.sleep(0.05)
+        self.source_for.replay(self.camps, time.time())  # the next boot's resync finished after that refresh
+        self.assertEqual(self.refreshed, [[LP], [LP]])
 
 
 if __name__ == "__main__":

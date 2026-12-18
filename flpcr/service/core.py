@@ -277,6 +277,11 @@ class CampaignService:
             prior = self.s
             puzzles = self.puzzles_factory()
             got = resync(self.chain.reader, puzzles, self.launcher_id)
+            # Every root rerun below was posted by now, so a source refreshed from here on covers it:
+            # a source that can tell (`source_for.replay`, flpcr.service.main) refreshes once, not per root.
+            replay = getattr(self.source_for, "replay", None)
+            fresh_from = time.time()
+            source_for = (lambda cs: replay(cs, fresh_from)) if replay is not None else self.source_for
             d = got.distributor
             campaigns = campaigns_from(got, puzzles.clvm)
             # No campaign yet: the engine has no start (None, not 0); run_epoch starts it at the
@@ -298,7 +303,7 @@ class CampaignService:
                     reuse = False  # from here on, rerun the engine
                     covered = root_campaigns(got, rid, campaigns, reclaimed)
                     try:
-                        engine, root = run_epoch(state.engine, covered, self.source_for(covered), posted["end"])
+                        engine, root = run_epoch(state.engine, covered, source_for(covered), posted["end"])
                     except Exception as e:  # noqa: BLE001
                         state.mismatch = f"root {rid}: the engine could not rebuild it ({type(e).__name__}: {e})"
                         break
