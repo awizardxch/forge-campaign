@@ -168,6 +168,21 @@ class TestSequencer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at most"):
             self.svc.claimable_many([stranger.puzzle_hash] * (self.svc.MAX_CLAIMABLE_BATCH + 1))
 
+    def test_a_holder_who_claimed_everything_is_still_listed(self):
+        """Owner, 2026-12-18: right after a claim, the 🪎 tab showed "Your claimed 0" for a holder
+        the service says claimed 896.724: `claimable_many` answered only addresses with something
+        claimable, pending or accruing, so a holder who had claimed all of it (and a distributor
+        with no live preview yet) dropped out of the page's read, and their claimed with it."""
+        x = self.holders[0]
+        owed = self.leaf(x.puzzle_hash)["claimable"]
+        self.seq.submit(self.key_request([x]))
+        self.assertTrue(self.seq.run_batch(wait=5, poll=0)["pushed"])
+        self.svc._preview = None  # nothing accruing: only the claimed amount keeps the holder listed
+        out = self.svc.claimable_many([self.w.sim.bls(0).puzzle_hash, x.puzzle_hash])
+        self.assertEqual([h["puzzle_hash"] for h in out["holders"]], [x.puzzle_hash.hex()])
+        claim = out["holders"][0]["claims"][0]
+        self.assertEqual((claim["claimable"], claim["claimed"]), (0, owed))
+
     def test_a_wallet_lookup_reads_the_node_once_and_never_under_the_lock(self):
         """Audit 2026-11-10, CS-03. `claimable` called the node for the peak under the service
         lock, once per address: a 6,000-address lookup held every read for about 15 minutes."""

@@ -743,7 +743,9 @@ class CampaignService:
 
     def claimable_many(self, puzzle_hashes: List[bytes]) -> dict:
         """`claimable` for a whole wallet in one request (the 🪎 tab asks for every address the
-        wallet scan holds): only the addresses with something claimable or pending."""
+        wallet scan holds): only the addresses with something claimable, pending or accruing, or
+        already claimed (owner, 2026-12-18: a holder who had claimed everything dropped out, and
+        the page showed "Your claimed 0" right after their claim landed)."""
         if len(puzzle_hashes) > self.MAX_CLAIMABLE_BATCH:
             raise ValueError(f"at most {self.MAX_CLAIMABLE_BATCH} addresses per request")
         holders, root_id = [], None
@@ -753,7 +755,7 @@ class CampaignService:
                 one = self.claimable(ph, h)
                 root_id = one.get("root_id", root_id)
                 # Or anything earned since the last root (the live view): a holder sees it grow.
-                if (any(c["claimable"] > 0 for c in one["claims"]) or one.get("pending")
+                if (any(c["claimable"] > 0 or c["claimed"] > 0 for c in one["claims"]) or one.get("pending")
                         or any(a["unclaimed"] > 0 for a in one.get("accrued", []))):
                     holders.append({"puzzle_hash": ph.hex(), **{k: v for k, v in one.items() if k != "root_id"}})
             through = self._preview["through"] if self._preview else None

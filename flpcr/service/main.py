@@ -132,7 +132,15 @@ NODES = {"mainnet": "https://api.coinset.org", "testnet11": "https://testnet11.a
 ROUTERS = {"mainnet": "https://api.forge.awizard.dev", "testnet11": "https://testnet-api.forge.awizard.dev"}
 
 
-def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Path):
+# A crawl refresh begun this recently already holds every block a root or a preview may cover (both
+# end root_margin blocks, minutes, behind the tip), so a plain call within it reads nothing again.
+# Owner, 2026-12-18: every distributor refreshed the same LP asset in turn on each pass of the fleet
+# loop, a burst of the same heavy reads coinset answered with HTTP 503.
+CRAWL_FRESH_SECONDS = 60.0
+
+
+def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Path,
+                        fresh_seconds: float = CRAWL_FRESH_SECONDS):
     """source_for(campaigns): every LP holder of the LP campaigns' pools, crawled from chain,
     and every holder of the NFT campaigns' collections (a col1 collection's DID and metadata
     id come from the campaign's own params, committed on chain)."""
@@ -146,7 +154,9 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
             pools = [c.target for c in campaigns if c.kind == Kind.LP_HOLD]
             if pools:
                 assets = list(dict.fromkeys(lp.lp_asset(t) for t in pools))
-                stale = [a for a in assets if since is None or refreshed.get(a, 0.0) < since]
+                if since is None:  # a plain call: a refresh begun in the last `fresh_seconds` will do
+                    since = time.time() - fresh_seconds
+                stale = [a for a in assets if refreshed.get(a, 0.0) < since]
                 if stale:
                     began = time.time()  # before the reads: the crawl holds at least what the chain held then
                     lp.refresh(stale)
