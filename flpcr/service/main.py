@@ -18,6 +18,8 @@ Environment (the host's service variables):
     FLPCR_DISCOVER       1 (default): also host every distributor launched for this host (hinted
                          with the build pin's hint on chain) that passes the build pin; 0: off
     FLPCR_DISCOVER_EVERY loop passes between discovery passes (default 5)
+    FLPCR_BOOT_WORKERS   distributors booted at once at a restart and by discovery (default 4; 1:
+                         one after another). Each boot is a stream of node reads
     FLPCR_NODE_URL       full node or coinset RPC (default: coinset for the network)
     FLPCR_NODE_FAILOVER_URLS  more nodes of the same network, comma-separated https URLs, asked
                          in order when the node does not answer, and sent every push it takes
@@ -129,17 +131,32 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     cache_dir.mkdir(parents=True, exist_ok=True)
     lp = LiveLpSource.connect(api, node, cache_dir / f"lp-crawl-{network}.json")
     lock = threading.Lock()
+    refreshed: dict = {}  # LP asset -> when its last crawl refresh began (time.time())
 
-    def source_for(campaigns):
+    def source(campaigns, since=None):
         with lock:
             pools = [c.target for c in campaigns if c.kind == Kind.LP_HOLD]
             if pools:
-                lp.refresh([lp.lp_asset(t) for t in pools])
+                assets = list(dict.fromkeys(lp.lp_asset(t) for t in pools))
+                stale = [a for a in assets if since is None or refreshed.get(a, 0.0) < since]
+                if stale:
+                    began = time.time()  # before the reads: the crawl holds at least what the chain held then
+                    lp.refresh(stale)
+                    for a in stale:
+                        refreshed[a] = began
             collections = {c.target: c.params.collection for c in campaigns
                            if c.kind == Kind.NFT_HOLD and c.params.collection}
             from ..chain.node_reader import NodeReader
             return Combined(lp, ChainNftSource(NodeReader.connect(node), collections=collections))
 
+    def source_for(campaigns):
+        return source(campaigns)
+
+    # A boot reruns every posted root (CampaignService.boot): one crawl refresh begun after its resync
+    # covers every one of them, so the reruns skip a refresh begun since then. Before this, each of a
+    # mainnet distributor's hundreds of hourly roots refreshed the crawl and rewrote the cache file
+    # first: about 0.6 s a root, most of a boot (2026-12-18).
+    source_for.replay = lambda campaigns, since: source(campaigns, since)
     return source_for
 
 
@@ -244,7 +261,8 @@ def main() -> int:
                   registry=Registry.load(network, env.get("FLPCR_REGISTRY_DIR", "").strip() or None),
                   configured=more, discover=env.get("FLPCR_DISCOVER", "1").strip() != "0",
                   create_gate=router_create_gate(api, network, spellpower=env.get("FLPCR_CREATE_SPELLPOWER", "1").strip() != "0") if env.get("FLPCR_CREATE_GATE", "").strip() == "router" else None,
-                  lease_seconds=float(env.get("FLPCR_LEASE_SECONDS", "120")))
+                  lease_seconds=float(env.get("FLPCR_LEASE_SECONDS", "120")),
+                  boot_workers=max(1, int(env.get("FLPCR_BOOT_WORKERS", "4") or 4)))
     discover_every = max(1, int(env.get("FLPCR_DISCOVER_EVERY", "5")))
     watcher = sink = None
     if env.get("FLPCR_WATCH", "0").strip() == "1":  # an observer: the service holds no guardian key or bond

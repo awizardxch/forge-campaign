@@ -35,8 +35,9 @@ from __future__ import annotations
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from chia_wallet_sdk import Clvm, Constants, SecretKey, standard_puzzle_hash
 
@@ -54,6 +55,7 @@ from .joint import JointClaims
 from .sequencer import ClaimSequencer
 
 MAX_NEW_PER_PASS = 16  # discovered launchers tried per pass: hinting coins is free, booting is not
+BOOT_WORKERS = 4  # distributors booted at once (main: FLPCR_BOOT_WORKERS); each is a stream of node reads
 
 
 @dataclass
@@ -98,6 +100,7 @@ class Fleet:
     root_margin: int = 0  # a root ends this many blocks behind the tip (main: FLPCR_ROOT_MARGIN, 32)
     prepay_every: Optional[int] = None  # blocks per root a create prepays (main: FLPCR_PREPAY_EVERY); None: `every`
     claim_root_fee: int = 0  # mojos each claim request pays the operator toward roots (FLPCR_CLAIM_ROOT_FEE)
+    boot_workers: int = BOOT_WORKERS  # distributors adopted at once (FLPCR_BOOT_WORKERS); 1: one after another
 
     def __post_init__(self) -> None:
         self.hosted: Dict[bytes, Hosted] = {}
@@ -219,12 +222,10 @@ class Fleet:
             with self.lock:
                 self.pin = pin
                 self.hosted[self.primary] = self._host(self.primary, svc)
-        for lid in self.configured:
-            if lid not in self.hosted:
-                try:
-                    self.adopt(lid, configured=True)
-                except Exception as e:  # noqa: BLE001
-                    self.rejected[lid] = f"{type(e).__name__}: {e}"
+        configured = [lid for lid in dict.fromkeys(self.configured) if lid not in self.hosted]
+        for lid, error in self._adopt_all(configured, configured=True):
+            if error is not None:
+                self.rejected[lid] = f"{type(error).__name__}: {error}"
         if self.discover:
             self.discover_new()
 
@@ -248,30 +249,50 @@ class Fleet:
         """Launchers hinted for this host that are not hosted or refused yet."""
         if self.pin is None or not hasattr(self.chain, "hinted"):
             return []
-        added = []
-        tried = 0
         launcher_hash = Constants.singleton_launcher_hash()
         hinted = [c for hint in self.pin.hints for c in self.chain.hinted(hint)]
+        todo: List[bytes] = []
         for coin in hinted:
             if coin.puzzle_hash != launcher_hash or coin.amount != 1:
                 continue
             lid = coin.coin_id()
-            if lid in self.hosted or lid in self.rejected:
+            if lid in self.hosted or lid in self.rejected or lid in todo:
                 continue
-            if tried >= MAX_NEW_PER_PASS:
+            if len(todo) >= MAX_NEW_PER_PASS:
                 break
-            tried += 1
-            try:
-                self.adopt(lid)
+            todo.append(lid)
+        added = []
+        for lid, error in self._adopt_all(todo):
+            if error is None:
                 added.append(lid)
-            except ResyncError as e:
-                if "never spent" not in str(e):  # an unspent eve may still be initialized: try again later
-                    self.rejected[lid] = f"resync: {e}"
-            except NotPinned as e:
-                self.rejected[lid] = str(e)
-            except Exception as e:  # noqa: BLE001 -- a node error: try again next pass
-                traceback.print_exc()
+            elif isinstance(error, ResyncError):
+                if "never spent" not in str(error):  # an unspent eve may still be initialized: try again later
+                    self.rejected[lid] = f"resync: {error}"
+            elif isinstance(error, NotPinned):
+                self.rejected[lid] = str(error)
+            # else a node error: tried again next pass (its traceback is printed by _adopt_all)
         return added
+
+    def _adopt_all(self, launcher_ids: List[bytes], configured: bool = False) -> List[Tuple[bytes, Optional[BaseException]]]:
+        """`adopt` each launcher, `boot_workers` at a time; (launcher id, the error or None) for each,
+        in the order given. A restart used to boot a mainnet fleet's distributors one after another,
+        each resyncing hundreds of generations over the node (2026-12-18: 8 distributors took 14
+        minutes to list after a restart); the resyncs wait on the node, not on each other,
+        and each distributor is listed the moment its own boot is done."""
+        def one(lid: bytes) -> Tuple[bytes, Optional[BaseException]]:
+            try:
+                self.adopt(lid, configured=configured)
+                return lid, None
+            except Exception as e:  # noqa: BLE001 -- the caller sorts refusals from node errors
+                if not isinstance(e, (ResyncError, NotPinned)):
+                    traceback.print_exc()
+                return lid, e
+
+        workers = max(1, min(int(self.boot_workers), len(launcher_ids)))
+        if workers <= 1:
+            return [one(lid) for lid in launcher_ids]
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flpcr-adopt") as pool:
+            return list(pool.map(one, launcher_ids))
 
     # --- which distributor takes creates ----------------------------------------------------
 

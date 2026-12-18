@@ -40,7 +40,9 @@ class NodeReader:
 
     def refresh(self) -> None:
         """Forget what may still change: unspent coins and their (empty) child lists."""
-        for k in [k for k, s in self._states.items() if s is None or s.spent_height is None]:
+        # A copy first: the fleet boots several distributors at once over one reader, and the HTTP
+        # threads read through it too, so another thread may add an entry while this one looks.
+        for k in [k for k, s in list(self._states.items()) if s is None or s.spent_height is None]:
             self._states.pop(k, None)
             self._children.pop(k, None)
 
