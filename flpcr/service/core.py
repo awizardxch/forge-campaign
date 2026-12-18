@@ -140,6 +140,24 @@ def reclaim_heights(got: Resynced) -> Dict[bytes, int]:
     return out
 
 
+def claim_history(got: Resynced) -> Tuple[Dict[bytes, List[Tuple[int, bytes, int]]], Dict[Tuple[bytes, bytes], int]]:
+    """Every claim the chain replayed: holder -> [(height, campaign id, amount paid)], oldest first,
+    and the cumulative each (campaign, holder) has claimed through. A claim leaf's solution is
+    (h campaign_id puzzle_hash cumulative ...) and pays cumulative less what the slot held."""
+    by_holder: Dict[bytes, List[Tuple[int, bytes, int]]] = {}
+    claimed_to: Dict[Tuple[bytes, bytes], int] = {}
+    for a in got.actions:
+        if a.leaf != "claim":
+            continue
+        sol = to_list(a.solution)
+        cid, ph, cumulative = to_bytes(sol[1]), to_bytes(sol[2]), to_int(sol[3])
+        paid = cumulative - claimed_to.get((cid, ph), 0)
+        if paid > 0:
+            by_holder.setdefault(ph, []).append((a.height, cid, paid))
+            claimed_to[(cid, ph)] = cumulative
+    return by_holder, claimed_to
+
+
 def root_campaigns(got: Resynced, rid: str, campaigns: Dict[bytes, Campaign],
                    reclaimed: Optional[Dict[bytes, int]] = None) -> List[Campaign]:
     """The campaigns the operator should have passed to the engine for root `rid`: every
@@ -197,6 +215,12 @@ class ServiceState:
     posted: Dict[int, Tuple[str, str]] = field(default_factory=dict)  # root id -> (root, manifest hash) as posted
     published: Dict[str, int] = field(default_factory=dict)  # manifest hash -> rebuilt root id
     adopted: Dict[int, str] = field(default_factory=dict)  # root id -> why its rebuild disagreed (flpcr.service.adopt)
+    # Each holder's landed claims, oldest first: puzzle hash -> [(height, campaign id, amount)], for
+    # the 🪎 tab's "claimed" card (POST /api/v1/claimed). Rebuilt from the chain's claim actions on
+    # every boot (`claim_history`); the service's own confirmed batches are added as they land
+    # (`record_claims`), since those advance the driver without a resync.
+    claims_by_holder: Dict[bytes, List[Tuple[int, bytes, int]]] = field(default_factory=dict)
+    claimed_to: Dict[Tuple[bytes, bytes], int] = field(default_factory=dict)  # (campaign, holder) -> cumulative logged
 
 
 class CampaignService:
@@ -245,6 +269,7 @@ class CampaignService:
         self.registry = registry  # flpcr.registry.Registry for this network, or None
         self.adoptions = adoptions or Adoptions()  # posted roots the owner named for adoption, if any
         self._holder_index: Dict[int, tuple] = {}  # id(root) -> (root, holder -> its leaves)
+        self._first_earned: Optional[tuple] = None  # ((state id, root ids), holder -> height), `_earned_since`
         # The live view between roots (refresh_preview): every holder's accrual through a recent
         # settled height, never posted. {"through", "base", "by": {(campaign, holder): mojos}}.
         self._preview: Optional[dict] = None
@@ -301,6 +326,7 @@ class CampaignService:
             start = min((c.start for c in campaigns.values()), default=None)
             state = ServiceState(got, campaigns, EngineState(d.launcher_id, height=start),
                                  log=prior.log if prior else [])
+            state.claims_by_holder, state.claimed_to = claim_history(got)
             reclaimed = reclaim_heights(got)
             reuse = prior is not None and prior.resynced.distributor.launcher_id == d.launcher_id
             for rid in chain_root_ids(got):
@@ -760,6 +786,54 @@ class CampaignService:
                     holders.append({"puzzle_hash": ph.hex(), **{k: v for k, v in one.items() if k != "root_id"}})
             through = self._preview["through"] if self._preview else None
         return {"root_id": root_id, "holders": holders, "accrued_through": through}
+
+    def record_claims(self, placed, height: int) -> None:
+        """Log a confirmed batch's claims (`ClaimBatch.placed`) at the height it landed. Call under
+        `lock`, beside `apply_batch`. A claim a boot already read from the chain adds nothing:
+        `claimed_to` is at its cumulative already."""
+        s = self.s
+        if s is None:
+            return
+        for r in placed:
+            key = (r.campaign_id, r.puzzle_hash)
+            paid = r.cumulative - s.claimed_to.get(key, 0)
+            if paid > 0:
+                s.claims_by_holder.setdefault(r.puzzle_hash, []).append((height, r.campaign_id, paid))
+                s.claimed_to[key] = r.cumulative
+
+    def _earned_since(self) -> Dict[bytes, int]:
+        """Holder -> the start height of the first rebuilt root that pays them anything: when they
+        began earning here. Built once per set of roots (a post or a boot), under `lock`."""
+        s = self.s
+        key = (id(s), tuple(s.roots))
+        if self._first_earned is None or self._first_earned[0] != key:
+            first: Dict[bytes, int] = {}
+            for rid in sorted(s.roots):
+                root = s.roots[rid]
+                for cl in root.claims:
+                    if cl.cumulative > 0 and cl.puzzle_hash not in first:
+                        first[cl.puzzle_hash] = root.start
+            self._first_earned = (key, first)
+        return self._first_earned[1]
+
+    def claimed_many(self, puzzle_hashes: List[bytes]) -> dict:
+        """A wallet's claim history on this distributor (the 🪎 tab's "claimed" card): per address
+        with a landed claim or a root paying it, every claim as (height, campaign, amount), and
+        `earning_since`, the start height of the first root that paid it (null if none has)."""
+        if len(puzzle_hashes) > self.MAX_CLAIMABLE_BATCH:
+            raise ValueError(f"at most {self.MAX_CLAIMABLE_BATCH} addresses per request")
+        h = self.chain.peak()  # outside the lock (CS-03)
+        holders = []
+        with self.lock:
+            s = self.s
+            since = self._earned_since()
+            for ph in dict.fromkeys(puzzle_hashes):
+                claims = s.claims_by_holder.get(ph, [])
+                if not claims and ph not in since:
+                    continue
+                holders.append({"puzzle_hash": ph.hex(), "earning_since": since.get(ph),
+                                "claims": [{"height": at, "campaign": cid.hex(), "amount": paid} for at, cid, paid in claims]})
+        return {"peak": h, "holders": holders}
 
     def _leaves_of(self, root: Root, puzzle_hash: bytes) -> list:
         """A root's leaves for one holder, from an index built once per root: a whole-wallet
