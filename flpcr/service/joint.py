@@ -34,7 +34,7 @@ from typing import Dict, List, Optional
 
 from chia_wallet_sdk import Clvm, CoinSpend, PublicKey, Signature
 
-from .chain import NodeBusy, PushRefused
+from .chain import NodeBehind, NodeBusy, PushRefused
 from .sequencer import CLAIM_WAIT_SECONDS, MAX_REQUEST_CLAIMS, MIN_FEE_PER_COST, ClaimSequencer, _bundle
 
 MAX_PARTS = 8  # distributors in one joint claim: one per reward asset of a pair, with room
@@ -202,6 +202,10 @@ class JointClaims:
             if any(h.service.lease.busy() for h in hosted):
                 return {"pushed": False, "retry": True, "error": "a campaign create holds a distributor; waiting"}
             batches = []
+            try:
+                height = hosted[0].service.chain.spend_height()
+            except NodeBehind as e:
+                return {"pushed": False, "retry": True, "error": str(e)}
             for h, (_, reqs) in zip(hosted, p.parts):
                 svc = h.service
                 svc.follow()
@@ -209,7 +213,7 @@ class JointClaims:
                 if gone is not None:
                     p.status, p.detail = "refused", f"coin {gone.hex()[:12]}… was spent after the request was queued"
                     return {"pushed": False, "error": p.detail}
-                batch = svc.d.sequence(svc.chain.peak(), list(reqs))
+                batch = svc.d.sequence(height, list(reqs))
                 if batch.rejected or len(batch.placed) != len(reqs):
                     p.status, p.detail = "refused", ("a claim leaf refused it (already claimed, or the root moved on); "
                                                      "nothing was spent, claim again")

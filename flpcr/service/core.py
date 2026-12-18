@@ -63,7 +63,7 @@ from ..manifest import manifest_hash, publish_manifest, root_to_json
 from ..merkle import claim_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
 from .adopt import AdoptionRefused, Adoptions, adopt
-from .chain import NodeBusy, PushRefused
+from .chain import NodeBehind, NodeBusy, PushRefused
 from .lease import SingletonLease
 
 # A pushed bundle the node no longer holds is pushed again (FlpcrService._wait_pushed): once this many
@@ -882,7 +882,11 @@ class CampaignService:
             if self.lease.busy():  # a quoted create holds the singleton's next generation
                 return None
             self.follow()  # someone else may have spent it: a dispute, a veto, a rotation
-            h = self.chain.peak()
+            try:
+                h = self.chain.spend_height()
+            except NodeBehind as e:  # a root built on it would expire before it lands: next pass
+                print(f"{self.launcher_id.hex()[:12]}…: root not posted: {e}", flush=True)
+                return None
             end = self.due(h)
             if end is None:
                 return None
