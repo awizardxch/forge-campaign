@@ -50,10 +50,22 @@ CACHE_VERSION = 2
 Rpc = Callable[[str, dict], dict]
 
 
+# Rounds of every node a crawl read gets, CRAWL_PAUSE x round seconds apart. Owner, 2026-12-18
+# (flpcr-mainnet): with one round, a single HTTP 503 from coinset ended the whole crawl refresh, and
+# with it that pass's live preview (two distributors showed none for hours) or its root.
+CRAWL_ATTEMPTS = 4
+CRAWL_PAUSE = 5.0
+
+
 def node_rpc(url) -> Rpc:
-    """Reads over `url`: a bare node URL, or a flpcr.nodes.NodeSet (its fallbacks and coinset key)."""
+    """Reads over `url`: a bare node URL, or a flpcr.nodes.NodeSet (its fallbacks and coinset key).
+    A read no node answers (a 503 from a busy coinset) is asked again, CRAWL_ATTEMPTS rounds in all."""
     from .nodes import as_nodes
-    return as_nodes(url).rpc()
+    nodes = as_nodes(url)
+
+    def call(endpoint: str, body: dict) -> dict:
+        return nodes.rpc(CRAWL_ATTEMPTS, CRAWL_PAUSE)(endpoint, body)  # read at call time: tests set the pause
+    return call
 
 
 def _hex(value: str) -> bytes:

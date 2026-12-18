@@ -260,9 +260,9 @@ class TestService(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk missing")
 class TestLiveSourceRefresh(unittest.TestCase):
-    """The hosted service's LP source (flpcr.service.main.live_source_factory): a plain call
-    refreshes the crawl every time (a new root, the live view); a boot's reruns refresh each asset
-    once, after the resync, and not again for the rest of that boot."""
+    """The hosted service's LP source (flpcr.service.main.live_source_factory): a plain call (a new
+    root, the live view) refreshes the crawl unless a refresh began within `fresh_seconds`; a boot's
+    reruns refresh each asset once, after the resync, and not again for the rest of that boot."""
 
     def setUp(self):
         import pathlib
@@ -279,12 +279,24 @@ class TestLiveSourceRefresh(unittest.TestCase):
         with mock.patch.object(main.LiveLpSource, "connect", lambda *a, **k: fake):
             self.source_for = main.live_source_factory("testnet11", "http://127.0.0.1:1", "http://127.0.0.1:1",
                                                        pathlib.Path(tmp.name))
+            self.always = main.live_source_factory("testnet11", "http://127.0.0.1:1", "http://127.0.0.1:1",
+                                                   pathlib.Path(tmp.name), fresh_seconds=0)
         self.camps = [types.SimpleNamespace(kind=Kind.LP_HOLD, target=POOL, params=Params()),
                       types.SimpleNamespace(kind=Kind.LP_HOLD, target=POOL, params=Params())]
 
-    def test_plain_calls_refresh_every_time(self):
+    def test_plain_calls_share_a_fresh_refresh(self):
+        # Owner, 2026-12-18: each distributor of a fleet pass refreshed the same LP asset again, a
+        # burst coinset answered with HTTP 503. A refresh begun within the minute serves them all.
         self.source_for(self.camps)
         self.source_for(self.camps)
+        self.assertEqual(self.refreshed, [[LP]])
+
+    def test_plain_calls_refresh_once_the_last_is_older_than_fresh_seconds(self):
+        import time
+
+        self.always(self.camps)
+        time.sleep(0.01)
+        self.always(self.camps)
         self.assertEqual(self.refreshed, [[LP], [LP]])  # one asset, once a call
 
     def test_a_boot_refreshes_once_and_a_later_boot_again(self):

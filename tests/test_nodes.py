@@ -30,6 +30,42 @@ class Net:
         return json.dumps(self.answers.get(host, {"success": True, "from": host})).encode()
 
 
+class TestCrawlReads(unittest.TestCase):
+    """Owner, 2026-12-18 (flpcr-mainnet): the LP crawl read each call once, so one HTTP 503 from a
+    busy coinset ended the crawl refresh, and with it the live preview of the distributor it ran
+    for (two distributors showed no "Yours per day" for hours)."""
+
+    def setUp(self):
+        from unittest import mock
+
+        import flpcr.lp_crawl as lp_crawl
+        self.lp_crawl = lp_crawl
+        patch = mock.patch.object(lp_crawl, "CRAWL_PAUSE", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_crawl_read_is_asked_again_after_a_503(self):
+        net = Net(down={"api.coinset.org"})
+        calls = {"n": 0}
+        real = net.__call__
+
+        def flaky(req, timeout):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                net.down.clear()  # coinset answers the second round
+            return real(req, timeout)
+        rpc = self.lp_crawl.node_rpc(NodeSet(COINSET, (), KEY, opener=flaky))
+        self.assertEqual(rpc("get_coin_records_by_puzzle_hash", {})["from"], "api.coinset.org")
+        self.assertEqual(calls["n"], 2)  # the 503, then the answer
+
+    def test_a_crawl_read_gives_up_after_its_rounds(self):
+        net = Net(down={"api.coinset.org"})
+        rpc = self.lp_crawl.node_rpc(NodeSet(COINSET, (), KEY, opener=net))
+        with self.assertRaises(urllib.error.HTTPError):
+            rpc("get_coin_records_by_puzzle_hash", {})
+        self.assertEqual(len(net.seen), self.lp_crawl.CRAWL_ATTEMPTS)
+
+
 class TestNodeSet(unittest.TestCase):
     def nodes(self, net, key=KEY):
         return NodeSet(COINSET, (BACKUP,), key, opener=net)
