@@ -21,6 +21,9 @@ Environment (the host's service variables):
     FLPCR_BOOT_WORKERS   distributors booted at once at a restart and by discovery (default 4; 1:
                          one after another). Each boot is a stream of node reads
     FLPCR_NODE_URL       full node or coinset RPC (default: coinset for the network)
+    FLPCR_NODE_RPS       node reads a second, across every distributor and the LP crawl (default 15;
+                         0: unpaced). Owner, 2026-12-18: a restart's burst of boots drew HTTP 503s
+                         from coinset, and 7 of 8 distributors stayed unlisted for ~10 minutes
     FLPCR_NODE_FAILOVER_URLS  more nodes of the same network, comma-separated https URLs, asked
                          in order when the node does not answer, and sent every push it takes
                          (flpcr.nodes; owner, 2026-11-29: coinset answered 503 for 15 minutes)
@@ -70,9 +73,11 @@ Environment (the host's service variables):
                          each campaign's final root; "on-demand": a root when a holder asks
                          (Claim) and when a campaign ends
     FLPCR_LOOP_SECONDS   seconds between operator checks (default 60)
-    FLPCR_CACHE_DIR      where the LP crawl cache and the published root manifests live (a
-                         mounted volume; default ./data). Manifests: <dir>/manifests/<hash>.json,
-                         served at GET /api/v1/manifests/<hash>
+    FLPCR_CACHE_DIR      where the LP crawl cache, the published root manifests and the settled
+                         chain reads live (a mounted volume; default ./data). Manifests:
+                         <dir>/manifests/<hash>.json, served at GET /api/v1/manifests/<hash>;
+                         settled reads: <dir>/settled-<network>.sqlite (flpcr.chain.settled; safe
+                         to delete, it refills from the node)
     FLPCR_WATCH          1: also run the watcher (flpcr.service.watcher) as an observer each loop,
                          alerting on a pending root that does not replay (default 0: off)
     FLPCR_WATCH_WEBHOOK  POST each watcher alert's JSON here (with FLPCR_WATCH=1)
@@ -124,6 +129,7 @@ from .http import serve
 from ..nodes import NodeSet
 from .intake import forge_mempool_fill, cached, forge_cat_policies, forge_pool_infos, router_create_gate
 from ..registry import Registry
+from ..chain.settled import SettledStore
 from ..router import RouterRules
 from .watcher import AlertSink, Watcher, manifest_lookup
 from .adopt import Adoptions
@@ -264,7 +270,11 @@ def main() -> int:
     cache = pathlib.Path(env.get("FLPCR_CACHE_DIR", "data"))
     port = int(env.get("PORT", "8080"))
 
-    chain = NodeChain(node)
+    # Settled chain reads kept across restarts (flpcr.chain.settled; owner, 2026-12-18).
+    settled = SettledStore(cache / f"settled-{network}.sqlite")
+    chain = NodeChain(node, settled)
+    print(f"flpcr-service: node reads {f'paced at {node.rate:g}/s' if node.rate else 'unpaced'}; "
+          f"settled reads on disk: {settled.counts()['states']} coins", flush=True)
     source_for = live_source_factory(network, node, api, cache)
     manifests_dir = cache / "manifests"
     router_hex = env.get("FLPCR_ROUTER_SK", "").strip().removeprefix("0x")

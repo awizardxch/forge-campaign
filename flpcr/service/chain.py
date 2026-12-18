@@ -22,6 +22,7 @@ from typing import List, Optional, Sequence
 from chia_wallet_sdk import Coin, CoinSpend, Signature, SpendBundle
 
 from ..chain.node_reader import NodeReader
+from ..chain.settled import SettledStore
 from ..nodes import as_nodes
 
 
@@ -60,6 +61,13 @@ STALE_SECONDS = 240
 # What a full node answers when it takes no transactions at all for now.
 NODE_BUSY_ERRORS = ("NO_TRANSACTIONS_WHILE_SYNCING", "MEMPOOL_NOT_INITIALIZED")
 
+# A coin spent this many blocks below the node's peak is settled: kept on disk (flpcr.chain.settled).
+# Chia's reorgs are a few blocks deep; 32 blocks is about 10 minutes of chain.
+SETTLE_DEPTH = 32
+
+# How long a peak read for the settled height is reused before it is read again.
+SETTLE_PEAK_SECONDS = 60
+
 
 def push_refusal(error: str) -> PushRefused:
     """The exception for a node's refusal: NodeBusy for the node's own state, else PushRefused."""
@@ -67,11 +75,24 @@ def push_refusal(error: str) -> PushRefused:
 
 
 class NodeChain:
-    def __init__(self, node):
-        """`node`: a node URL, or a flpcr.nodes.NodeSet (fallback nodes and coinset's key)."""
+    def __init__(self, node, settled: Optional[SettledStore] = None):
+        """`node`: a node URL, or a flpcr.nodes.NodeSet (fallback nodes and coinset's key).
+        `settled`: where reads that can no longer change are kept across restarts (main passes
+        <FLPCR_CACHE_DIR>/settled-<network>.sqlite)."""
         self.nodes = as_nodes(node)
         self.url = self.nodes.primary
-        self.reader = NodeReader(self.rpc)
+        self._peak_seen: Optional[int] = None
+        self._peak_at = 0.0
+        self.reader = NodeReader(self.rpc, settled, self.settled_height)
+
+    def _saw_peak(self, h: int) -> None:
+        self._peak_seen, self._peak_at = h, time.monotonic()
+
+    def settled_height(self) -> Optional[int]:
+        """The highest height no reorg can undo: the peak (read at most once a minute) less SETTLE_DEPTH."""
+        if self._peak_seen is None or time.monotonic() - self._peak_at > SETTLE_PEAK_SECONDS:
+            self.peak()
+        return None if self._peak_seen is None else self._peak_seen - SETTLE_DEPTH
 
     def rpc(self, endpoint: str, body: dict, attempts: int = 3) -> dict:
         if endpoint == "push_tx":  # once, through every node (flpcr.nodes.NodeSet.push)
@@ -81,8 +102,11 @@ class NodeChain:
     def peak(self) -> int:
         block = self.rpc("get_blockchain_state", {})["blockchain_state"]["peak"]
         if block.get("timestamp") is not None:  # a transaction block
-            return int(block["height"])
-        return int(block["prev_transaction_block_height"])
+            h = int(block["height"])
+        else:
+            h = int(block["prev_transaction_block_height"])
+        self._saw_peak(h)
+        return h
 
     def spend_height(self, max_age: float = STALE_SECONDS) -> int:
         """The peak to build a spend on: its transaction block, refused (NodeBehind) when that
