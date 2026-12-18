@@ -14,6 +14,16 @@ address (the pool's locked floor). They are excluded from the events.
 
 The crawl is incremental: `LpCrawl.to_json` keeps every coin it has seen, and a
 later `update` only reads coins created or spent since.
+
+A spend's LP children come from the spend itself, never from the node's index
+alone (mainnet, 2026-12-14): coinset answered that LP coin 4894a07cef… was
+spent at 9710275 before it had indexed the coins that spend created, the
+crawl marked the spend read with no children, and 1.07e9 LP of three holders
+dropped out of every later root of distributor 77a01b02. A child the node does
+not know yet is recorded from the spend, created in the block its parent was
+spent in, and read by name on the next update until the node has it. A cache
+written before that (no `version`, or version 1) has every spend read again
+once, so a crawl that lost children that way heals.
 """
 
 from __future__ import annotations
@@ -32,6 +42,10 @@ LP_MELT_INNER_HASH = bytes.fromhex("8b5b948a4c0e713bcb0b28ddb85cc1609d799b40c6fb
 OFFER_MOD_HASH = bytes.fromhex("cfbfdeed5c4ca2de3d0bf520b9cb4bb7743a359bd2e6a188d19ce7dffc21d3e7")
 BURN_PUZZLE_HASH = bytes.fromhex("000000000000000000000000000000000000000000000000000000000000dead")
 CUSTODY = frozenset({LP_MINT_INNER_HASH, LP_MELT_INNER_HASH, OFFER_MOD_HASH, BURN_PUZZLE_HASH})
+
+# The cache's format. 2: a spend's children come from the spend (see the module doc); a cache of
+# an earlier version is read with no spend marked read, so every spend is read again once.
+CACHE_VERSION = 2
 
 Rpc = Callable[[str, dict], dict]
 
@@ -126,16 +140,23 @@ class LpCrawl:
         solution = clvm.deserialize(_hex(spend["solution"]))
         parent = Coin(coin.parent, coin.puzzle_hash, coin.amount)
         children = puzzle.parse_child_cats(parent, solution) or []
-        inner_of = {}
+        made = {}  # the LP children the spend creates: coin id -> (coin, inner puzzle hash)
         for cat in children:
-            inner_of[cat.coin.coin_id()] = cat.info.p2_puzzle_hash
+            made[cat.coin.coin_id()] = (cat.coin, cat.info.p2_puzzle_hash)
         kids = rpc("get_coin_records_by_parent_ids", {"parent_ids": ["0x" + coin.coin_id.hex()], "include_spent_coins": True})
         self.calls += 1
         for rec in kids.get("coin_records") or []:
             c = rec["coin"]
             cid = Coin(_hex(c["parent_coin_info"]), _hex(c["puzzle_hash"]), int(c["amount"])).coin_id()
-            if cid in inner_of:  # an LP child (a melt leaves none; XCH change is not ours)
-                self._record(rec, inner_of[cid])
+            if cid in made:  # an LP child (a melt leaves none; XCH change is not ours)
+                self._record(rec, made[cid][1])
+        # Every child the spend made is a coin from the block its parent was spent in, whether or
+        # not the node has indexed it yet; one it does not know is recorded unspent here, and the
+        # next update reads it by name (`live`) until the node has its record.
+        for cid, (child, inner_ph) in made.items():
+            if cid not in self.coins:
+                self.coins[cid] = LpCoin(cid, child.parent_coin_info, child.puzzle_hash, int(child.amount),
+                                         inner_ph, coin.spent, 0)
         self.expanded.add(coin.coin_id)
 
     def events(self, before: Optional[int] = None) -> List[HolderEvent]:
@@ -157,7 +178,8 @@ class LpCrawl:
         return {k: v for k, v in bal.items() if v}
 
     def to_json(self) -> dict:
-        return {"asset_id": self.asset_id.hex(), "coins": [c.to_json() for c in self.coins.values()],
+        return {"version": CACHE_VERSION, "asset_id": self.asset_id.hex(),
+                "coins": [c.to_json() for c in self.coins.values()],
                 "expanded": sorted(k.hex() for k in self.expanded)}
 
     @classmethod
@@ -166,7 +188,10 @@ class LpCrawl:
         for x in data.get("coins", []):
             c = LpCoin.from_json(x)
             crawl.coins[c.coin_id] = c
-        crawl.expanded = {bytes.fromhex(k) for k in data.get("expanded", [])}
+        if int(data.get("version", 1)) >= CACHE_VERSION:
+            crawl.expanded = {bytes.fromhex(k) for k in data.get("expanded", [])}
+        # else: written by a crawl that took a spend's children from the node's index alone, and
+        # may have lost some; the next update reads every spend again.
         return crawl
 
 

@@ -79,6 +79,13 @@ Environment (the host's service variables):
     FLPCR_MANIFESTS      where the watcher reads root manifests: a folder or a URL template, e.g.
                          https://<host>/api/v1/manifests/{hash} (default: this service's own
                          <FLPCR_CACHE_DIR>/manifests)
+    FLPCR_ADOPT_ROOTS    posted roots to adopt from their manifests when they do not rebuild
+                         (flpcr.service.adopt): `<launcher hex>:<first>-<last>`, comma-separated.
+                         Only for roots the owner has found were posted from incomplete data; each
+                         manifest must still pass every check the chain allows (default: none)
+    FLPCR_ADOPT_MANIFESTS  where an adopted root's manifest is read when it is not in
+                         <FLPCR_CACHE_DIR>/manifests: a URL template with {launcher} and {hash}, e.g.
+                         https://<host>/flpcr/d/{launcher}/api/v1/manifests/{hash}
     FLPCR_REGISTRY_DIR   folder holding <network>.json, the distributor registry served at
                          GET /api/v1/distributors (default: the repo's registry/)
     PORT                 HTTP port (default 8080)
@@ -119,6 +126,7 @@ from .intake import forge_mempool_fill, cached, forge_cat_policies, forge_pool_i
 from ..registry import Registry
 from ..router import RouterRules
 from .watcher import AlertSink, Watcher, manifest_lookup
+from .adopt import Adoptions
 
 NODES = {"mainnet": "https://api.coinset.org", "testnet11": "https://testnet11.api.coinset.org"}
 ROUTERS = {"mainnet": "https://api.forge.awizard.dev", "testnet11": "https://testnet-api.forge.awizard.dev"}
@@ -158,6 +166,18 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     # first: about 0.6 s a root, most of a boot (2026-12-18).
     source_for.replay = lambda campaigns, since: source(campaigns, since)
     return source_for
+
+
+def adoptions_from_env(env, manifests_dir: pathlib.Path) -> Adoptions:
+    """FLPCR_ADOPT_ROOTS, with its manifests read from the service's own folder, then from
+    FLPCR_ADOPT_MANIFESTS ({launcher} and {hash} filled in) if set."""
+    lookups = [lambda lid: manifest_lookup(str(manifests_dir))]
+    remote = env.get("FLPCR_ADOPT_MANIFESTS", "").strip()
+    if remote:
+        if not remote.startswith("https://") or "{hash}" not in remote:
+            raise ValueError("FLPCR_ADOPT_MANIFESTS is an https URL template with {hash} (and {launcher})")
+        lookups.append(lambda lid: manifest_lookup(remote.replace("{launcher}", lid.hex())))
+    return Adoptions.parse(env.get("FLPCR_ADOPT_ROOTS", ""), lookups)
 
 
 def rules_from_env(text: str, post_fee: str = "", min_operator_fee: str = "") -> RouterRules:
@@ -248,7 +268,12 @@ def main() -> int:
         except ValueError as e:
             print(f"template mode: {e}", file=sys.stderr)
             return 2
-    fleet = Fleet(chain, network, bytes.fromhex(launcher) if launcher else None, source_for, operator=operator,
+    try:
+        adoptions = adoptions_from_env(env, manifests_dir)
+    except ValueError as e:
+        print(f"adoptions: {e}", file=sys.stderr)
+        return 2
+        fleet = Fleet(chain, network, bytes.fromhex(launcher) if launcher else None, source_for, operator=operator,
                   operators=operators, router_sk=router_sk, template=template,
                   rules=rules_from_env(env.get("FLPCR_ROUTER_RULES", ""), env.get("FLPCR_POST_FEE", ""),
                                        env.get("FLPCR_MIN_OPERATOR_FEE", "")), pools=cached(lambda: forge_pool_infos(api)),
@@ -262,16 +287,18 @@ def main() -> int:
                   configured=more, discover=env.get("FLPCR_DISCOVER", "1").strip() != "0",
                   create_gate=router_create_gate(api, network, spellpower=env.get("FLPCR_CREATE_SPELLPOWER", "1").strip() != "0") if env.get("FLPCR_CREATE_GATE", "").strip() == "router" else None,
                   lease_seconds=float(env.get("FLPCR_LEASE_SECONDS", "120")),
-                  boot_workers=max(1, int(env.get("FLPCR_BOOT_WORKERS", "4") or 4)))
+                  boot_workers=max(1, int(env.get("FLPCR_BOOT_WORKERS", "4") or 4)), adoptions=adoptions)
     discover_every = max(1, int(env.get("FLPCR_DISCOVER_EVERY", "5")))
     watcher = sink = None
     if env.get("FLPCR_WATCH", "0").strip() == "1":  # an observer: the service holds no guardian key or bond
         manifests = manifest_lookup(env.get("FLPCR_MANIFESTS", "").strip() or str(manifests_dir))
         sink = AlertSink(env.get("FLPCR_WATCH_WEBHOOK", "").strip() or None)
         if launcher:
-            watcher = Watcher(chain, bytes.fromhex(launcher), source_for, network=network, manifests=manifests)
+            watcher = Watcher(chain, bytes.fromhex(launcher), source_for, network=network, manifests=manifests,
+                              adoptions=adoptions)
         else:  # template mode: one watcher per hosted distributor, made as each is hosted
-            fleet.watcher_factory = lambda lid: Watcher(chain, lid, source_for, network=network, manifests=manifests)
+            fleet.watcher_factory = lambda lid: Watcher(chain, lid, source_for, network=network, manifests=manifests,
+                                                        adoptions=adoptions)
     server = serve(None, port, None, None, watcher, fleet=fleet)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     where = f"primary distributor {launcher[:12]}…" if launcher else f"template mode (hint {template.hint.hex()[:12]}…)"
