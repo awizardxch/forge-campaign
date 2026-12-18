@@ -15,6 +15,7 @@ singleton: one coin-record lookup, never cached for an unspent coin.
 
 from __future__ import annotations
 
+import time
 import urllib.error
 from typing import List, Optional, Sequence
 
@@ -44,6 +45,18 @@ class NodeBusy(PushRefused):
     Nothing about the spends is wrong, so nothing is marked suspect or refused: push again later."""
 
 
+class NodeBehind(NodeBusy):
+    """The node's newest block is too old to build a spend on: a spend asserts it lands before
+    `h + HEIGHT_WINDOW`, so `h` read from a node that trails the chain by that much is refused
+    on push (ASSERT_BEFORE_HEIGHT_ABSOLUTE_FAILED). Owner, 2026-12-18: coinset served the
+    Hetzner service a node 40 blocks behind, and every claim pushed then was refused."""
+
+
+# A spend's `h` is read from a node whose newest transaction block is at most this old. Ten
+# minutes of chain is the whole window; four leave room for the push and a gap between blocks.
+STALE_SECONDS = 240
+
+
 # What a full node answers when it takes no transactions at all for now.
 NODE_BUSY_ERRORS = ("NO_TRANSACTIONS_WHILE_SYNCING", "MEMPOOL_NOT_INITIALIZED")
 
@@ -70,6 +83,21 @@ class NodeChain:
         if block.get("timestamp") is not None:  # a transaction block
             return int(block["height"])
         return int(block["prev_transaction_block_height"])
+
+    def spend_height(self, max_age: float = STALE_SECONDS) -> int:
+        """The peak to build a spend on: its transaction block, refused (NodeBehind) when that
+        block is older than `max_age` seconds, which means the node trails the chain."""
+        block = self.rpc("get_blockchain_state", {})["blockchain_state"]["peak"]
+        if block.get("timestamp") is not None:
+            h, stamp = int(block["height"]), int(block["timestamp"])
+        else:
+            h = int(block["prev_transaction_block_height"])
+            stamp = int(self.rpc("get_block_record_by_height", {"height": h})["block_record"]["timestamp"])
+        age = time.time() - stamp
+        if age > max_age:
+            raise NodeBehind(f"the node's newest block ({h}) is {int(age)} s old: it trails the chain, and a "
+                             "spend built on it would expire before it lands; trying again shortly")
+        return h
 
     def push(self, spends: Sequence[CoinSpend], signature: Signature) -> dict:
         try:
@@ -135,6 +163,9 @@ class SimChain:
 
     def peak(self) -> int:
         return self.sim.height()
+
+    def spend_height(self, max_age: float = STALE_SECONDS) -> int:
+        return self.peak()  # the simulator is the chain: never behind
 
     def push(self, spends: Sequence[CoinSpend], signature: Signature) -> dict:
         try:
