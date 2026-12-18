@@ -18,6 +18,9 @@
                                          message to sign and the proof (xch1/txch1 or hex),
                                          what each has claimed, and "pending": amounts in a
                                          posted root that is not claimable yet
+    POST /api/v1/claimed                 a wallet's claim history ({"addresses": [...]}): per address,
+                                         every landed claim (height, campaign, amount) and
+                                         earning_since, the start of the first root paying it
     POST /api/v1/claims                  the sequencer (flpcr.service.sequencer): signed claims
     GET  /api/v1/claims/<request id>     a submitted claim's progress
     POST /api/v1/claims/joint            (fleet) one holder's claims on several distributors, one
@@ -233,7 +236,7 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
             full = self.path.split("?", 1)[0].rstrip("/")
             try:
                 forwarded = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
-                limit = read_limit if full.endswith(("/api/v1/claimable", "/api/v1/roots/request")) else post_limit
+                limit = read_limit if full.endswith(("/api/v1/claimable", "/api/v1/claimed", "/api/v1/roots/request")) else post_limit
                 if not limit.allow(forwarded or self.client_address[0]):
                     return self.send_json(429, {"success": False, "error": "too many requests; retry in a minute",
                                                 "retry_after": 60})
@@ -272,13 +275,14 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                         return self.send_json(503, {"success": False, "error": "booting: resyncing from chain"})
                     desk = service.reclaims
                     return self.send_json(200, {"success": True, **(desk.quote(body) if path.endswith("/quote") else desk.submit(body))})
-                if path == "/api/v1/claimable":
+                if path in ("/api/v1/claimable", "/api/v1/claimed"):
                     if service.s is None:
                         return self.send_json(503, {"success": False, "error": "booting: resyncing from chain"})
                     raw = body.get("addresses") or body.get("puzzle_hashes") or []
                     if not isinstance(raw, list):
                         raise ValueError("addresses is a list")
-                    return self.send_json(200, {"success": True, **service.claimable_many([puzzle_hash_of(str(x)) for x in raw])})
+                    many = service.claimable_many if path == "/api/v1/claimable" else service.claimed_many
+                    return self.send_json(200, {"success": True, **many([puzzle_hash_of(str(x)) for x in raw])})
                 # A 🔐 lock's actions as the distributor's guardian or admin (owner, 2026-11-25 veto;
                 # 2026-11-26 resolve, rotate, cancel-rotation, reclaim). The Forge router calls these
                 # over the compose network when a lock proposes and executes one; Caddy refuses

@@ -420,6 +420,7 @@ class ClaimSequencer:
                 return {"pushed": False, "error": str(e)}
             with svc.lock:
                 d.apply_batch(batch)
+                svc.record_claims(batch.placed, at)
             for p in take:
                 p.status, p.height, p.detail = "confirmed", at, None
             return {"pushed": True, "requests": len(take), "claims": len(batch.placed),

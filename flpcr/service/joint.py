@@ -257,9 +257,10 @@ class JointClaims:
                 for h in hosted:
                     h.service.boot()
                 return {"pushed": False, "error": p.detail}
-            for h, b in zip(hosted, batches):
+            for h, b, at in zip(hosted, batches, heights):
                 with h.service.lock:
                     h.service.d.apply_batch(b)
+                    h.service.record_claims(b.placed, at)
         p.status, p.height, p.detail = "confirmed", max(heights), None
         return {"pushed": True, "parts": len(hosted), "claims": sum(len(r) for _, r in p.parts), "height": p.height}
 

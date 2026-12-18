@@ -183,6 +183,37 @@ class TestSequencer(unittest.TestCase):
         claim = out["holders"][0]["claims"][0]
         self.assertEqual((claim["claimable"], claim["claimed"]), (0, owed))
 
+    def test_claim_history_for_a_whole_wallet(self):
+        """`claimed_many` (the 🪎 tab's "claimed" card): each landed claim with its height and
+        amount, logged when the service's own batch confirms, and the same history again after a
+        boot rebuilds it from the chain's claim actions. `earning_since` is the first root's start."""
+        x, y = self.holders[0], self.holders[1]
+        stranger = self.w.sim.bls(0)
+        before = self.svc.claimed_many([x.puzzle_hash, y.puzzle_hash, stranger.puzzle_hash])
+        # Earning, nothing claimed yet: listed with no claims; a stranger is left out.
+        self.assertEqual([(h["puzzle_hash"], h["claims"]) for h in before["holders"]],
+                         [(x.puzzle_hash.hex(), []), (y.puzzle_hash.hex(), [])])
+        first_root = min(self.svc.s.roots.values(), key=lambda r: r.root_id)
+        self.assertEqual(before["holders"][0]["earning_since"], first_root.start)
+        owed = self.leaf(x.puzzle_hash)["claimable"]
+        self.seq.submit(self.key_request([x]))
+        out = self.seq.run_batch(wait=5, poll=0)
+        self.assertTrue(out["pushed"], out)
+        logged = self.svc.claimed_many([x.puzzle_hash])["holders"][0]["claims"]
+        self.assertEqual(logged, [{"height": out["height"], "campaign": self.c.id.hex(), "amount": owed}])
+        # A boot rebuilds it from the chain: same claim, same amount, its confirmed height.
+        self.svc.boot()
+        rebuilt = self.svc.claimed_many([x.puzzle_hash, y.puzzle_hash])["holders"]
+        self.assertEqual([(c["campaign"], c["amount"]) for c in rebuilt[0]["claims"]], [(self.c.id.hex(), owed)])
+        self.assertLessEqual(abs(rebuilt[0]["claims"][0]["height"] - out["height"]), HEIGHT_WINDOW)
+        self.assertEqual(rebuilt[1]["claims"], [])
+        # Logging a batch the boot already read adds nothing (claimed_to is at its cumulative).
+        req = types.SimpleNamespace(campaign_id=self.c.id, puzzle_hash=x.puzzle_hash, cumulative=owed)
+        self.svc.record_claims([req], out["height"] + 5)
+        self.assertEqual(len(self.svc.claimed_many([x.puzzle_hash])["holders"][0]["claims"]), 1)
+        with self.assertRaisesRegex(ValueError, "at most"):
+            self.svc.claimed_many([stranger.puzzle_hash] * (self.svc.MAX_CLAIMABLE_BATCH + 1))
+
     def test_a_wallet_lookup_reads_the_node_once_and_never_under_the_lock(self):
         """Audit 2026-11-10, CS-03. `claimable` called the node for the peak under the service
         lock, once per address: a 6,000-address lookup held every read for about 15 minutes."""
