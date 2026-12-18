@@ -4,15 +4,22 @@ real collection: every NFT its DID minted, and every owner each one has had.
 
 Answers are cached: a spent coin never changes, and an unspent coin is
 re-read only when asked again after `refresh`.
+
+With a `settled` store (flpcr.chain.settled.SettledStore) and a `settled_height` (the highest
+height no reorg can undo), what is spent at or below that height is also kept on disk and read
+from there first, so a restart does not read a distributor's whole history from the node again.
+A child list read from the store carries no spent heights (it may have been written while a child
+was unspent): ask `coin_state` for a child's.
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from chia_wallet_sdk import Coin, CoinSpend, CoinState
 
 from ..lp_crawl import Rpc, node_rpc
+from .settled import SettledStore
 
 
 def _hex(value: str) -> bytes:
@@ -27,9 +34,13 @@ def _state(rec: dict) -> CoinState:
 
 
 class NodeReader:
-    def __init__(self, rpc: Rpc):
+    def __init__(self, rpc: Rpc, settled: Optional[SettledStore] = None,
+                 settled_height: Optional[Callable[[], Optional[int]]] = None):
         self.rpc = rpc
         self.calls = 0
+        self.settled = settled
+        self.settled_height = settled_height
+        self.from_store = 0  # answers the store gave instead of the node
         self._states: Dict[bytes, Optional[CoinState]] = {}
         self._children: Dict[bytes, List[CoinState]] = {}
         self._spends: Dict[bytes, Optional[CoinSpend]] = {}
@@ -50,23 +61,53 @@ class NodeReader:
         self.calls += 1
         return self.rpc(endpoint, body)
 
+    def _is_settled(self, state: Optional[CoinState]) -> bool:
+        """Spent at or below the settled height: nothing the node says about it can change."""
+        if self.settled is None or self.settled_height is None or state is None or state.spent_height is None:
+            return False
+        try:
+            below = self.settled_height()
+        except Exception:  # noqa: BLE001 -- no height, no write; the read itself stands
+            return False
+        return below is not None and state.spent_height <= below
+
     def coin_state(self, coin_id: bytes) -> Optional[CoinState]:
+        if coin_id not in self._states and self.settled is not None:
+            kept = self.settled.state(coin_id)
+            if kept is not None:
+                self.from_store += 1
+                self._states[coin_id] = kept
         if coin_id not in self._states:
             try:
                 rec = self._call("get_coin_record_by_name", {"name": "0x" + coin_id.hex()}).get("coin_record")
             except RuntimeError:  # coinset answers "not found" as an error
                 rec = None
             self._states[coin_id] = _state(rec) if rec else None
+            if self._is_settled(self._states[coin_id]):
+                self.settled.put_state(self._states[coin_id])
         return self._states[coin_id]
 
     def children(self, coin_id: bytes) -> List[CoinState]:
+        if coin_id not in self._children and self.settled is not None:
+            kept = self.settled.children(coin_id)
+            if kept is not None:
+                self.from_store += 1
+                self._children[coin_id] = kept
         if coin_id not in self._children:
+            # Read whether the parent is settled before its children: a child list is final only
+            # once the parent's spend (which made every child) can no longer be undone.
+            parent_settled = self.settled is not None and self._is_settled(self.coin_state(coin_id))
             out = self._call("get_coin_records_by_parent_ids",
                              {"parent_ids": ["0x" + coin_id.hex()], "include_spent_coins": True})
             kids = [_state(r) for r in out.get("coin_records") or []]
             for k in kids:
                 self._states.setdefault(k.coin.coin_id(), k)
             self._children[coin_id] = kids
+            if parent_settled:
+                self.settled.put_children(coin_id, kids)
+                for k in kids:  # a child list carries each child's record: keep the settled ones too
+                    if self._is_settled(k):
+                        self.settled.put_state(k)
         return self._children[coin_id]
 
     def coin_spend(self, coin_id: bytes) -> Optional[CoinSpend]:
@@ -74,7 +115,15 @@ class NodeReader:
             state = self.coin_state(coin_id)
             if state is None or state.spent_height is None:
                 return None
+            if self.settled is not None:
+                kept = self.settled.spend(coin_id, state.coin)
+                if kept is not None:
+                    self.from_store += 1
+                    self._spends[coin_id] = kept
+                    return kept
             sol = self._call("get_puzzle_and_solution",
                              {"coin_id": "0x" + coin_id.hex(), "height": state.spent_height})["coin_solution"]
             self._spends[coin_id] = CoinSpend(state.coin, _hex(sol["puzzle_reveal"]), _hex(sol["solution"]))
+            if self._is_settled(state):
+                self.settled.put_spend(self._spends[coin_id])
         return self._spends[coin_id]

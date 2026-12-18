@@ -13,6 +13,15 @@ distributors for 15 minutes. So:
   * `COINSET_API_KEY` (an `Authorization: Bearer cs_<key_id>_<secret>` key, coinset's documented
     form) is sent to coinset hosts only, never to a fallback, and never logged.
 
+Owner, 2026-12-18: after a deploy, coinset answered the restarted mainnet service with HTTP 503 and
+7 of its 8 distributors stayed unlisted for ~10 minutes; each boot is hundreds of reads, 4 boots
+at once ("are we calling to many thins from coinset and need to stagger api calls?"). So:
+
+  * reads are paced: at most `rate` a second across every thread sharing this NodeSet
+    (FLPCR_NODE_RPS, default 15; 0 = unpaced). Pushes are never held back;
+  * a read asked again waits longer each round, with jitter, so threads that failed together do
+    not all come back in the same second.
+
 Nodes come from the environment only (FLPCR_NODE_URL, FLPCR_NODE_FAILOVER_URLS), never from a
 request. A fallback that is not a plain https URL is ignored: no credentials, no query string.
 """
@@ -20,7 +29,9 @@ request. A fallback that is not a plain https URL is ignored: no credentials, no
 from __future__ import annotations
 
 import json
+import random
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -29,6 +40,9 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 
 Rpc = Callable[[str, dict], dict]
+
+# Reads a second a NodeSet from the environment allows, when FLPCR_NODE_RPS is not set.
+DEFAULT_RATE = 15.0
 
 # What "did not answer" means: the request never got an answer worth reading.
 NO_ANSWER = (urllib.error.URLError, TimeoutError, ConnectionError, OSError)
@@ -69,12 +83,33 @@ class NodeSet:
     timeout: float = 120
     opener: Optional[Callable] = field(default=None, repr=False)  # tests: (Request, timeout) -> bytes
     key_refused: bool = field(default=False, repr=False)  # coinset answered the key with 401/403
+    rate: float = 0.0  # reads a second, across threads; 0 = unpaced (main sets FLPCR_NODE_RPS, default 15)
+    sleep: Callable[[float], None] = field(default=time.sleep, repr=False)  # tests: record, don't wait
+    _pace_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _next_read: float = field(default=0.0, repr=False, compare=False)
 
     @classmethod
     def from_env(cls, env, primary: str, **kw) -> "NodeSet":
         key = str(env.get("COINSET_API_KEY", "") or env.get("FLPCR_COINSET_API_KEY", "")).strip() or None
+        raw = str(env.get("FLPCR_NODE_RPS", "") or "").strip()
+        try:
+            rate = max(0.0, float(raw)) if raw else DEFAULT_RATE
+        except ValueError:
+            rate = DEFAULT_RATE
+        kw.setdefault("rate", rate)
         return cls(primary.rstrip("/"), tuple(parse_failovers(env.get("FLPCR_NODE_FAILOVER_URLS", ""), primary)),
                    key, **kw)
+
+    def _pace(self) -> None:
+        """Hold a read until its turn: reads are spaced 1/rate seconds apart, whichever thread asks."""
+        if self.rate <= 0:
+            return
+        with self._pace_lock:
+            now = time.monotonic()
+            at = max(now, self._next_read)
+            self._next_read = at + 1.0 / self.rate
+        if at > now:
+            self.sleep(at - now)
 
     @property
     def urls(self) -> List[str]:
@@ -116,6 +151,7 @@ class NodeSet:
         """The first answer of the nodes, in order; the last node's error when none answers."""
         last: Optional[BaseException] = None
         for url in self.urls:
+            self._pace()
             try:
                 return self._send(url, endpoint, body)
             except NO_ANSWER as e:
@@ -145,7 +181,8 @@ class NodeSet:
 
     def rpc(self, attempts: int = 1, pause: float = 5.0) -> Rpc:
         """A read function over these nodes, for NodeReader and the LP crawl: `attempts` rounds of
-        every node, `pause` x round seconds apart; a node's `success: false` is an error."""
+        every node, the wait before round n+1 about `pause` x 2^(n-1) seconds (jittered by up to half
+        either way); a node's `success: false` is an error."""
         def call(endpoint: str, body: dict) -> dict:
             for attempt in range(attempts):
                 try:
@@ -153,13 +190,18 @@ class NodeSet:
                 except NO_ANSWER:
                     if attempt + 1 >= attempts:
                         raise
-                    time.sleep(pause * (attempt + 1))
+                    self.sleep(backoff(pause, attempt))
                     continue
                 if not out.get("success", True):
                     raise RuntimeError(f"{endpoint}: {out.get('error')}")
                 return out
             raise RuntimeError("unreachable")
         return call
+
+
+def backoff(pause: float, attempt: int) -> float:
+    """The wait after failed round `attempt` (0-based): pause x 2^attempt, times 0.5-1.5."""
+    return pause * (2 ** attempt) * random.uniform(0.5, 1.5)
 
 
 def as_nodes(node) -> NodeSet:
