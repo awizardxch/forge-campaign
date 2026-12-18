@@ -35,7 +35,7 @@ from typing import Dict, List, Optional
 from chia_wallet_sdk import Clvm, CoinSpend, PublicKey, Signature
 
 from .chain import NodeBusy, PushRefused
-from .sequencer import MAX_REQUEST_CLAIMS, MIN_FEE_PER_COST, ClaimSequencer, _bundle
+from .sequencer import CLAIM_WAIT_SECONDS, MAX_REQUEST_CLAIMS, MIN_FEE_PER_COST, ClaimSequencer, _bundle
 
 MAX_PARTS = 8  # distributors in one joint claim: one per reward asset of a pair, with room
 BUSY_RETRIES = 20  # a node not taking transactions, or a create holding a singleton: tries before refusing
@@ -56,7 +56,7 @@ class JointPending:
 
 
 class JointClaims:
-    def __init__(self, fleet, wait: float = 1800, poll: float = 15, retry_seconds: float = RETRY_SECONDS):
+    def __init__(self, fleet, wait: float = CLAIM_WAIT_SECONDS, poll: float = 15, retry_seconds: float = RETRY_SECONDS):
         self.fleet = fleet
         self.wait, self.poll, self.retry_seconds = wait, poll, retry_seconds
         self.queue: Dict[str, JointPending] = {}
@@ -190,7 +190,15 @@ class JointClaims:
         order = sorted(range(len(hosted)), key=lambda i: hosted[i].launcher_id)
         with ExitStack() as stack:
             for i in order:  # always the same order: two joint claims never wait on each other's lock
-                stack.enter_context(hosted[i].service.write_lock)
+                lock = hosted[i].service.write_lock
+                if not lock.acquire(blocking=False):
+                    # Another transaction on this distributor (a root post, a claim batch) is waiting
+                    # for its block. Said, so the claimant's page shows why nothing has been pushed
+                    # (owner, 2026-12-18: a claim showed only "waiting for a block" for 15 minutes).
+                    p.detail = ("waiting its turn: another transaction on a distributor it claims from is "
+                                "waiting for a block; nothing of yours is pushed yet")
+                    lock.acquire()
+                stack.callback(lock.release)
             if any(h.service.lease.busy() for h in hosted):
                 return {"pushed": False, "retry": True, "error": "a campaign create holds a distributor; waiting"}
             batches = []
@@ -227,9 +235,19 @@ class JointClaims:
                 return {"pushed": False, "error": p.detail}
             p.detail = "pushed; waiting for a block"
             heights = []
+            pushed_spends, signature = spends, p.signature
+
+            def note(text: str) -> None:
+                p.detail = text
             try:
-                for h, successor in zip(hosted, successors):
-                    heights.append(h.service._wait(successor.coin_id(), self.wait, self.poll))
+                # One bundle: the first successor is waited on (and the bundle kept in the mempool,
+                # FlpcrService._wait_pushed); the others land in the same block.
+                for i, (h, successor) in enumerate(zip(hosted, successors)):
+                    if i == 0:
+                        heights.append(h.service._wait_pushed(pushed_spends, signature, successor.coin_id(),
+                                                              self.wait, self.poll, note=note))
+                    else:
+                        heights.append(h.service._wait(successor.coin_id(), max(self.poll * 4, 60), self.poll))
             except RuntimeError as e:
                 p.status, p.detail = "refused", f"pushed but not confirmed: {e}; check your wallet, then claim again"
                 for h in hosted:
