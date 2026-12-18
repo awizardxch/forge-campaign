@@ -41,6 +41,11 @@ class EngineState:
     # The link log prefix the last posted root committed (SPEC §6.8).
     link_count: int = 0
     links_hash: bytes = EMPTY_LOG_HASH
+    # Catch-up after an adopted root (2026-12-18): campaign id -> holder -> what the holder's
+    # exact accrual exceeds `accrued` by. Positive: the posted roots paid the holder too little;
+    # negative: too much. `accrued + owed` is what the engine computes from the chain. Settled
+    # from new emission only (`settle`), so no cumulative ever falls and no total moves.
+    owed: Dict[bytes, Dict[bytes, Fraction]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -312,6 +317,53 @@ def accrue(campaign: Campaign, source: Source, start: int, end: int) -> Balances
     return dict(credit)
 
 
+# --- catch-up after an adopted root -----------------------------------------------
+
+
+def settle(
+    before: Dict[bytes, Fraction],
+    after: Dict[bytes, Fraction],
+    owed: Dict[bytes, Fraction],
+) -> Tuple[Dict[bytes, Fraction], Dict[bytes, Fraction]]:
+    """One campaign's new accrual (`before` -> `after`) with what adopted roots left owed settled
+    from it: an overpaid holder's new credit, up to what it was overpaid, goes to the underpaid
+    holders, each in proportion to what it is owed and never past it. Returns (accrual, owed).
+
+    Nothing leaves the campaign (the sum of `after` is kept), no holder's accrual falls below
+    `before`, and `accrual + owed` per holder is what it was before plus its own new credit."""
+    under = {ph: x for ph, x in owed.items() if x > 0}
+    gives: Dict[bytes, Fraction] = {}
+    for ph, x in owed.items():
+        if x < 0:
+            new = after.get(ph, Fraction(0)) - before.get(ph, Fraction(0))
+            if new > 0:
+                gives[ph] = min(new, -x)
+    paid, due = sum(gives.values(), Fraction(0)), sum(under.values(), Fraction(0))
+    if not paid or not due:
+        return after, owed
+    if paid > due:  # the last of the debt: take only what is owed, pro rata
+        gives = {ph: g * due / paid for ph, g in gives.items()}
+        paid = due
+    accrual, left = dict(after), dict(owed)
+    for ph, g in gives.items():
+        accrual[ph] -= g
+        left[ph] += g
+    for ph, x in under.items():
+        g = paid * x / due
+        accrual[ph] = accrual.get(ph, Fraction(0)) + g
+        left[ph] -= g
+    return accrual, {ph: x for ph, x in left.items() if x}
+
+
+def _settle_all(state: EngineState, accrued: Dict[bytes, Dict[bytes, Fraction]], live) -> Dict[bytes, Dict[bytes, Fraction]]:
+    """`settle` every live campaign with something owed; updates `accrued` in place, returns the owed left."""
+    owed = {cid: dict(v) for cid, v in state.owed.items()}
+    for cid in sorted(live):
+        if owed.get(cid):
+            accrued[cid], owed[cid] = settle(state.accrued.get(cid, {}), accrued.get(cid, {}), owed[cid])
+    return {cid: v for cid, v in owed.items() if v}
+
+
 # --- one root for one distributor ----------------------------------------------
 
 
@@ -349,6 +401,7 @@ def preview_accrued(
                     if x:
                         acc[ph] = acc.get(ph, Fraction(0)) + x
     live = {c.id for c in campaigns}
+    _settle_all(state, accrued, live)
     return {cid: v for cid, v in accrued.items() if cid in live}
 
 
@@ -386,6 +439,7 @@ def run_epoch(
     # Only the campaigns passed in: a reclaimed campaign has left the
     # distributor, and a root naming it would be refused.
     live = {c.id for c in campaigns}
+    owed = _settle_all(state, accrued, live)
     rows = sorted(
         (cid, ph, int(x))  # int() floors a non-negative Fraction
         for cid, by_holder in accrued.items()
@@ -411,5 +465,5 @@ def run_epoch(
 
     root_id = state.root_id + 1
     links_hash = log_hash(links)
-    new_state = EngineState(state.distributor_id, root_id, end, accrued, len(links), links_hash)
+    new_state = EngineState(state.distributor_id, root_id, end, accrued, len(links), links_hash, owed)
     return new_state, Root(state.distributor_id, root_id, start, end, root, dict(totals), claims, len(links), links_hash)

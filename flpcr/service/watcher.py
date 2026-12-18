@@ -352,7 +352,7 @@ class Watcher:
             try:
                 engine, root = run_epoch(engine, covered, self.source_for(covered), posted["end"])
             except Exception as e:  # noqa: BLE001
-                adopted = self._adopt(engine_before, rid, posted, covered, report) if int(rid) < through else None
+                adopted = self._adopt(engine_before, rid, posted, covered, report, None) if int(rid) < through else None
                 if adopted is None:
                     report.reasons.append(f"root {rid}: the engine could not replay it ({type(e).__name__}: {e})")
                     return None
@@ -362,7 +362,7 @@ class Watcher:
                                       "the source is missing data, or the root was made up")
                 return None
             if int(rid) < through and root.root.hex() != posted["root"]:
-                adopted = self._adopt(engine_before, rid, posted, covered, report)
+                adopted = self._adopt(engine_before, rid, posted, covered, report, engine)
                 if adopted is not None:
                     engine, root = adopted
                 else:
@@ -370,7 +370,7 @@ class Watcher:
             expected = root
         return expected
 
-    def _adopt(self, engine: EngineState, rid: str, posted: dict, covered, report: "Report"):
+    def _adopt(self, engine: EngineState, rid: str, posted: dict, covered, report: "Report", rebuilt=None):
         """(engine, root) from the manifest of an earlier root the owner named for adoption, or None."""
         from .adopt import AdoptionRefused, adopt
         if self.adoptions is None or not self.adoptions.names(self.launcher_id, int(rid)):
@@ -386,7 +386,7 @@ class Watcher:
             report.notes.append(f"root {rid} is named for adoption, but its manifest was not found")
             return None
         try:
-            adopted = adopt(engine, rid, posted, found, covered)
+            adopted = adopt(engine, rid, posted, found, covered, rebuilt)
         except AdoptionRefused as e:
             report.notes.append(str(e))
             return None

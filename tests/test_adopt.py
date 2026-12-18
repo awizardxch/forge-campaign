@@ -91,17 +91,26 @@ class TestAdopt(unittest.TestCase):
         self.assertIsNone(svc.s.roots[2].claim_for(self.c.id, self.bob))
         self.assertEqual(svc.s.engine.accrued[self.c.id][self.alice], r2.claim_for(self.c.id, self.alice).cumulative)
 
-        # The operator's next root comes from the fixed crawl, on top of what root 2 paid.
+        # What root 2 paid Alice past her share, Bob is owed: the engine carries both.
+        owed = svc.status()["catch_up"][self.c.id.hex()]
+        self.assertGreater(owed[self.bob.hex()], 0)
+        self.assertAlmostEqual(owed[self.alice.hex()], -owed[self.bob.hex()], delta=1)
+
+        # The operator's next root comes from the fixed crawl, and settles that from Alice's new
+        # credit: root 3's window outweighs the debt, so root 3 pays both exactly the fixed crawl's.
         self.w.d = svc.d
         self.w.advance_to(self.c.start + 32)
         self.assertEqual(svc.operator_step(wait=5, poll=0)["root_id"], 3)
         r3 = svc.s.roots[3]
-        bob3, alice3 = r3.claim_for(self.c.id, self.bob).cumulative, r3.claim_for(self.c.id, self.alice).cumulative
-        alice_gain = alice3 - r2.claim_for(self.c.id, self.alice).cumulative
-        self.assertEqual(round(alice_gain / bob3), 3)  # 3:1 from root 3's window on
+        exact, _ = run_epoch(EngineState(self.w.launcher_id, height=self.c.start), [self.c], self.fixed, r3.end)
+        for ph in (self.alice, self.bob):
+            self.assertEqual(r3.claim_for(self.c.id, ph).cumulative, int(exact.accrued[self.c.id][ph]))
+        self.assertEqual(svc.s.engine.owed, {})
+        self.assertGreaterEqual(r3.claim_for(self.c.id, self.alice).cumulative, r2.claim_for(self.c.id, self.alice).cumulative)
 
         # The watcher, given the same names, replays pending root 3 over the adopted ones: MATCH. One
-        # without them lists roots 1 and 2 as earlier mismatches, and finds root 3 wrong.
+        # without them lists roots 1 and 2 as earlier mismatches; root 3, settled to the fixed
+        # crawl's exact cumulatives, it replays as the chain has it.
         named = Watcher(SimChain(self.w.sim), self.w.launcher_id, lambda cs: self.fixed,
                         manifests=manifest_lookup(str(self.manifests)), puzzles_factory=lambda: self.w.puzzles,
                         adoptions=Adoptions.parse(f"{self.w.launcher_id.hex()}:1-2"))
@@ -111,7 +120,7 @@ class TestAdopt(unittest.TestCase):
         unnamed = Watcher(SimChain(self.w.sim), self.w.launcher_id, lambda cs: self.fixed,
                           manifests=manifest_lookup(str(self.manifests)), puzzles_factory=lambda: self.w.puzzles)
         report = unnamed.check()
-        self.assertNotEqual(report.status, MATCH)
+        self.assertEqual(report.status, MATCH)
         self.assertEqual([e["root_id"] for e in report.earlier], [1, 2])
 
         # A fresh host with the same names rebuilds root 3 in full; one without them stops at root 1.
