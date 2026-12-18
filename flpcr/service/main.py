@@ -273,7 +273,7 @@ def main() -> int:
     except ValueError as e:
         print(f"adoptions: {e}", file=sys.stderr)
         return 2
-        fleet = Fleet(chain, network, bytes.fromhex(launcher) if launcher else None, source_for, operator=operator,
+    fleet = Fleet(chain, network, bytes.fromhex(launcher) if launcher else None, source_for, operator=operator,
                   operators=operators, router_sk=router_sk, template=template,
                   rules=rules_from_env(env.get("FLPCR_ROUTER_RULES", ""), env.get("FLPCR_POST_FEE", ""),
                                        env.get("FLPCR_MIN_OPERATOR_FEE", "")), pools=cached(lambda: forge_pool_infos(api)),
