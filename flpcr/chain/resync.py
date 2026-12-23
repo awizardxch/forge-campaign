@@ -153,10 +153,13 @@ def _decode(clvm: Clvm, spend) -> Tuple[Program, List[Tuple[Program, Program]]]:
     if inner is None or len(inner.args) != 3:
         raise ResyncError("the singleton's inner puzzle is not an action layer")
     state = inner.args[2]
-    inner_solution = to_list(solution)[2]
-    leaves = inner_solution.first()
-    selectors = to_list(inner_solution.rest().first())
-    solutions = to_list(inner_solution.rest().rest().first())
+    # The build is not known yet, so the spend may be anyone's: hint a launcher for this host and the
+    # reveal can hold any shape.
+    arguments = to_list(solution)
+    parts = to_list(arguments[2]) if len(arguments) > 2 else []
+    if len(parts) < 3:
+        raise ResyncError("the spend's solution is not an action layer's")
+    leaves, selectors, solutions = parts[0], to_list(parts[1]), to_list(parts[2])
     if len(selectors) != len(solutions):
         raise ResyncError("selectors and solutions do not pair up")
     # The builder lists selectors in reverse action order (driver._action_layer_spend).

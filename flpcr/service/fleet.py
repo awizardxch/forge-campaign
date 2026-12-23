@@ -111,6 +111,7 @@ class Fleet:
     def __post_init__(self) -> None:
         self.hosted: Dict[bytes, Hosted] = {}
         self.rejected: Dict[bytes, str] = {}
+        self.failed: Dict[bytes, int] = {}  # hinted, and not read for an error of the node's or the coin's: how often
         self.retry_at: Dict[bytes, Tuple[float, float]] = {}  # refused, to be read again: (when, the wait before it)
         self.unread = 0  # discovery passes in a row that a read failed in; 0 once one is whole
         self.pin: Optional[BuildPin] = None
@@ -296,27 +297,31 @@ class Fleet:
         launcher_hash = Constants.singleton_launcher_hash()
         self.unread += 1  # until this pass is whole, also when the next line raises
         hinted = [c for hint in self.pin.hints for c in self.chain.hinted(hint)]
-        todo: List[bytes] = []
+        # Anyone can hint a launcher for this host, so those that failed before wait behind the rest:
+        # a few that never read must not take every place in the pass.
+        known: List[bytes] = []
         for coin in hinted:
             if coin.puzzle_hash != launcher_hash or coin.amount != 1:
                 continue
             lid = coin.coin_id()
-            if lid in self.hosted or lid in self.rejected or lid in todo:
+            if lid in self.hosted or lid in self.rejected or lid in known:
                 continue
-            if len(todo) >= MAX_NEW_PER_PASS:
-                break
-            todo.append(lid)
+            known.append(lid)
+        self.failed = {lid: self.failed[lid] for lid in known if lid in self.failed}
+        todo = sorted(known, key=lambda lid: self.failed.get(lid, 0))[:MAX_NEW_PER_PASS]
         added, whole = [], True
         for lid, error in self._adopt_all(todo):
             if error is None:
                 added.append(lid)
             elif isinstance(error, ResyncError):
-                if "never spent" not in str(error):  # an unspent eve may still be initialized: try again later
-                    self._refuse(lid, error, f"resync: {error}")
+                self._refuse(lid, error, f"resync: {error}")  # an unspent eve is read again, ever less often
             elif isinstance(error, NotPinned):
                 self._refuse(lid, error, str(error))
             else:  # a node error: tried again next pass (its traceback is printed by _adopt_all)
+                self.failed[lid] = self.failed.get(lid, 0) + 1
                 whole = False
+                continue
+            self.failed.pop(lid, None)
         if whole:
             self.unread = 0
         return added
