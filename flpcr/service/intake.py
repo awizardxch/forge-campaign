@@ -220,6 +220,9 @@ def _int(body: dict, key: str, default=None) -> Optional[int]:
     return int(v)
 
 
+FORGE_ROLES = ("admin", "dev")  # the router's roles (api/_adminSession.js rolesFor)
+
+
 class CampaignIntake:
     def __init__(self, service, pools: Callable[[], Dict[bytes, PoolInfo]], rules: RouterRules = RouterRules(),
                  router_sk: Optional[SecretKey] = None, lease_seconds: float = LEASE_SECONDS,
@@ -333,9 +336,20 @@ class CampaignIntake:
                 break
         return campaign
 
-    def check_creator(self, creator: bytes, proof: Optional[dict] = None) -> None:
+    def check_creator(self, creator: bytes, proof: Optional[dict] = None, kind: Optional[Kind] = None) -> None:
         """The creation gate, if there is one: refuses a creator it does not admit. `proof` is the
-        wallet's connect-time proof (gate_proof_of), which lets a 🪄⚡️ Spellpower NFT holder in."""
+        wallet's connect-time proof (gate_proof_of), which lets a 🪄⚡️ Spellpower NFT holder in.
+        A restricted kind (RouterRules.restricted_kinds) takes the Forge's admin or dev wallets
+        alone: no NFT opens it, and with no role to read, nobody creates it."""
+        if kind is not None and kind in self.rules.restricted_kinds:
+            role = getattr(self.create_gate, "role", None)
+            if role is None:
+                raise NotRoutable(f"{kind.name} campaigns are limited to the Forge's own wallets, and this service cannot tell them")
+            held, why = role(creator)
+            if held not in FORGE_ROLES:
+                raise NotRoutable(why or f"{kind.name} campaigns are limited to the Forge's admin and dev wallets for now, "
+                                         "and this creator address is not one")
+            return
         if self.create_gate is None:
             return
         allowed, why = self.create_gate(creator, proof) if proof is not None else self.create_gate(creator)
@@ -356,7 +370,7 @@ class CampaignIntake:
         return int(getattr(self.service, "every", None) or self.every_default or 180)
 
     def check_route(self, campaign: Campaign, height: Optional[int] = None, proof: Optional[dict] = None) -> None:
-        self.check_creator(campaign.creator, proof)
+        self.check_creator(campaign.creator, proof, campaign.kind)
         pools = self.pools()
         if campaign.kind == Kind.LP_HOLD:
             info = pools.get(campaign.target)
@@ -400,7 +414,10 @@ class CampaignIntake:
         create dialog shows the same floor the quote enforces."""
         if asset is None:
             asset = self.service.d.cfg.reward_asset
-        out = {"reward_asset": asset.hex(), "kinds": sorted(k.name for k in self.rules.kinds),
+        out = {"reward_asset": asset.hex(),
+               # `kinds` is what any admitted creator may create; `restricted_kinds` needs a Forge role.
+               "kinds": sorted(k.name for k in self.rules.kinds - self.rules.restricted_kinds),
+               "restricted_kinds": sorted(k.name for k in self.rules.restricted_kinds),
                "min_claim_window": self.rules.min_claim_window, "max_claim_window": self.rules.max_claim_window,
                "max_start_lead": self.rules.max_start_lead,
                "max_live_per_creator": self.rules.max_live_per_creator,
@@ -554,7 +571,7 @@ class CampaignIntake:
             raise ValueError("the spend bundle has no coin spends")
         is_cat = c.reward_asset != XCH
         try:  # the gate may have changed since the quote, and the NFT that opened it may have moved
-            self.check_creator(c.creator, q.gate_proof)
+            self.check_creator(c.creator, q.gate_proof, c.kind)
         except NotRoutable as e:
             raise ValueError(f"not routable: {e}") from e
         xch, cats = [], []
@@ -791,7 +808,7 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, po
     from chia_wallet_sdk import Address
 
     prefix = {"mainnet": "xch", "testnet11": "txch"}[network]
-    seen: Dict[bytes, Tuple[float, Tuple[bool, str]]] = {}
+    seen: Dict[bytes, Tuple[float, Tuple[bool, str], Optional[str]]] = {}
     lock = threading.Lock()
 
     def read(url: str) -> dict:
@@ -844,22 +861,34 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, po
             return verdict
         return holder(creator, Address(creator, prefix).encode(), proof)
 
-    def listed(creator: bytes) -> Tuple[bool, str]:
+    def answer(creator: bytes) -> Tuple[Tuple[bool, str], Optional[str]]:
+        """The router's word on this address: its gate's verdict, and the Forge role it holds."""
         now = _time.time()
         with lock:
             hit = seen.get(creator)
             if hit is not None and now - hit[0] < ttl:
-                return hit[1]
+                return hit[1], hit[2]
         address = Address(creator, prefix).encode()
         try:
             probe = read(f"{api.rstrip('/')}/api/forge-create?probe=gate&address={urllib.parse.quote(address)}")
         except Exception:  # noqa: BLE001 -- fail closed, and do not remember it
-            return False, "the Forge's creation gate could not be read; try again shortly"
+            return (False, "the Forge's creation gate could not be read; try again shortly"), None
         verdict = (bool(probe.get("allowed")), why_not(probe)) if probe.get("success") else \
             (False, "the Forge's creation gate could not be read; try again shortly")
+        held = probe.get("role") if probe.get("success") and probe.get("role") in FORGE_ROLES else None
         with lock:
-            seen[creator] = (now, verdict)
-        return verdict
+            seen[creator] = (now, verdict, held)
+        return verdict, held
 
+    def listed(creator: bytes) -> Tuple[bool, str]:
+        return answer(creator)[0]
+
+    def role(creator: bytes) -> Tuple[Optional[str], str]:
+        """The Forge role this address holds ("admin", "dev" or None), and why there is none when the
+        router could not be read (a refusal by the gate says nothing about the role)."""
+        (_, why), held = answer(creator)
+        return held, why if "could not be read" in why else ""
+
+    gate.role = role  # type: ignore[attr-defined] -- check_creator asks it for a restricted kind
     gate.spellpower = spellpower  # type: ignore[attr-defined] -- terms() says so to the page
     return gate

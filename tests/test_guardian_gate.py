@@ -13,8 +13,9 @@
 
 import unittest
 
-from test_intake import HAVE_CHAIN, IntakeWorld
+from test_intake import ASSET, HAVE_CHAIN, IntakeWorld
 
+from flpcr import Kind
 from flpcr.router import DEFAULT_MIN_OPERATOR_FEE, EXTRA_POSTS, RouterRules, operator_fee
 
 if HAVE_CHAIN:
@@ -24,6 +25,7 @@ if HAVE_CHAIN:
     from flpcr.service.chain import bundle_json
     from flpcr.service.intake import gate_proof_of, router_create_gate
     from flpcr.service.lease import LeaseBusy
+    from flpcr.service.main import rules_from_env
     from flpcr.service.sequencer import ClaimSequencer, Pending
 
 
@@ -167,6 +169,88 @@ class TestCreationGate(unittest.TestCase):
         q = x.intake.quote(x.request())
         self.assertEqual(x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})["status"], "created")
         self.assertTrue(x.intake.terms()["create_gate"]["gated"])
+
+
+@unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
+class TestRestrictedKinds(unittest.TestCase):
+    """Owner, 2026-12-23: NFT and CAT campaigns on mainnet are for the Forge's admin and dev wallets for now."""
+
+    def world(self, role="admin", kinds=(Kind.NFT_HOLD, Kind.CAT_HOLD), ttl=0.0, **answer):
+        x = IntakeWorld(rules=RouterRules.permissive(restricted_kinds=frozenset(kinds)))
+        x.svc.source_for.check = lambda campaign: None  # every holder is read
+        self.says = {"success": True, "gated": True, "mode": "list", "allowed": True, "role": role, **answer}
+        self.asked = []
+
+        def fetch(url):
+            self.asked.append(url)
+            if self.says is None:
+                raise OSError("down")
+            return self.says
+        x.intake.create_gate = router_create_gate(
+            "https://r", "testnet11", ttl=ttl, fetch=fetch, post=lambda url, body: (200, {"success": True, "allowed": True}))
+        return x
+
+    NFT = dict(kind="NFT_HOLD", target=(b"\xdd" * 32).hex())
+    CAT = dict(kind="CAT_HOLD", target=ASSET.hex())
+
+    def test_the_forges_admin_and_dev_wallets_create_them(self):
+        for role in ("admin", "dev"):
+            for ask in (self.NFT, self.CAT):
+                with self.subTest(role=role, kind=ask["kind"]):
+                    x = self.world(role, allowed=role == "admin")  # a dev wallet need not be on the creation list
+                    q = x.intake.quote(x.request(**ask))
+                    self.assertEqual(x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})["status"], "created")
+
+    def test_nobody_else_does_not_even_an_admitted_creator_or_a_spellpower_holder(self):
+        for role in (None, "", "operator", True):
+            for ask in (self.NFT, self.CAT):
+                with self.subTest(role=role, kind=ask["kind"]):
+                    x = self.world(role)
+                    for extra in ({}, {"spellpower_proof": PROOF}):
+                        with self.assertRaisesRegex(ValueError, "limited to the Forge's admin and dev wallets"):
+                            x.intake.quote(x.request(**ask, **extra))
+        self.world(None)
+        x = self.world(None)
+        self.assertTrue(x.intake.quote(x.request())["quote"], "an LP campaign follows the ordinary gate")
+
+    def test_it_fails_closed(self):
+        x = self.world()
+        del self.says["role"]  # a router from before roles
+        with self.assertRaisesRegex(ValueError, "limited to the Forge's admin"):
+            x.intake.quote(x.request(**self.NFT))
+        self.says = None  # a router that does not answer
+        with self.assertRaisesRegex(ValueError, "could not be read"):
+            x.intake.quote(x.request(**self.NFT))
+        for gate in (None, lambda ph: (True, "")):  # creation open to all, or a gate that knows no roles
+            x.intake.create_gate = gate
+            with self.assertRaisesRegex(ValueError, "cannot tell them"):
+                x.intake.quote(x.request(**self.NFT))
+            self.assertTrue(x.intake.quote(x.request())["quote"])
+
+    def test_an_old_answer_does_not_stand_in_for_a_router_that_is_down(self):
+        x = self.world("admin")
+        self.assertTrue(x.intake.quote(x.request(**self.NFT))["quote"])
+        self.says = None
+        with self.assertRaisesRegex(ValueError, "could not be read"):
+            x.intake.quote(x.request(**self.NFT))
+
+    def test_a_role_taken_away_after_the_quote_refuses_the_create(self):
+        x = self.world("dev")
+        q = x.intake.quote(x.request(**self.CAT))
+        self.says = {**self.says, "role": None}
+        with self.assertRaisesRegex(ValueError, "limited to the Forge's admin"):
+            x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})
+
+    def test_terms_and_rules(self):
+        t = self.world().intake.terms()
+        self.assertNotIn("NFT_HOLD", t["kinds"], "an older page offers `kinds` to everyone")
+        self.assertIn("LP_HOLD", t["kinds"])
+        self.assertEqual(t["restricted_kinds"], ["CAT_HOLD", "NFT_HOLD"])
+        r = rules_from_env('{"kinds": ["LP_HOLD", "NFT_HOLD", "CAT_HOLD"], "restricted_kinds": ["NFT_HOLD", "CAT_HOLD"]}')
+        self.assertEqual(r.restricted_kinds, {Kind.NFT_HOLD, Kind.CAT_HOLD})
+        self.assertEqual(rules_from_env("").restricted_kinds, frozenset())
+        with self.assertRaisesRegex(ValueError, "restricted_kinds"):
+            rules_from_env('{"restricted_kinds": ["NFT_HOLD"]}')
 
 
 PROOF = {"message": "Forge fee proof ...", "keys": ["aa" * 48], "payers": [], "signature": "bb" * 96}
