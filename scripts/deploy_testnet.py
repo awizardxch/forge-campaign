@@ -17,6 +17,7 @@ confirmed by watching the successor coin appear. Progress lands in
     python scripts/deploy_testnet.py stray [--amount N] [--asset CAT]   # the mistake: pay the reserve address
     python scripts/deploy_testnet.py refund [--coin ID]                  # revision 2: back to the wallet that paid
     python scripts/deploy_testnet.py sweep [--coin ID] [--to-creator]    # revision 2: the guardian, after the grace
+    python scripts/deploy_testnet.py veto                                # the guardian drops the pending root
     python scripts/deploy_testnet.py status
 
 Roles are this wallet's own derivations (a stand-in; the guardian will be a
@@ -846,6 +847,17 @@ def cmd_delegate(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     commit(state, d, "delegate", result, owner=args.owner, grant=args.grant)
 
 
+def cmd_veto(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
+    """The guardian drops the pending root; the next post carries the same root id."""
+    d = distributor_from(state, puzzles)
+    pending = d.chain_state.pending
+    if pending is None:
+        raise SystemExit("no root pending")
+    _, result = push_calls(wallet, d, [d.veto(peak(), pending.root_id)], f"veto root {pending.root_id}")
+    revoke_root(state, pending.root_id, "vetoed")
+    commit(state, d, "veto", result, root_id=pending.root_id)
+
+
 def cmd_dispute(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     """Anyone contests the pending root with a bond; here the disputer role."""
     d = distributor_from(state, puzzles)
@@ -1077,6 +1089,7 @@ def main() -> int:
     s.add_argument("--force", action="store_true", help="reclaim even while holders still have rewards they could not yet claim")
     s.add_argument("--campaign", help="campaign id prefix; default the newest")
     s = sub.add_parser("delegate"); s.add_argument("--grant", type=int, default=1); s.add_argument("--owner", default="holder")
+    sub.add_parser("veto", help="the guardian drops the pending root")
     sub.add_parser("dispute")
     s = sub.add_parser("resolve"); s.add_argument("--upheld", type=int, default=1, choices=(0, 1))
     s.add_argument("--by", default="guardian", choices=("guardian",))
@@ -1100,7 +1113,7 @@ def main() -> int:
     print(f"wallet {wallet.name}  node {NODE}  state {STATE_FILE.name}")
     state = load()
     {"launch": cmd_launch, "fund-roles": cmd_fund_roles, "create": cmd_create, "post": cmd_post, "claim": cmd_claim, "claim-all": cmd_claim_all,
-     "reclaim": cmd_reclaim, "delegate": cmd_delegate, "rotate": cmd_rotate, "cancel-rotation": cmd_cancel_rotation, "dispute": cmd_dispute, "resolve": cmd_resolve,
+     "reclaim": cmd_reclaim, "delegate": cmd_delegate, "rotate": cmd_rotate, "cancel-rotation": cmd_cancel_rotation, "veto": cmd_veto, "dispute": cmd_dispute, "resolve": cmd_resolve,
      "stray": cmd_stray, "refund": cmd_refund, "sweep": cmd_sweep, "status": cmd_status}[args.cmd](args, wallet, state, puzzles)
     return 0
 
