@@ -11,7 +11,7 @@ if HAVE_CHAIN:
 
     from flpcr.chain.signer import KeySigner
     from flpcr.chain.values import to_program
-    from flpcr.service.chain import bundle_json
+    from flpcr.service.chain import PushRefused, bundle_json
     from flpcr.service.sequencer import FEE_PER_CLAIM
 
 
@@ -133,6 +133,27 @@ class TestJointClaims(unittest.TestCase):
     def test_the_fee_covers_every_claim(self):
         with self.assertRaisesRegex(ValueError, "2 claim\\(s\\) need"):
             self.fx.fleet.joint.submit(self.body(fee=FEE_PER_CLAIM), run=False)
+
+    def test_a_fee_under_the_floor_for_the_bundles_real_cost_is_refused_unpushed(self):
+        """Whatever the mempool's fill: the distributors would wait on a bundle no block takes."""
+        fx = self.fx
+        for lid in (self.la, self.lb):
+            fx.fleet.get(lid).sequencer.fee_per_claim = 1
+        p = fx.fleet.joint.queue[fx.fleet.joint.submit(self.body(fee=100_000_000), run=False)["request"]]
+        pushed, chain = [], fx.fleet.get(self.la).service.chain
+        real = chain.push
+
+        def watch(*a):
+            pushed.append(a)
+            raise PushRefused("pushed under the floor")
+
+        chain.push = watch
+        try:
+            self.assertFalse(fx.fleet.joint.run(p)["pushed"])
+        finally:
+            chain.push = real
+        self.assertEqual((pushed, p.status), ([], "refused"))
+        self.assertIn("under the network's floor", p.detail)
 
     def test_a_distributor_appears_once(self):
         fx = self.fx
