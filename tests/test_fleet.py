@@ -28,7 +28,7 @@ try:
 
     from flpcr.build_pin import BuildPin, NotPinned, canonical_order
     from flpcr.chain.driver import FINALIZER_UPSTREAM, HEIGHT_WINDOW, Distributor, Puzzles
-    from flpcr.chain.resync import resync
+    from flpcr.chain.resync import ReadsDisagree, resync
     from flpcr.chain.signer import KeySigner
     from flpcr.chain.sim import SimWorld
     from flpcr.chain.values import to_program
@@ -37,7 +37,7 @@ try:
     from flpcr.registry import pins_fingerprint
     from flpcr.service.chain import SimChain, bundle_json
     from flpcr.service.core import CampaignService, OperatorKey
-    from flpcr.service.fleet import Fleet
+    from flpcr.service.fleet import RETRY_FIRST, RETRY_MAX, Fleet
     from flpcr.service.http import PostLimit, serve
     from flpcr.service.intake import Moved, PoolInfo, Requote
     from flpcr.service.lease import LeaseBusy
@@ -75,6 +75,19 @@ class HeldChain(SimChain):
         sig = Signature.aggregate([x[1] for x in self.held])
         self.held = []
         self.sim.new_transaction(SpendBundle(spends, sig))
+
+
+class Refreshing:
+    """A reader that notes each `refresh`, as NodeReader has and the simulator does not."""
+
+    def __init__(self, reader, seen):
+        self._reader, self._seen = reader, seen
+
+    def __getattr__(self, name):
+        return getattr(self._reader, name)
+
+    def refresh(self):
+        self._seen.append(1)
 
 
 class FleetWorld:
@@ -372,6 +385,101 @@ class TestDiscovery(unittest.TestCase):
         old_launch = raw_launch(fx)
         fx.fleet.pin = dataclasses.replace(fx.fleet.pin, operator_ph=b"" * 32, operators=(fx.op.puzzle_hash,))
         self.assertEqual(fx.fleet.discover_new(), [old_launch])
+
+    # --- refusals read again (2026-12-23) ---
+
+    def disagreeing(self, lid):
+        """Every resync of `lid` finds the reserve already spent while `self.bad` holds; the fleet's
+        clock is `self.now`. Returns the boots tried, by launcher."""
+        fx, boots, boot = self.fx, [], CampaignService.boot
+        self.bad, self.now = True, 1_000.0
+
+        def flaky(svc):
+            boots.append(svc.launcher_id)
+            if svc.launcher_id == lid and self.bad:
+                raise ReadsDisagree("the replayed reserve coin is not the unspent reserve on chain")
+            return boot(svc)
+
+        for p in (mock.patch.object(CampaignService, "boot", flaky),
+                  mock.patch("flpcr.service.fleet.time.time", lambda: self.now)):
+            p.start()
+            self.addCleanup(p.stop)
+        return boots
+
+    def test_a_read_that_disagreed_is_tried_again_and_hosted(self):
+        fx = self.fx
+        lid = raw_launch(fx)
+        self.disagreeing(lid)
+        self.assertEqual(fx.fleet.discover_new(), [])
+        self.assertIn("unspent reserve on chain; it will be read again", fx.fleet.describe()["refused"][lid.hex()])
+        self.assertNotIn(lid, fx.fleet.hosted, "nothing is hosted on reads that disagree")
+        self.bad = False
+        fx.fleet.step(discover=False, log=lambda m: None)
+        self.assertNotIn(lid, fx.fleet.hosted, "not due yet")
+        self.now += RETRY_FIRST
+        refreshed = []
+        fx.fleet.chain.reader = Refreshing(fx.fleet.chain.reader, refreshed)
+        said = []
+        fx.fleet.step(discover=False, log=said.append)
+        self.assertTrue(refreshed, "the answers that disagreed are forgotten first")
+        self.assertTrue(fx.fleet.get(lid).build_pinned)
+        self.assertEqual((fx.fleet.rejected, fx.fleet.retry_at), ({}, {}))
+        self.assertTrue(any("read again" in m and lid.hex()[:12] in m for m in said))
+
+    def test_retries_wait_longer_each_time_up_to_the_cap(self):
+        fx = self.fx
+        lid = raw_launch(fx)
+        boots = self.disagreeing(lid)
+        fx.fleet.discover_new()
+        waits = []
+        for _ in range(9):
+            due, wait = fx.fleet.retry_at[lid]
+            waits.append(wait)
+            self.now = due - 1
+            tried = len(boots)
+            self.assertEqual(fx.fleet.retry_refused(), [])
+            self.assertEqual(fx.fleet.discover_new(), [])
+            self.assertEqual(len(boots), tried, "not read before it is due, by discovery either")
+            self.now = due
+            fx.fleet.retry_refused()
+            self.assertEqual(len(boots), tried + 1)
+        self.assertEqual(waits[:3], [RETRY_FIRST, 2 * RETRY_FIRST, 4 * RETRY_FIRST])
+        self.assertEqual(waits[-1], RETRY_MAX)
+
+    def test_what_the_chain_revealed_stays_refused(self):
+        """Another build or another router is no node's mistake: never tried again, also when the
+        retry of a disagreeing read is what found it."""
+        fx = self.fx
+        wrong_build = raw_launch(fx, finalizer=FINALIZER_UPSTREAM)
+        wrong_router = raw_launch(fx, router_ph=fx.w.keys.ph("router"))
+        boots = self.disagreeing(wrong_router)
+        fx.fleet.discover_new()
+        self.assertEqual(list(fx.fleet.retry_at), [wrong_router])
+        self.bad = False
+        self.now += RETRY_FIRST
+        self.assertEqual(fx.fleet.retry_refused(), [])
+        self.assertEqual(fx.fleet.retry_at, {})
+        self.assertIn("wrong router", fx.fleet.rejected[wrong_router])
+        self.assertNotIn("read again", fx.fleet.rejected[wrong_router])
+        tried = len(boots)
+        self.now += 10 * RETRY_MAX
+        fx.fleet.retry_refused()
+        self.assertEqual(len(boots), tried)
+        self.assertNotIn(wrong_build, fx.fleet.hosted)
+
+    def test_a_configured_distributor_is_tried_again_too(self):
+        """One named in FLPCR_LAUNCHERS is hosted off the pin, on the retry as at boot."""
+        fx = self.fx
+        off = raw_launch(fx, router_ph=fx.w.keys.ph("router"), asset=ASSET_A)
+        self.disagreeing(off)
+        fleet = fx.new_fleet(discover=False)
+        fleet.configured = [off]
+        fleet.boot()
+        self.assertIn("ReadsDisagree", fleet.rejected[off])
+        self.bad = False
+        self.now += RETRY_FIRST
+        self.assertEqual(fleet.retry_refused(), [off])
+        self.assertFalse(fleet.get(off).build_pinned)
 
     def test_a_distributor_not_born_empty_is_refused_and_never_canonical(self):
         """F-B1 (2026-11-14 conformance review, part B): the launch chooses the eve's State, so a

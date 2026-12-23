@@ -59,11 +59,14 @@ class NodeReader:
         return cls(node_rpc(url))
 
     def refresh(self) -> None:
-        """Forget what may still change: unspent coins and their (empty) child lists."""
+        """Forget what may still change: unspent coins and their (empty) child lists, and an empty
+        child list of a spent coin (a node that had not seen the spend yet)."""
         # A copy first: the fleet boots several distributors at once over one reader, and the HTTP
         # threads read through it too, so another thread may add an entry while this one looks.
         for k in [k for k, s in list(self._states.items()) if s is None or s.spent_height is None]:
             self._states.pop(k, None)
+            self._children.pop(k, None)
+        for k in [k for k, kids in list(self._children.items()) if not kids]:
             self._children.pop(k, None)
 
     def _call(self, endpoint: str, body: dict) -> dict:

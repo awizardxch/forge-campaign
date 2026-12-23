@@ -16,7 +16,9 @@ Which distributors it hosts:
   creates only if it also passes the build pin;
 * every launcher hinted with `BuildPin.hint` on chain (discovery), hosted only if it passes
   the build pin: resynced with this build's leaves, the pinned finalizer, the template's Config
-  with this host's router, and this host's operator. Anything else is refused and remembered.
+  with this host's router, and this host's operator. Anything else is refused and remembered,
+  except a replay the node's own answers contradicted (ReadsDisagree): that one is read again
+  after RETRY_FIRST seconds, then at doubling waits up to RETRY_MAX, and hosted once it passes.
 
 Which takes creates (the race rule, flpcr.build_pin.canonical_order): per reward asset, the
 build-pinned distributor whose launcher confirmed first. Every hosted distributor gets roots,
@@ -43,7 +45,7 @@ from chia_wallet_sdk import Clvm, Constants, SecretKey, standard_puzzle_hash
 
 from ..build_pin import BuildPin, NotPinned, canonical_order
 from ..chain.driver import Puzzles
-from ..chain.resync import ResyncError
+from ..chain.resync import ReadsDisagree, ResyncError
 from ..chain.signer import KeySigner
 from ..registry import pins_fingerprint
 from ..router import RouterRules
@@ -55,6 +57,7 @@ from .joint import JointClaims
 from .sequencer import ClaimSequencer
 
 MAX_NEW_PER_PASS = 16  # discovered launchers tried per pass: hinting coins is free, booting is not
+RETRY_FIRST, RETRY_MAX = 60.0, 3600.0  # seconds until a ReadsDisagree refusal is read again: doubling, capped
 BOOT_WORKERS = 4  # distributors booted at once (main: FLPCR_BOOT_WORKERS); each is a stream of node reads
 
 
@@ -106,6 +109,7 @@ class Fleet:
     def __post_init__(self) -> None:
         self.hosted: Dict[bytes, Hosted] = {}
         self.rejected: Dict[bytes, str] = {}
+        self.retry_at: Dict[bytes, Tuple[float, float]] = {}  # refused, to be read again: (when, the wait before it)
         self.pin: Optional[BuildPin] = None
         self.lock = threading.RLock()
         self.launches = LaunchIntake(self, self.lease_seconds)
@@ -226,7 +230,7 @@ class Fleet:
         configured = [lid for lid in dict.fromkeys(self.configured) if lid not in self.hosted]
         for lid, error in self._adopt_all(configured, configured=True):
             if error is not None:
-                self.rejected[lid] = f"{type(error).__name__}: {error}"
+                self._refuse(lid, error, f"{type(error).__name__}: {error}")
         if self.discover:
             self.discover_new()
 
@@ -244,7 +248,43 @@ class Fleet:
         with self.lock:
             self.hosted.setdefault(launcher_id, h)
             self.rejected.pop(launcher_id, None)
+            self.retry_at.pop(launcher_id, None)
             return self.hosted[launcher_id]
+
+    def _refuse(self, launcher_id: bytes, error: BaseException, why: str) -> None:
+        """Remember why `launcher_id` is not hosted. What the node's answers alone contradicted is
+        due to be read again; what the chain revealed (another build, Config or router) is final."""
+        with self.lock:
+            again = (not isinstance(error, (ResyncError, NotPinned)) or isinstance(error, ReadsDisagree)
+                     or "never spent" in str(error))  # an unspent eve may still be initialized
+            if again:
+                _, waited = self.retry_at.get(launcher_id, (0.0, 0.0))
+                wait = min(waited * 2, RETRY_MAX) if waited else RETRY_FIRST
+                self.retry_at[launcher_id] = (time.time() + wait, wait)
+            else:
+                self.retry_at.pop(launcher_id, None)
+            self.rejected[launcher_id] = why + ("; it will be read again" if again else "")
+
+    def retry_refused(self) -> List[bytes]:
+        """Read again the refused launchers that are due (`_refuse`); returns those now hosted. The
+        same checks as the first time: a retry only gives the node another chance to agree."""
+        now = time.time()
+        with self.lock:
+            due = [lid for lid, (at, _) in self.retry_at.items() if at <= now][:MAX_NEW_PER_PASS]
+        if not due:
+            return []
+        refresh = getattr(self.chain.reader, "refresh", None)  # the simulator's reader keeps nothing
+        if refresh is not None:
+            refresh()  # or the answers that disagreed would be given again from memory
+        added = []
+        for configured in (True, False):
+            for lid, error in self._adopt_all([x for x in due if (x in self.configured) == configured], configured):
+                if error is None:
+                    added.append(lid)
+                else:
+                    kind = type(error).__name__ if configured or not isinstance(error, ResyncError) else "resync"
+                    self._refuse(lid, error, f"{kind}: {error}")
+        return added
 
     def discover_new(self) -> List[bytes]:
         """Launchers hinted for this host that are not hosted or refused yet."""
@@ -268,9 +308,9 @@ class Fleet:
                 added.append(lid)
             elif isinstance(error, ResyncError):
                 if "never spent" not in str(error):  # an unspent eve may still be initialized: try again later
-                    self.rejected[lid] = f"resync: {error}"
+                    self._refuse(lid, error, f"resync: {error}")
             elif isinstance(error, NotPinned):
-                self.rejected[lid] = str(error)
+                self._refuse(lid, error, str(error))
             # else a node error: tried again next pass (its traceback is printed by _adopt_all)
         return added
 
@@ -351,9 +391,14 @@ class Fleet:
     # --- the loop -------------------------------------------------------------------------
 
     def step(self, discover: bool = True, log=print) -> Dict[str, object]:
-        """One pass: discovery, then each hosted distributor's follow, root and claim batch. A fault
-        in one distributor never stops the others."""
+        """One pass: refusals due to be read again, discovery, then each hosted distributor's follow,
+        root and claim batch. A fault in one distributor never stops the others."""
         out: Dict[str, object] = {}
+        try:
+            for lid in self.retry_refused():
+                log(f"fleet: hosting {lid.hex()[:12]}… (refused before, read again)")
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
         if discover and self.discover:
             try:
                 for lid in self.discover_new():
