@@ -61,20 +61,20 @@ from .http import puzzle_hash_of
 # What a claim costs the chain, with its fee spend (measured 2026-11-28 on the simulator, the SDK's
 # consensus cost: 137.6M for a key claim alone, 137.6M more for each one beside it; bytes at 12,000
 # each are most of it), with a margin. The claimant picks the fee rate like a swap's (owner,
-# 2026-11-28: "show the transaction fee options on the claim. same as we do on a swap"): the
-# node's estimate while the mempool is quiet, the 5 and 10 mojo floor rates once it is busy.
-# The node refuses a nonzero fee under 5 mojos per cost only when its mempool is full, and a
-# claim parked there would hold the singleton for everyone: so while the mempool is busy
-# (BUSY_FILL, as the router's api/_feeFloor.js) the sequencer refuses a request under that floor.
+# 2026-11-28: "show the transaction fee options on the claim. same as we do on a swap"), never under
+# 5 mojos per cost. A node refuses a nonzero fee under that only when its mempool is full, but the
+# block builders of Chia 3.0 skip one under about 4 even when blocks are nearly empty, and a claim
+# parked in a mempool holds the singleton for everyone. Testnet11, 2026-12-23: a claim at 2.26 mojos
+# per cost waited 80 blocks; claims at 5.69 confirmed in three. So the floor holds at any fill.
 CLAIM_COST = 160_000_000
-MIN_FEE_PER_COST = 5  # the floor the node keeps for a full mempool
+MIN_FEE_PER_COST = 5
 # How long a pushed claim bundle may wait for its block, holding the distributor, before the
 # service gives it up and rebuilds from the chain (owner, 2026-12-18: "30 min timer seems way to
 # long. why not drop after 10-15 max"). A bundle that drops out of the mempool meanwhile is pushed
 # again (FlpcrService._wait_pushed), so a claim that can land does so well inside this.
 CLAIM_WAIT_SECONDS = 600
-BUSY_FILL = 0.7
-FEE_PER_CLAIM = CLAIM_COST  # the least a claim may pay: 1 mojo per cost (no free claims), 0.00016 XCH
+BUSY_FILL = 0.7  # `terms` says busy from here (the router's api/_feeFloor.js)
+FEE_PER_CLAIM = MIN_FEE_PER_COST * CLAIM_COST  # the least a claim may pay: 0.0008 XCH
 MAX_REQUEST_CLAIMS = 32
 SOLO_TRIES = 2  # a suspect refused alone this many times is refused for good
 
@@ -171,7 +171,8 @@ class ClaimSequencer:
 
     def terms(self) -> dict:
         """What the page sizes a claim's fee from: the cost of one claim, the least a claim may pay,
-        and the floor rate the sequencer holds a request to while the mempool is busy."""
+        and the floor rate the sequencer holds a request to (`busy_fee_per_cost`: at any fill, not
+        only a busy one; the name is kept for the pages that read it)."""
         to = self.root_fee_to()
         return {"cost_per_claim": CLAIM_COST, "min_fee_per_claim": self.fee_per_claim,
                 "busy_fee_per_cost": MIN_FEE_PER_COST, "busy_fill": BUSY_FILL, "busy": self._busy(),
@@ -376,19 +377,20 @@ class ClaimSequencer:
             if not take:
                 return None
             spends = list(batch.spends) + [s for p in take for s in p.spends]
-            # The node refuses a bundle whose nonzero fee is under the floor for its whole cost,
-            # and the singleton waits on it meanwhile: a request that pays less than its share
-            # (rounded up, so that if every one pays its share the bundle does) is refused here.
+            # Block builders skip a bundle whose fee is under the floor for its whole cost, and the
+            # singleton waits on it meanwhile: a request that pays less than its share (rounded up,
+            # so that if every one pays its share the bundle does) is refused here. The least per
+            # claim covers a wallet's; a request with costlier spends (a lock's) meets it here.
             cost = d.spend_cost(spends)
-            if self._busy() and sum(p.fee for p in take) < MIN_FEE_PER_COST * cost:
+            if sum(p.fee for p in take) < MIN_FEE_PER_COST * cost:
                 count = sum(len(p.claims) for p in take)
                 for p in take:
                     share = -(-cost * len(p.claims) // count)
                     if p.fee < MIN_FEE_PER_COST * share:
                         p.status, p.detail = "refused", (
                             f"its fee of {p.fee:,} mojos is under the network's floor of {MIN_FEE_PER_COST} mojos "
-                            f"per cost for its {share:,} cost while the mempool is busy; claim again with a higher fee")
-                return {"pushed": False, "error": "a request's fee is under the busy mempool's floor", "retry": True}
+                            f"per cost for its {share:,} cost; claim again with a higher fee")
+                return {"pushed": False, "error": "a request's fee is under the network's floor", "retry": True}
             signature = Signature.aggregate([p.signature for p in take])
             last = batch.generations[-1]
             successor = d.successor_coin(last)

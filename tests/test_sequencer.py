@@ -418,9 +418,12 @@ class TestSequencer(unittest.TestCase):
             self.svc.chain.push = real_push
         self.assertEqual(self.seq.status_of(req["request"])["status"], "confirmed")
 
-    def test_a_quiet_mempool_takes_a_small_fee(self):
-        """While the mempool is quiet the node takes a fee under 5 mojos per cost: a claim paying
-        the least the service asks (1 mojo per cost) is pushed and paid."""
+    def test_the_least_a_claim_pays_is_the_floor_in_a_quiet_mempool_too(self):
+        """Block builders skip a fee under about 4 mojos per cost even when blocks are nearly empty
+        (testnet11, 2026-12-23: a claim at 2.26 held its distributor for 80 blocks): a claim pays
+        5 mojos per cost at any fill, and one paying that is pushed and paid."""
+        from flpcr.service.sequencer import CLAIM_COST
+        self.assertEqual(FEE_PER_CLAIM, 5 * CLAIM_COST)
         seq = ClaimSequencer(self.svc, mempool_fill=lambda: 0.2)
         req = seq.submit(self.key_request([self.holders[0]], fee=FEE_PER_CLAIM))
         self.assertTrue(seq.run_batch(wait=5, poll=0)["pushed"])
@@ -430,11 +433,17 @@ class TestSequencer(unittest.TestCase):
             seq.submit(self.key_request([self.holders[1]], fee=FEE_PER_CLAIM - 1))
 
     def test_a_fee_under_the_network_floor_is_refused_before_it_is_pushed(self):
-        """While the mempool is busy, a bundle paying a nonzero fee under 5 mojos per cost would be
-        refused or parked, and the singleton would wait on it: the sequencer refuses the request
-        that pays under its share, and pushes the rest."""
+        """A bundle paying under 5 mojos per cost would be refused or parked, and the singleton would
+        wait on it: at any fill, the sequencer refuses the request that pays under its share of the
+        bundle's real cost, and pushes the rest."""
+        for fill in (0.9, 0.01, None):
+            with self.subTest(fill=fill):
+                self.setUp()
+                self.under_the_floor(fill)
+
+    def under_the_floor(self, fill):
         from flpcr.service.sequencer import CLAIM_COST, MIN_FEE_PER_COST
-        seq = ClaimSequencer(self.svc, fee_per_claim=1, mempool_fill=lambda: 0.9)  # busy
+        seq = ClaimSequencer(self.svc, fee_per_claim=1, mempool_fill=lambda: fill)
         cheap = seq.submit(self.key_request([self.holders[0]], fee=100_000_000))
         fair = seq.submit(self.key_request([self.holders[1]], fee=MIN_FEE_PER_COST * CLAIM_COST))
         pushed, costs = [], []
@@ -459,7 +468,7 @@ class TestSequencer(unittest.TestCase):
             self.svc.chain.push = real
         self.assertEqual(seq.status_of(fair["request"])["status"], "confirmed")
         self.assertLessEqual(costs[0], CLAIM_COST, "a claim costs no more than the page sizes its fee for")
-        self.assertTrue(seq.terms()["busy"])
+        self.assertEqual(seq.terms()["busy"], fill == 0.9)
         self.assertEqual(self.seq.terms()["min_fee_per_claim"], FEE_PER_CLAIM)
 
     def test_the_claims_route_pushes_at_once(self):

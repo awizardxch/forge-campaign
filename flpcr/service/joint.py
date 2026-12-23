@@ -228,10 +228,10 @@ class JointClaims:
             spends = [s for b in batches for s in b.spends] + list(p.spends)
             first = hosted[0].service
             cost = first.d.spend_cost(spends)
-            if hosted[0].sequencer._busy() and p.fee < MIN_FEE_PER_COST * cost:
+            if p.fee < MIN_FEE_PER_COST * cost:
                 p.status, p.detail = "refused", (
                     f"its fee of {p.fee:,} mojos is under the network's floor of {MIN_FEE_PER_COST} mojos per cost "
-                    f"for its {cost:,} cost while the mempool is busy; claim again with a higher fee")
+                    f"for its {cost:,} cost; claim again with a higher fee")
                 return {"pushed": False, "error": p.detail}
             successors = [h.service.d.successor_coin(b.generations[-1]) for h, b in zip(hosted, batches)]
             try:
