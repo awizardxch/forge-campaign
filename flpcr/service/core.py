@@ -314,7 +314,17 @@ class CampaignService:
         with self.write_lock:
             prior = self.s
             puzzles = self.puzzles_factory()
-            got = resync(self.chain.reader, puzzles, self.launcher_id)
+            try:
+                got = resync(self.chain.reader, puzzles, self.launcher_id)
+            except NodeTrails:
+                # 2026-12-23: a restart 11 blocks behind a joint claim left all 9 mainnet distributors
+                # unlisted until the node passed it. With no state to keep, start on the node's own,
+                # older view: `follow`, asked before anything is built, sees the spend and waits.
+                if prior is not None or not hasattr(self.chain, "node_alone"):
+                    raise
+                got = resync(self.chain.node_alone(), puzzles, self.launcher_id)
+                print(f"{self.launcher_id.hex()[:12]}…: the node trails the peers; hosted on the node's view, "
+                      "nothing is built until it catches up", flush=True)
             # Every root rerun below was posted by now, so a source refreshed from here on covers it:
             # a source that can tell (`source_for.replay`, flpcr.service.main) refreshes once, not per root.
             replay = getattr(self.source_for, "replay", None)
