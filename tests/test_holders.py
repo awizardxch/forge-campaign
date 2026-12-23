@@ -500,6 +500,35 @@ class TestHolderIndex(Base):
         self.assertEqual(set(accrue(cat, src, 1, 11)), {self.alice.puzzle_hash})
         self.assertEqual(set(accrue(nft, src, 1, 11)), {self.bob.puzzle_hash})
 
+    def test_a_root_says_which_nfts_it_counted_and_is_scored_again_from_that(self):
+        named = (self.did_id, WIZARDS)
+        late = chip7(WIZARDS, nonce=9)
+        minted, self.did = self.kit.mint(self.minter, self.did, 1, to_ph=self.carol.puzzle_hash,
+                                         metadata_uris=["https://late.invalid/x"], metadata_hash=hashlib.sha256(late).digest())
+        nft = minted[0].info.launcher_id
+        now = [0.0]
+        ix = self.index()
+        ix.clock, ix.sleep = (lambda: now[0]), lambda s: now.__setitem__(0, now[0] + s)
+        one_end = self.tip() + 1
+        one, *_ = ix.nft_files(named, one_end)
+        self.assertEqual((sorted(one.counted.values()), one.missing), ([0, 0], frozenset({nft})))
+        self.files["https://late.invalid/x"] = late
+        now[0] += 1e6
+        ix.retry_files()
+        self.blocks(5)
+        two_end = self.tip() + 1
+        two, *_ = ix.nft_files(named, two_end, (one_end, one))
+        self.assertEqual(two.counted[nft], one_end)
+        col = collection_id(*named)
+        paid = ix.nft_events(col, named, two_end, two.counted)
+        # Another party reads everything for the first time, when every file is there.
+        with tempfile.TemporaryDirectory() as other:
+            fresh = HolderIndex(self.rpc, pathlib.Path(other), margin=0, fetch=self.fetch, background=False)
+            self.assertNotEqual(fresh.nft_events(col, named, two_end), paid)
+            self.assertEqual(fresh.nft_files(named, one_end, None, one), (one, [], [nft]))
+            self.assertEqual(fresh.nft_files(named, two_end, (one_end, one), two), (two, [], []))
+            self.assertEqual(fresh.nft_events(col, named, two_end, two.counted), paid)
+
     def test_an_answer_past_what_the_node_shows_is_refused(self):
         ix = self.index(margin=2, hints=lambda a: self.genesis)
         self.blocks(5)

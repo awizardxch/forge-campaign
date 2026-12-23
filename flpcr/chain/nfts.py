@@ -352,8 +352,12 @@ class Combined:
     def fee_events(self, pool_launcher: bytes, start: int, end: int):
         return self.base.fee_events(pool_launcher, start, end)
 
-    def nft_events(self, collection_id: bytes, before: int) -> List[HolderEvent]:
-        return self.nfts.nft_events(collection_id, before)
+    def nft_events(self, collection_id: bytes, before: int, counted=None) -> List[HolderEvent]:
+        return self.nfts.nft_events(collection_id, before) if counted is None else self.nfts.nft_events(collection_id, before, counted)
+
+    def nft_files(self, collection_id: bytes, before: int, prior=None, given=None):
+        read = getattr(self.nfts, "nft_files", None)  # ChainNftSource reads everything afresh and keeps no record
+        return read(collection_id, before, prior, given) if read is not None else None
 
     def links(self) -> List[Link]:
         return self.base.links()

@@ -64,7 +64,9 @@ class Source(Protocol):
         """Every change in how many NFTs of a collection each owner holds, at
         heights < `before`: +1 when an NFT of the collection arrives at an owner
         puzzle hash (the NFT ownership layer's inner puzzle, as hinted), -1 when
-        it leaves or ends. Collection = NFTs minted by the DID with this launcher id."""
+        it leaves or ends. Collection = NFTs minted by the DID with this launcher id.
+        A source with `nft_files(collection_id, before, prior, given)` also takes `counted`,
+        the NFTs of a root's record (flpcr.nft_files), for collections that need one."""
 
     def links(self) -> List[Link]:
         """The operator's address link log, in log order (append-only,

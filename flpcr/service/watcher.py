@@ -64,10 +64,11 @@ from chia_wallet_sdk import Clvm, Coin
 from ..chain.driver import HEIGHT_WINDOW, Prepared, Puzzles
 from ..chain.node_reader import NodeTrails
 from ..chain.resync import Resynced, resync
-from ..engine import EngineState, Root, run_epoch
-from ..manifest import manifest_hash, publish_manifest, root_to_json  # noqa: F401 (publish_manifest: re-exported)
+from ..engine import EngineState, Root, needs_files, run_epoch
+from ..manifest import committed_files, manifest_hash, publish_manifest, root_to_json  # noqa: F401 (publish_manifest: re-exported)
 from ..merkle import build_tree, claim_leaf
 from ..model import Campaign
+from ..nft_files import FilesDiffer
 from .core import campaigns_from, chain_root_ids
 
 MATCH, MISMATCH, UNVERIFIABLE, NO_PENDING = "MATCH", "MISMATCH", "UNVERIFIABLE", "NO_PENDING"
@@ -309,6 +310,7 @@ class Watcher:
         self.puzzles_factory = puzzles_factory or (lambda: Puzzles(Clvm()))
         self._got: Optional[Resynced] = None
         self._clvm: Optional[Clvm] = None
+        self._files: Dict[str, dict] = {}  # manifest hash -> the NFT records it carries
         self.last: Optional[Report] = None  # the latest check, for the service's /api/v1/watch
 
     # chain -------------------------------------------------------------------------------
@@ -350,8 +352,25 @@ class Watcher:
             ids_in = {bytes.fromhex(k) for k in posted["totals"]} | live
             covered = [campaigns[c] for c in sorted(ids_in) if c in campaigns]
             engine_before = engine
+            files, notes = None, {}
+            if needs_files(covered, posted["start"], posted["end"]):
+                files = self._committed_files(rid, posted)
+                if files is None:
+                    report.reasons.append(f"root {rid} covers an NFT collection, and which NFTs it counted is only in "
+                                          "its manifest, which was not found")
+                    return None
             try:
-                engine, root = run_epoch(engine, covered, self.source_for(covered), posted["end"])
+                try:
+                    engine, root = run_epoch(engine, covered, self.source_for(covered), posted["end"], files, notes)
+                except FilesDiffer as e:  # the record is wrong: score the root from the files as read here
+                    if int(rid) == through:
+                        report.diff.append({"field": "manifest.nft_files", "posted": str(e), "expected": None,
+                                            "note": "the NFTs the root says it counted are not the collection's"})
+                    else:
+                        report.notes.append(f"root {rid}: {e}")
+                    notes = {}
+                    engine, root = run_epoch(engine_before, covered, self.source_for(covered), posted["end"])
+                self._say_files(rid, files, notes, int(rid) == through, report)
             except NodeTrails:  # the holders are not read yet: no verdict, the next check asks again
                 raise
             except Exception as e:  # noqa: BLE001
@@ -372,6 +391,36 @@ class Watcher:
                     report.earlier.append({"root_id": int(rid), "posted": posted["root"], "expected": root.root.hex()})
             expected = root
         return expected
+
+    def _committed_files(self, rid: str, posted: dict):
+        """The NFT records in the manifest root `rid` committed, or None if it cannot be had."""
+        mh = posted.get("manifest_hash", ZERO)
+        if mh not in self._files:
+            try:
+                found = self.manifests(int(rid), mh) if self.manifests is not None and mh != ZERO else None
+            except Exception:  # noqa: BLE001 -- not fetched is not found: the caller says so
+                found = None
+            files = committed_files(found, mh)
+            if files is None:
+                return None
+            self._files[mh] = files
+        return self._files[mh]
+
+    @staticmethod
+    def _say_files(rid: str, files, notes: dict, last: bool, report: "Report") -> None:
+        """What a root's NFT records say that cannot be checked here."""
+        for target, (unread, served) in notes.items():
+            name = f"root {rid}, collection {target.hex()[:12]}…"
+            if target not in files:
+                (report.reasons if last else report.notes).append(f"{name}: its manifest does not say which NFTs it counted")
+                continue
+            if unread:  # first decided by this root, so checked now or never
+                (report.reasons if last else report.notes).append(
+                    f"{name}: {len(unread)} metadata files could not be read here, so what it says of those NFTs is not checked "
+                    f"(first: {unread[0].hex()})")
+            if served:
+                report.notes.append(f"{name}: it left out {len(served)} NFTs as having no file anybody serves, and their "
+                                    f"files can be read here now (first: {served[0].hex()})")
 
     def _adopt(self, engine: EngineState, rid: str, posted: dict, covered, report: "Report", rebuilt=None):
         """(engine, root) from the manifest of an earlier root the owner named for adoption, or None."""
@@ -449,7 +498,8 @@ class Watcher:
             report.status = UNVERIFIABLE
         else:
             report.expected = _root_fields(expected)
-            report.diff, report.campaigns, report.holders = compare(posted, expected, manifest)
+            diff, report.campaigns, report.holders = compare(posted, expected, manifest)
+            report.diff += diff
             if report.diff:
                 report.status = MISMATCH
                 if report.holders is None:

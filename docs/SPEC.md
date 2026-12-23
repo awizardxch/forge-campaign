@@ -681,6 +681,23 @@ of log entries with heights below `end`, and `links.sha256`, sha256 of that pref
 engine state carries the same pair, and the engine refuses to build the next root if the log no longer
 starts with that prefix or gains an entry dated before the last root's `end`.
 
+**Which NFTs a root counted.** Whether anybody served an NFT's metadata file when a root was made cannot be
+told from the chain later. So a root over a campaign for a `col1` collection commits it in its manifest, as
+`nft_files` (`flpcr/nft_files.py`), by collection:
+- `counted`: launcher id to the height the NFT counts from, 0 for its mint, or the height its file was first
+  verified at if that came late;
+- `missing`: the DID's NFTs whose file nobody served yet. They earn nothing until counted.
+
+The DID's other NFTs name another collection. The root is scored from this record, so it can be rebuilt
+exactly after a file appears or disappears. A record is wrong, and its root is not to be accepted, if:
+- it counts or leaves out an NFT against what its file says, or names one the DID had not minted by then;
+- an NFT the distributor's last root for that collection counted is not counted from the same height;
+- an NFT that root called missing counts from before the height that root read its holders to.
+
+What a verifier cannot settle, it says: a file it cannot read for an NFT this root decided first leaves the
+root unverifiable, and a `missing` file it can read is reported, since a server may have been down for one
+party only. Any other root's manifest has no such key, and is what it was.
+
 ### 6.6 Valuation (display only in v1)
 
 APR and TVL in the API use the pools' oracle accumulators (`observe` snapshots and the cumulative price
