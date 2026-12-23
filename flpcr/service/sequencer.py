@@ -175,6 +175,8 @@ class ClaimSequencer:
         return {"cost_per_claim": CLAIM_COST, "min_fee_per_claim": self.fee_per_claim,
                 "busy_fee_per_cost": MIN_FEE_PER_COST, "busy_fill": BUSY_FILL, "busy": self._busy(),
                 "max_request_claims": MAX_REQUEST_CLAIMS,
+                # Distributors one joint claim takes (flpcr.service.joint MAX_PARTS): the page splits past it.
+                "max_joint_parts": MAX_REQUEST_CLAIMS,
                 # Per request (not per claim): a CREATE_COIN of at least this to `root_fee_ph`.
                 "root_fee": self.root_fee if to is not None else 0,
                 "root_fee_ph": to.hex() if to is not None and self.root_fee else None}
