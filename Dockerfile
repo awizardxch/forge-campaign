@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir chia-wallet-sdk==0.38.0
 # Only what the service runs: the package and the compiled, pinned puzzles.
 COPY flpcr ./flpcr
 COPY contracts/compiled ./contracts/compiled
+COPY contracts/compiled_v2 ./contracts/compiled_v2
 COPY contracts/pins.json ./contracts/pins.json
 COPY registry ./registry
 

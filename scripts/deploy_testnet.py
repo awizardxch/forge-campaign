@@ -14,6 +14,10 @@ confirmed by watching the successor coin appear. Progress lands in
     python scripts/deploy_testnet.py reclaim [--admin]
     python scripts/deploy_testnet.py delegate --grant 1 | --grant 0
     python scripts/deploy_testnet.py rotate [--to ADDRESS] | cancel-rotation
+    python scripts/deploy_testnet.py stray [--amount N] [--asset CAT]   # the mistake: pay the reserve address
+    python scripts/deploy_testnet.py refund [--coin ID]                  # revision 2: back to the wallet that paid
+    python scripts/deploy_testnet.py sweep [--coin ID] [--to-creator]    # revision 2: the guardian, after the grace
+    python scripts/deploy_testnet.py veto                                # the guardian drops the pending root
     python scripts/deploy_testnet.py status
 
 Roles are this wallet's own derivations (a stand-in; the guardian will be a
@@ -39,6 +43,7 @@ import json
 import os
 import sys
 import time
+import types
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -53,8 +58,10 @@ from chia_wallet_sdk import Address, Cat, CatSpend, Clvm, Coin, CoinSpend, Const
 from flpcr import Campaign, EngineState, FixtureSource, HolderEvent, Kind, run_epoch  # noqa: E402
 from flpcr.model import Params  # noqa: E402
 from flpcr.live_source import LiveLpSource  # noqa: E402
-from flpcr.chain.nfts import ChainNftSource, Combined, collection_id  # noqa: E402
+from flpcr.chain.nfts import Combined, collection_id  # noqa: E402
+from flpcr.holders import HolderIndex  # noqa: E402
 from flpcr.chain.node_reader import NodeReader  # noqa: E402
+from flpcr.lp_crawl import node_rpc  # noqa: E402
 from flpcr.chain.auth import ByAdmin, ByDelegate, ByMessage, BySignature  # noqa: E402
 from flpcr.chain.driver import FINALIZER_UPSTREAM, HEIGHT_WINDOW, ClaimRequest, Distributor, LeafCall, Prepared, Puzzles  # noqa: E402
 from flpcr.chain.values import to_program  # noqa: E402
@@ -138,10 +145,10 @@ class Wallet:
     def __init__(self, clvm: Clvm):
         self.clvm = clvm
         self.sage = SageRPC()
-        key = self.sage.call("get_key")["key"]
-        if key["network_id"] != NETWORK:
-            raise SystemExit(f"Sage is on {key['network_id']}, not {NETWORK}")
-        self.name = f"{key['name']} ({key['fingerprint']})"
+        # Sage 0.14's get_key needs a fingerprint and no longer says the network: ask for it directly.
+        network = self.sage.call("get_network")["network"]["name"]
+        if network != NETWORK:
+            raise SystemExit(f"Sage is on {network}, not {NETWORK}")
         page = self.sage.call("get_derivations", {"hardened": False, "offset": 0, "limit": 64})["derivations"]
         self.keys: Dict[bytes, PublicKey] = {}
         self.index_of: Dict[bytes, int] = {}
@@ -153,6 +160,7 @@ class Wallet:
             self.keys[ph] = pk
             self.index_of[ph] = d["index"]
         self.phs = list(self.keys)
+        self.name = f"Sage {self.address(self.phs[0])}"
         self.used: set = set()
 
     def ph(self, role: str) -> bytes:
@@ -377,7 +385,7 @@ def config_from(state: dict, launcher_id: bytes) -> Config:
                   fee_bps=c["fee_bps"], dispute_blocks=c["dispute_blocks"], rotate_delay=c["rotate_delay"],
                   delegate_fee=c["delegate_fee"], min_campaign_length=c["min_campaign_length"],
                   max_campaign_length=c["max_campaign_length"], max_campaigns=c["max_campaigns"],
-                  dispute_bond=c["dispute_bond"])
+                  dispute_bond=c["dispute_bond"], reclaim_grace=c.get("reclaim_grace"))
 
 
 def distributor_from(state: dict, puzzles: Puzzles) -> Distributor:
@@ -431,11 +439,12 @@ def campaign_from(state: dict, d: Distributor, campaign_id: Optional[str] = None
     params = Params.from_clvm(r["params"]) if r.get("params") else Params()
     return Campaign(d.launcher_id, bytes.fromhex(r["creator"]), d.cfg.reward_asset, r["amount"], r["start"], r["end"],
                     Kind(r["kind"]), bytes.fromhex(r["target"]), params=params, nonce=r["nonce"], fee_bps=d.cfg.fee_bps,
-                    claim_window=r["claim_window"])
+                    claim_window=r["claim_window"], revision=d.cfg.revision)
 
 
 FORGE_API = (os.environ.get("FLPCR_FORGE_API", "").strip() or "https://testnet-api.forge.awizard.dev").rstrip("/")
 CRAWL_CACHE = ROOT / f"lp-crawl-{NETWORK}.json"
+HOLDER_CACHE = ROOT / f"holders-{NETWORK}"
 
 
 def source_for(args, wallet: "Wallet", campaigns: Sequence[Campaign]):
@@ -460,15 +469,23 @@ def source_for(args, wallet: "Wallet", campaigns: Sequence[Campaign]):
         print(f"  live source: pool {t.hex()[:12]} LP {src.lp_asset(t).hex()[:12]}: {len(bal)} holders, {sum(bal.values()):,} LP{fees}")
     collections = {bytes.fromhex(r["target"]): (bytes.fromhex(r["collection"][0]), r["collection"][1])
                    for r in campaign_records(load()).values() if r.get("collection")}
-    nfts = ChainNftSource(NodeReader.connect(NODE), collections=collections)
+    index = HolderIndex(node_rpc(NODE), HOLDER_CACHE, margin=0, background=False)  # as the hosted service reads them
+    nfts = types.SimpleNamespace(nft_events=lambda t, before: index.nft_events(t, collections.get(t), before))
+    starts = {c.target: min(x.start for x in campaigns if x.target == c.target) for c in campaigns if c.kind == Kind.CAT_HOLD}
+    cat_events = lambda a, before: index.cat_events(a, before, starts[a])  # noqa: E731
+    h = peak()
     for c in campaigns:
-        if c.kind == Kind.NFT_HOLD:
-            held: Dict[bytes, int] = {}
-            for e in nfts.nft_events(c.target, peak() + 1):
-                held[e.puzzle_hash] = held.get(e.puzzle_hash, 0) + e.delta
-            held = {k: v for k, v in held.items() if v}
-            print(f"  live source: collection {c.target.hex()[:12]}: {len(held)} holders, {sum(held.values())} NFTs")
-    return Combined(Split(fixture, src) if fixture else src, nfts)
+        if c.kind == Kind.LP_HOLD:
+            continue
+        nft = c.kind == Kind.NFT_HOLD
+        held: Dict[bytes, int] = {}
+        for e in (nfts.nft_events(c.target, h) if nft else cat_events(c.target, h)):
+            held[e.puzzle_hash] = held.get(e.puzzle_hash, 0) + e.delta
+        held = {k: v for k, v in held.items() if v}
+        what = "collection" if nft else "CAT"
+        print(f"  live source: {what} {c.target.hex()[:12]}: {len(held)} holders, {sum(held.values()):,} {'NFTs' if nft else 'mojos'}")
+    return Combined(Split(fixture, src) if fixture else src, nfts, [c.target for c in campaigns if c.kind == Kind.CAT_HOLD],
+                    cat_events)
 
 
 class Split:
@@ -536,7 +553,8 @@ def cmd_launch(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     # the wallet's role derivations. init needs no signature, so neither key signs the launch.
     router_ph = _ph_arg(args.router) if getattr(args, "router", None) else wallet.ph("router")
     engine_ph = _ph_arg(args.operator) if getattr(args, "operator", None) else wallet.ph("operator")
-    cfg = Config.testnet(launcher_id, reward_asset, net.dev_fee_ph, net.admin_ph, wallet.ph("guardian"), router_ph)
+    cfg = Config.testnet(launcher_id, reward_asset, net.dev_fee_ph, net.admin_ph, wallet.ph("guardian"), router_ph,
+                         reclaim_grace=args.reclaim_grace)  # set: a revision 2 distributor
     d = Distributor(puzzles, cfg, engine_ph)
     conditions = d.funding_conditions(funding)
     conditions.append([51, wallet.phs[0], funding.amount - 1 - FEE, [wallet.phs[0]]])
@@ -568,6 +586,7 @@ def cmd_launch(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
                    "fee_bps": cfg.fee_bps, "dispute_blocks": cfg.dispute_blocks, "rotate_delay": cfg.rotate_delay,
                    "delegate_fee": cfg.delegate_fee, "dispute_bond": cfg.dispute_bond,
                    "min_campaign_length": cfg.min_campaign_length,
+                   **({"reclaim_grace": cfg.reclaim_grace} if cfg.revision == 2 else {}),
                    "max_campaign_length": cfg.max_campaign_length, "max_campaigns": cfg.max_campaigns,
                    "dev_fee_address": net.dev_fee_address, "admin_address": net.admin_address},
     })
@@ -615,7 +634,7 @@ def cmd_create(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     start = h + HEIGHT_WINDOW + args.lead
     excluded = frozenset(Address.decode(a).puzzle_hash if a.startswith(("txch1", "xch1")) else bytes.fromhex(a)
                          for a in (args.exclude or []))
-    kind = Kind.NFT_HOLD if args.kind == "nft" else Kind.LP_HOLD
+    kind = {"lp": Kind.LP_HOLD, "cat": Kind.CAT_HOLD, "nft": Kind.NFT_HOLD}[args.kind]
     collection = None
     if kind == Kind.NFT_HOLD and args.collection_id:
         # A collection as wallets show it: the minting DID + the metadata's collection id, named col1...
@@ -630,7 +649,8 @@ def cmd_create(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     params = Params(blacklist=excluded, collection=(bytes.fromhex(collection[0]), collection[1]) if collection else None)
     c = Campaign(d.launcher_id, creator, d.cfg.reward_asset, args.amount, start, start + length,
                  kind, target, params=params, nonce=args.nonce,
-                 fee_bps=d.cfg.fee_bps, claim_window=max(d.cfg.min_claim_window, args.window))
+                 fee_bps=d.cfg.fee_bps, claim_window=max(d.cfg.min_claim_window, args.window),
+                 revision=d.cfg.revision)
     if excluded:
         print(f"  excluded from this campaign: {[wallet.address(x) if x in wallet.keys else x.hex()[:16] for x in excluded]}")
     print(f"campaign {c.id.hex()[:12]}: {c.amount:,} mojos, blocks {c.start}-{c.end} ({length} blocks, "
@@ -788,6 +808,9 @@ def reclaim_blockers(state: dict, d: Distributor, c: Campaign, h: int) -> List[s
         reasons.append(f"its emission is posted only up to block {last_end:,} of {c.end:,}: post the final root first")
     if st.pending is not None and dict((k.hex(), v) for k, v in st.pending.totals).get(cid, 0):
         reasons.append(f"root {st.pending.root_id} is still pending (claimable from block {st.pending.activates_at:,})")
+    opens = st.reclaim_opens(c.id, d.cfg.reclaim_grace)
+    if d.cfg.revision == 2 and (opens is None or h < opens):  # revision 2's own rule, which the puzzle enforces
+        reasons.append("a dispute is open" if opens is None else f"the puzzle allows it from block {opens:,}")
     final = next((r for _, r in sorted(covering, key=lambda kr: kr[0]) if r["end"] >= c.end), None)
     if final is not None:
         owed = 0
@@ -822,6 +845,17 @@ def cmd_delegate(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     call = d.delegate(peak(), owner, delegate, args.grant, ByMessage())
     _, result = push_calls(wallet, d, [call], f"delegate grant={args.grant} for {args.owner}")
     commit(state, d, "delegate", result, owner=args.owner, grant=args.grant)
+
+
+def cmd_veto(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
+    """The guardian drops the pending root; the next post carries the same root id."""
+    d = distributor_from(state, puzzles)
+    pending = d.chain_state.pending
+    if pending is None:
+        raise SystemExit("no root pending")
+    _, result = push_calls(wallet, d, [d.veto(peak(), pending.root_id)], f"veto root {pending.root_id}")
+    revoke_root(state, pending.root_id, "vetoed")
+    commit(state, d, "veto", result, root_id=pending.root_id)
 
 
 def cmd_dispute(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
@@ -902,6 +936,55 @@ def cmd_cancel_rotation(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> 
     commit(state, d, "cancel-rotation", result)
 
 
+def cmd_stray(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
+    """Make the mistake on purpose: the wallet pays the reserve address, and the coin is stuck there."""
+    d = distributor_from(state, puzzles)
+    ph, asset = wallet.phs[0], bytes.fromhex(args.asset) if args.asset else None
+    if asset is None:
+        src = wallet.pick([ph], args.amount + FEE + 1, "sender")
+        spends = [wallet.spend(src, [[51, d.reserve_ph, args.amount, [d.reserve_ph]],
+                                     [51, ph, src.amount - args.amount - FEE, [ph]], [52, FEE]])]
+        coin = Coin(src.coin_id(), d.reserve_ph, args.amount)
+    else:
+        cat = wallet.cat_coin(asset, args.amount, "stray CAT")
+        me = cat.info.p2_puzzle_hash
+        rest = cat.coin.amount - args.amount
+        wallet.clvm.spend_cats([wallet.cat_spend(cat, [[51, d.reserve_ph, args.amount, [d.reserve_ph]],
+                                                       *([[51, me, rest, [me]]] if rest else [])])])
+        spends = [*wallet.clvm.coin_spends(), wallet.fee_spend(FEE)]
+        coin = cat.child(d.reserve_ph, args.amount).coin
+    result = push_and_wait(wallet, [], spends, coin.coin_id(), "stray payment to the reserve address")
+    state["stray"] = coin.coin_id().hex()
+    commit(state, d, "stray", result, coin=coin.coin_id().hex(), amount=args.amount, asset=args.asset)
+
+
+def _stray(args, state: dict, d: Distributor):
+    from flpcr.chain.node_reader import NodeReader
+    from flpcr.chain.strays import read_stray
+
+    return read_stray(NodeReader.connect(NODE), d, bytes.fromhex(args.coin or state["stray"]))
+
+
+def cmd_refund(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
+    d = distributor_from(state, puzzles)
+    stray = _stray(args, state, d)
+    if stray.sender_key is None:
+        raise SystemExit("a standard wallet did not pay it: only the guardian's sweep can move it")
+    call = d.refund_stray(peak(), stray.spendable, stray.parent, stray.sender_key)
+    _, result = push_calls(wallet, d, [call], "refund stray")
+    commit(state, d, "refund_stray", result, coin=stray.coin.coin_id().hex(), amount=stray.coin.amount)
+
+
+def cmd_sweep(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
+    d = distributor_from(state, puzzles)
+    stray = _stray(args, state, d)
+    campaign = campaign_from(state, d, args.campaign).id if args.to_creator else None
+    call = d.sweep_stray(peak(), stray.spendable, stray.parent, campaign)
+    _, result = push_calls(wallet, d, [call], "sweep stray")
+    commit(state, d, "sweep_stray", result, coin=stray.coin.coin_id().hex(), amount=stray.coin.amount,
+           to="creator" if args.to_creator else "guardian")
+
+
 def cmd_resync(args, wallet, state: dict, puzzles: Puzzles) -> None:
     """Rebuild the record's driver state from the chain (flpcr.chain.resync) and compare it with the
     record; --write saves it. Campaign fields and roots the record lacks are filled in from the
@@ -938,6 +1021,8 @@ def cmd_resync(args, wallet, state: dict, puzzles: Puzzles) -> None:
     for name in ("fee_bps", "dispute_blocks", "rotate_delay", "delegate_fee", "min_campaign_length",
                  "max_campaign_length", "max_campaigns", "dispute_bond"):
         config[name] = getattr(cfg, name)
+    if cfg.revision == 2:
+        config["reclaim_grace"] = cfg.reclaim_grace
     state["driver"] = snap
     records = state.setdefault("campaigns", {})
     for cid, fields in got.campaigns.items():
@@ -977,6 +1062,8 @@ def main() -> int:
     s.add_argument("--reward-asset", help="pay rewards in this CAT (its asset id); default XCH")
     s.add_argument("--router", help="router puzzle hash or address (a hosted service's key); default the wallet's router role")
     s.add_argument("--operator", help="operator puzzle hash or address (a hosted service's key); default the wallet's operator role")
+    s.add_argument("--reclaim-grace", type=int, default=None,
+                   help="launch a revision 2 distributor with this reclaim_grace in blocks (floor: 4 * (dispute_blocks + 32))")
     s = sub.add_parser("fund-roles"); s.add_argument("--count", type=int, default=ROLE_FUNDING)
     s = sub.add_parser("create")
     s.add_argument("--hours", type=float, default=4.0)
@@ -986,8 +1073,9 @@ def main() -> int:
     s.add_argument("--exclude", action="append", help="an address (or puzzle hash) this campaign never pays; repeatable, at most 16")
     s.add_argument("--nonce", type=int, default=0)
     s.add_argument("--target", default=POOL.hex(),
-                   help="LP: the pool launcher id; NFT: the minting DID (did:chia:... or its launcher id hex)")
-    s.add_argument("--kind", choices=("lp", "nft"), default="lp", help="what the campaign rewards: LP holders or an NFT collection")
+                   help="LP: the pool launcher id; CAT: its asset id; NFT: the minting DID (did:chia:... or its launcher id hex)")
+    s.add_argument("--kind", choices=("lp", "cat", "nft"), default="lp",
+                   help="what the campaign rewards: LP holders, a CAT's holders (post with --source live) or an NFT collection")
     s.add_argument("--collection-did", help="NFT: the minting DID (did:chia:...)")
     s.add_argument("--collection-id", help="NFT: the collection id in the metadata (target becomes its col1 id)")
     s = sub.add_parser("post"); s.add_argument("--end", type=int)
@@ -1001,11 +1089,16 @@ def main() -> int:
     s.add_argument("--force", action="store_true", help="reclaim even while holders still have rewards they could not yet claim")
     s.add_argument("--campaign", help="campaign id prefix; default the newest")
     s = sub.add_parser("delegate"); s.add_argument("--grant", type=int, default=1); s.add_argument("--owner", default="holder")
+    sub.add_parser("veto", help="the guardian drops the pending root")
     sub.add_parser("dispute")
     s = sub.add_parser("resolve"); s.add_argument("--upheld", type=int, default=1, choices=(0, 1))
     s.add_argument("--by", default="guardian", choices=("guardian",))
     s = sub.add_parser("rotate"); s.add_argument("--to", help="new operator: an address or puzzle hash (default: derivation 7)")
     sub.add_parser("cancel-rotation")
+    s = sub.add_parser("stray"); s.add_argument("--amount", type=int, default=1_000_000); s.add_argument("--asset", help="a CAT's asset id; default XCH")
+    s = sub.add_parser("refund"); s.add_argument("--coin", help="default the last stray made here")
+    s = sub.add_parser("sweep"); s.add_argument("--coin", help="default the last stray made here")
+    s.add_argument("--to-creator", action="store_true"); s.add_argument("--campaign", help="campaign id prefix; default the newest")
     sub.add_parser("status")
     s = sub.add_parser("resync", help="rebuild the record's driver state from the chain")
     s.add_argument("--launcher", help="the distributor's launcher id; default the record's")
@@ -1020,8 +1113,8 @@ def main() -> int:
     print(f"wallet {wallet.name}  node {NODE}  state {STATE_FILE.name}")
     state = load()
     {"launch": cmd_launch, "fund-roles": cmd_fund_roles, "create": cmd_create, "post": cmd_post, "claim": cmd_claim, "claim-all": cmd_claim_all,
-     "reclaim": cmd_reclaim, "delegate": cmd_delegate, "rotate": cmd_rotate, "cancel-rotation": cmd_cancel_rotation, "dispute": cmd_dispute, "resolve": cmd_resolve,
-     "status": cmd_status}[args.cmd](args, wallet, state, puzzles)
+     "reclaim": cmd_reclaim, "delegate": cmd_delegate, "rotate": cmd_rotate, "cancel-rotation": cmd_cancel_rotation, "veto": cmd_veto, "dispute": cmd_dispute, "resolve": cmd_resolve,
+     "stray": cmd_stray, "refund": cmd_refund, "sweep": cmd_sweep, "status": cmd_status}[args.cmd](args, wallet, state, puzzles)
     return 0
 
 

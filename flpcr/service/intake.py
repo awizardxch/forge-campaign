@@ -58,6 +58,7 @@ from chia_wallet_sdk import Address, CatSpend, Clvm, Coin, CoinSpend, PublicKey,
 
 from ..chain.driver import HEIGHT_WINDOW
 from ..chain.nfts import collection_id
+from ..chain.node_reader import NodeTrails
 from ..chain.signer import ADDITIONAL_DATA, AGG_SIG_ME, AGG_SIG_UNSAFE, MAX_COST, KeySigner
 from ..chain.values import to_bytes, to_int, to_list, to_program
 from ..engine import EngineState
@@ -255,6 +256,9 @@ class CampaignIntake:
 
     def check_gate(self) -> None:
         other = self.gate() if self.gate is not None else None
+        if other is not None and self.service is not None and other == self.service.launcher_id:
+            raise Moved("this distributor takes no new campaigns, and its reward asset has no current one yet: "
+                        "quote a launch", other)
         if other is not None:
             raise Moved(f"this distributor takes no new campaigns; its reward asset's distributor is {other.hex()}", other)
 
@@ -324,7 +328,7 @@ class CampaignIntake:
         for n in range(nonce, nonce + 64):  # the next nonce whose id is free
             campaign = Campaign(d.launcher_id, creator, cfg.reward_asset, amount, start, start + length, kind, target,
                                 params=Params(blacklist=blacklist, collection=collection), nonce=n,
-                                fee_bps=cfg.fee_bps, claim_window=window)
+                                fee_bps=cfg.fee_bps, claim_window=window, revision=cfg.revision)
             if campaign.id not in {x.id for x in d.chain_state.campaigns}:
                 break
         return campaign
@@ -363,8 +367,22 @@ class CampaignIntake:
         st = self.service.d.chain_state
         live = sum(1 for c in st.campaigns if c.creator == campaign.creator)
         check_campaign(campaign, registry, self.rules, live, height, cat_policy=self.cat_policy(campaign.reward_asset))
+        self.check_holders(campaign)
         if len(st.campaigns) >= self.service.d.cfg.max_campaigns:
             raise NotRoutable("the distributor is full; try again after a campaign is reclaimed")
+
+    def check_holders(self, campaign: Campaign) -> None:
+        """A CAT or NFT campaign is signed for only once every holder of its target can be read
+        (flpcr.holders.HolderIndex.check, behind `source_for.check`)."""
+        if campaign.kind == Kind.LP_HOLD:
+            return
+        check = getattr(getattr(self.service, "source_for", None), "check", None)
+        if check is None:
+            raise NotRoutable(f"this service cannot read the holders of {campaign.kind.name} campaigns")
+        try:
+            check(campaign)
+        except (NodeTrails, ValueError) as e:
+            raise NotRoutable(str(e)) from e
 
     def cat_policy(self, asset: bytes) -> Optional[CatPolicy]:
         """The Forge router's word on a CAT reward; None for XCH, or when it cannot be read (check_campaign

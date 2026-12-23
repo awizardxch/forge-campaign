@@ -57,11 +57,11 @@ class TestRouter(unittest.TestCase):
         rules = RouterRules.permissive(min_claim_window=RouterRules().min_claim_window,
                                        max_claim_window=RouterRules().max_claim_window)
         self.assertEqual((RouterRules().min_claim_window, RouterRules().max_claim_window),
-                         (2 * BLOCKS_PER_DAY, 30 * BLOCKS_PER_DAY))
+                         (7 * BLOCKS_PER_DAY, 30 * BLOCKS_PER_DAY))
         base = campaign(XCH, Kind.LP_HOLD, POOL)
-        for ok in (2 * BLOCKS_PER_DAY, 30 * BLOCKS_PER_DAY):
+        for ok in (7 * BLOCKS_PER_DAY, 30 * BLOCKS_PER_DAY):
             check_campaign(dataclasses.replace(base, claim_window=ok), REGISTRY, rules)
-        for bad, why in ((2 * BLOCKS_PER_DAY - 1, "under"), (30 * BLOCKS_PER_DAY + 1, "over")):
+        for bad, why in ((7 * BLOCKS_PER_DAY - 1, "under"), (30 * BLOCKS_PER_DAY + 1, "over")):
             with self.assertRaisesRegex(NotRoutable, f"claim window is {why}"):
                 check_campaign(dataclasses.replace(base, claim_window=bad), REGISTRY, rules)
 

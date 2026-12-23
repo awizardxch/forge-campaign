@@ -157,7 +157,8 @@ Returns a campaign's leftovers to its creator.
   - **the creator**, by signature (mode 0) or a message from the creator's address (mode 1);
   - **the creator's granted delegate**, by signature or message (mode 2);
   - **the admin** (the dev multisig): see Admin tools.
-- **Check:** `h ≥ end + claim_window`. The refund (`budget − claimed`) always goes to the creator,
+- **Check:** `h ≥ end + claim_window`; on a revision 2 distributor, `h ≥ ChainState.reclaim_opens`
+  (`docs/PUZZLES.md`, "Revision 2"). The refund (`budget − claimed`) always goes to the creator,
   whoever submits it. Before offering the reclaim, also apply the reclaim guard (SPEC §5.5; operator
   policy, not a puzzle rule): refuse while the emission is not fully posted, while a root carrying the
   campaign is pending, or while the final root has been claimable for less than `claim_window` blocks
@@ -218,9 +219,9 @@ bond is the authorization. The stake is a coin, and the guardian or the admin re
 Computes the next root. Nothing is signed.
 
 - **In:** a distributor, its live campaigns (not yet reclaimed), a `Source`, and `end ≤ peak`. On
-  testnet11 the source is `Combined(LiveLpSource, ChainNftSource(NodeReader, collections))`: every LP
-  holder crawled from the chain (time share only for now) and the holders of each `NFT_HOLD`
-  collection. Every holder is in every root, claimed or not.
+  testnet11 the source is `Combined(LiveLpSource, HolderIndex)`: every LP holder crawled from the
+  chain (time share only for now), and the holders of each `NFT_HOLD` collection and `CAT_HOLD` CAT
+  (`flpcr/holders.py`). Every holder is in every root, claimed or not.
 - **Out:** a root manifest (`flpcr/manifest.py`) with `root`, `totals`, every proof and the link log
   commitment (`links.count`, `links.sha256`), plus the committed log prefix to publish beside it. If
   `run_epoch` returns no root, nothing claimable changed: skip posting, and the next run covers the

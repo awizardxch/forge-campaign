@@ -3,7 +3,8 @@
 
 forge-ui recomputes claim leaves, campaign ids and the claim stand-in spend in TypeScript
 (docs/FORGE_SITE_TAB.md §7). These vectors are the reference it checks against; a wallet is
-never asked to sign a leaf the page cannot reproduce.
+never asked to sign a leaf the page cannot reproduce. fixtures/vectors_v2.json holds what differs
+for a revision 2 distributor (docs/PUZZLES.md): the campaign ids, the leaves, the Config and a launch.
 
     python scripts/make_vectors.py          # rewrite the file
     python scripts/make_vectors.py --check  # exit 1 if the file is stale (tests/test_vectors.py)
@@ -23,12 +24,14 @@ from chia_wallet_sdk import Clvm, SecretKey, standard_puzzle_hash  # noqa: E402
 
 from flpcr.clvm import sha256tree  # noqa: E402
 from flpcr.merkle import claim_leaf  # noqa: E402
-from flpcr.model import Campaign, Kind, Params  # noqa: E402
+from flpcr.model import Campaign, Kind, Params, campaign_tag  # noqa: E402
 
 ZERO_32 = bytes(32)  # the reward asset id for XCH
 from flpcr.chain.nfts import collection_id  # noqa: E402
 
 OUT = ROOT / "fixtures" / "vectors.json"
+OUT_V2 = ROOT / "fixtures" / "vectors_v2.json"
+RECLAIM_GRACE = 160  # testnet11's floor; the pin of a revision 2 host carries it
 STAND_IN_PARENT_TAG = b"flpcr-claim-proof"  # Wallet.sign_claims in scripts/deploy_testnet.py
 
 
@@ -112,6 +115,24 @@ def vectors() -> dict:
     }
 
 
+def vectors_v2() -> dict:
+    """The same three campaigns, build pin and launches as `vectors`, on revision 2."""
+    ids = []
+    for row in vectors()["campaigns"]:
+        f, p = row["fields"], row["params"]
+        c = Campaign(*(bytes.fromhex(f[k]) for k in ("distributor_id", "creator", "reward_asset")), f["amount"], f["start"],
+                     f["end"], Kind(f["kind"]), bytes.fromhex(f["target"]), nonce=f["nonce"], fee_bps=f["fee_bps"],
+                     claim_window=f["claim_window"], revision=2,
+                     params=Params(blacklist=frozenset(bytes.fromhex(x) for x in p["blacklist"]),
+                                   collection=p["collection"] and (bytes.fromhex(p["collection"][0]), p["collection"][1])))
+        ids.append(campaign_row(c))
+    return {
+        "about": "What differs from vectors.json on a revision 2 distributor. Regenerate with scripts/make_vectors.py.",
+        "campaign_tag": campaign_tag(2), "campaigns": ids, "build_pin": build_pin_vector(RECLAIM_GRACE),
+        "launches": [launch_vector(ZERO_32, RECLAIM_GRACE), launch_vector(CAT_ASSET, RECLAIM_GRACE)],
+    }
+
+
 CAT_ASSET = bytes.fromhex("969289f721bed5723aa03c73efd7886c204e50ff4e80a8eacfb352b74e7305a7")
 
 
@@ -175,26 +196,26 @@ TESTNET_PIN = {
 }
 
 
-def testnet_pin():
+def testnet_pin(grace=None):
     from flpcr.build_pin import BuildPin
     from flpcr.registry import pins_fingerprint
 
-    return BuildPin("testnet11", pins=pins_fingerprint(),
+    return BuildPin("testnet11", pins=pins_fingerprint(revision=1 if grace is None else 2), reclaim_grace=grace,
                     **{k: (bytes.fromhex(v) if isinstance(v, str) else v) for k, v in TESTNET_PIN.items()})
 
 
-def build_pin_vector() -> dict:
+def build_pin_vector(grace=None) -> dict:
     """The mod hashes a page needs to rebuild a distributor's puzzle hashes from its own pins."""
     from chia_wallet_sdk import Constants
 
     from flpcr.chain.driver import Puzzles
-    from flpcr.leaves import LEAVES
+    from flpcr.leaves import leaves_of
 
     p = Puzzles(Clvm())
-    pin = testnet_pin()
+    pin = testnet_pin(grace)
     return {
-        "pin": {**TESTNET_PIN, "hint": pin.hint.hex()},
-        "leaves": [[n, p.hash(n).hex()] for n in LEAVES],
+        "pin": {**TESTNET_PIN, "hint": pin.hint.hex(), **({} if grace is None else {"reclaim_grace": grace})},
+        "leaves": [[n, p.leaf(n, pin.revision).tree_hash().hex()] for n in leaves_of(pin.revision)],
         "action": p.hash("action").hex(), "pinned_reserve_finalizer": p.hash("pinned_reserve_finalizer").hex(),
         "p2_delegated_by_singleton": p.hash("p2_delegated_by_singleton").hex(), "slot": p.hash("slot").hex(),
         "bond_launcher": p.hash("bond_launcher").hex(),
@@ -203,7 +224,7 @@ def build_pin_vector() -> dict:
     }
 
 
-def launch_vector(asset: bytes) -> dict:
+def launch_vector(asset: bytes, grace=None) -> dict:
     """A first-use launch's eve coin, from the pin and the creator's coins: what the page must rebuild
     before it signs a launch (flpcr.service.launch). The eve's full puzzle is what the chain reveals
     when the eve is spent, so the page's on-chain check of a later create reads the same bytes."""
@@ -212,7 +233,7 @@ def launch_vector(asset: bytes) -> dict:
     from flpcr.chain.driver import Distributor, Puzzles
     from flpcr.service.launch import launcher_announcement
 
-    pin = testnet_pin()
+    pin = testnet_pin(grace)
     _, creator = key(25)
     funding = Coin(hashlib.sha256(b"launch-funding" + asset).digest(), creator, 5_000_000_000)
     launcher_id = Coin(funding.coin_id(), Constants.singleton_launcher_hash(), 1).coin_id()
@@ -282,19 +303,20 @@ def launch_creator_spends(d, funding, seed, launcher_id) -> dict:
             "cat_coins": wallet, "coin_spends": [_spend_json(s) for s in spends]}
 
 
-def render() -> str:
-    return json.dumps(vectors(), indent=1, sort_keys=False) + "\n"
+def render(data: dict) -> str:
+    return json.dumps(data, indent=1, sort_keys=False) + "\n"
 
 
 def main(argv) -> int:
-    text = render()
-    if "--check" in argv:
-        if not OUT.exists() or OUT.read_text() != text:
-            print(f"{OUT.relative_to(ROOT)} is stale: run python scripts/make_vectors.py")
-            return 1
-        return 0
-    OUT.write_text(text)
-    print(f"wrote {OUT.relative_to(ROOT)}")
+    for out, build in ((OUT, vectors), (OUT_V2, vectors_v2)):
+        text = render(build())
+        if "--check" in argv:
+            if not out.exists() or out.read_text() != text:
+                print(f"{out.relative_to(ROOT)} is stale: run python scripts/make_vectors.py")
+                return 1
+            continue
+        out.write_text(text)
+        print(f"wrote {out.relative_to(ROOT)}")
     return 0
 
 

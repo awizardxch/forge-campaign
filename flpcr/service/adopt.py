@@ -120,8 +120,8 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
     if len({(cid, ph) for cid, ph, _ in rows}) != len(rows):
         refuse("its claims name a holder twice in one campaign")
     leaves = [claim_leaf(root.distributor_id, cid, ph, amount) for cid, ph, amount in rows]
-    try:
-        tree, proofs = build_tree(leaves)
+    try:  # a revision 2 root that closes campaigns nobody earned from pays no one (engine.run_epoch)
+        tree, proofs = build_tree(leaves) if leaves or any(root.totals.values()) else (bytes(32), {})
     except ValueError as e:
         refuse(str(e))
     claims = [Claim(cid, ph, amount, leaf, proofs[leaf]) for (cid, ph, amount), leaf in zip(rows, leaves)]
@@ -147,6 +147,9 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
     totals: Dict[bytes, int] = {}
     for cid, _, amount in rows:
         totals[cid] = totals.get(cid, 0) + amount
+    for c in campaigns:
+        if c.revision == 2 and c.end <= root.end:
+            totals.setdefault(c.id, 0)
     if totals != root.totals or {k.hex(): v for k, v in sorted(totals.items())} != posted["totals"]:
         refuse("its totals are not its claims', or not the chain's")
     by_id = {c.id: c for c in campaigns}
@@ -162,13 +165,16 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
     # Cumulative: no holder of a campaign it covers may be paid less than the root before paid.
     accrued = {cid: dict(v) for cid, v in state.accrued.items()}
     paid = {(cid, ph): amount for cid, ph, amount in rows}
-    for cid in by_id:
+    for cid, camp in by_id.items():
         before = accrued.get(cid, {})
         for ph, x in before.items():
             if int(x) > paid.get((cid, ph), 0):
                 refuse(f"holder {ph.hex()[:12]} of campaign {cid.hex()[:12]} is paid less than the root before paid")
-        # A holder it pays is at exactly what it pays; one it leaves out keeps its sub-mojo accrual.
-        merged = {ph: x for ph, x in before.items() if (cid, ph) not in paid}
+        # A holder it pays is at exactly what it pays. One it leaves out, who was owed under a mojo,
+        # restarts from 0, and `owed` below keeps the difference: accruals then sum to the total the
+        # chain accepted, and no later total can pass the schedule. Revision 1 kept that part of a
+        # mojo, and its adopted roots must go on rebuilding as they did.
+        merged = {ph: x for ph, x in before.items() if (cid, ph) not in paid} if camp.revision == 1 else {}
         merged.update({ph: Fraction(amount) for (c, ph), amount in paid.items() if c == cid})
         accrued[cid] = merged
     owed = {cid: dict(v) for cid, v in (rebuilt.owed if rebuilt is not None else state.owed).items()}

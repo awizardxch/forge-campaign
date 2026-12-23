@@ -209,6 +209,8 @@ def campaign_views(state: dict, d: Distributor, h: int, pools: dict, who, legacy
         for entry in state.get("log", []):
             if entry.get("step") == "claim":
                 claimed_by[entry["holder"]] = entry["cumulative"]
+        # Revision 2 opens later than the window's end; None while a dispute is open.
+        opens = st.reclaim_opens(c.id, d.cfg.reclaim_grace) if d.cfg.revision == 2 else c.end + c.claim_window
         campaigns.append({
             "id": c.id.hex(), "distributor": state["launcher_id"], "legacy": legacy,
             "creator": who(c.creator), "creator_address": Address(c.creator, "txch").encode(),
@@ -218,11 +220,11 @@ def campaign_views(state: dict, d: Distributor, h: int, pools: dict, who, legacy
             "nft": nft_label(mine),
             "params": mine.get("params"),
             "start": c.start, "end": c.end, "length": length, "days": days, "claim_window": c.claim_window,
-            "reclaim_from": c.end + c.claim_window,
+            "reclaim_from": opens,
             "daily": int(c.budget / days) if days else c.budget,
             "emittable_now": c.budget * (min(max(h, c.start), c.end) - c.start) // length,
             "phase": ("scheduled" if h < c.start else "running" if h < c.end
-                      else "claim window" if h < c.end + c.claim_window else "reclaimable"),
+                      else "claim window" if opens is None or h < opens else "reclaimable"),
             "holders": [{"who": v["who"], "cumulative": v["cumulative"], "claimed": claimed_by.get(v["who"], 0)}
                         for v in holders.values()],
             "roots": [{"root_id": int(k), **{x: v[x] for x in ("start", "end", "activates_at")},

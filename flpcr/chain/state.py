@@ -26,16 +26,20 @@ class ChainCampaign:
     claim_window: int
     claimed: int
     excluded: bytes = b""  # tree hash of the creator's excluded list (empty before the field existed)
+    owed_since: Optional[int] = None  # revision 2: when the last root that owed holders more activated; None: revision 1
 
     def to_value(self) -> list:
         out = [self.id, self.creator, self.budget, self.start, self.end, self.claim_window, self.claimed]
+        if self.owed_since is not None:
+            return out + [self.excluded, self.owed_since]
         return out + [self.excluded] if self.excluded else out
 
     @classmethod
     def from_program(cls, p: Program) -> "ChainCampaign":
         v = to_list(p)
         excluded = to_bytes(v[7]) if len(v) > 7 else b""
-        return cls(to_bytes(v[0]), to_bytes(v[1]), *(to_int(x) for x in v[2:7]), excluded)
+        return cls(to_bytes(v[0]), to_bytes(v[1]), *(to_int(x) for x in v[2:7]), excluded,
+                   to_int(v[8]) if len(v) > 8 else None)
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,28 @@ class ChainState:
     def owed(self) -> int:
         """What the reserve must hold: every campaign's unclaimed budget."""
         return sum(c.budget - c.claimed for c in self.campaigns)
+
+    def reclaim_opens(self, campaign_id: bytes, reclaim_grace: Optional[int] = None) -> Optional[int]:
+        """The first height at which reclaim.rue accepts this campaign, if no other root is posted;
+        None while a dispute is open, when it is not known. `reclaim_grace` is the distributor's
+        (`Config.reclaim_grace`): None for revision 1.
+
+        A pending root that owes holders more must activate first. In revision 2 it also starts a
+        new claim window, and a campaign no root covers waits `reclaim_grace` blocks longer."""
+        c, root = self.campaign(campaign_id), self.pending
+        if c is None:
+            raise KeyError(campaign_id.hex())
+        if self.dispute is not None:
+            return None
+        opens = c.end + c.claim_window
+        raised = root is not None and root.total_for(c.id) != (self.active.total_for(c.id) if self.active else 0)
+        if reclaim_grace is None:
+            return max(opens, root.activates_at) if raised else opens
+        covered = self.active is not None and self.active.end >= c.end
+        owed_since = c.owed_since or 0
+        if root is not None and (raised or (not covered and root.end >= c.end)):
+            owed_since, covered = root.activates_at, covered or root.end >= c.end
+        return max(opens + (0 if covered else reclaim_grace), owed_since + c.claim_window)
 
     def to_value(self) -> list:
         return [

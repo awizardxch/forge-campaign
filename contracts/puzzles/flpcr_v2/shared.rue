@@ -1,0 +1,567 @@
+// shared.rue: types and helpers every FLPCR distributor leaf uses. REVISION 2.
+//
+// Revision 2 (2026-12-22, docs/PUZZLES.md "Revision 2") counts a holder's claim window
+// from when the last root that owed them more became claimable, not from the campaign's end.
+// It adds Campaign.owed_since and Config.reclaim_grace, and changes create, post_root, reclaim,
+// init and the prologue's promotion. Every other rule is revision 1's (../flpcr), which stays
+// compiled and pinned unchanged: launched distributors run it for good.
+//
+// A distributor is singleton(action_layer(reserve_finalizer, LEAVES_ROOT, State)).
+// Every leaf is curried with the same Config and receives
+//     (Truth . solution)    where Truth = (ephemeral . State)
+// and returns
+//     (Truth' . conditions)
+// Conditions tagged (-42 . condition) are spent from the reserve by the
+// upstream reserve finalizer; State.reserve is the first state field so the
+// finalizer's default amount program (f State) sizes the reserve. The reserve
+// holds exactly what campaigns still owe: the dev fee leaves at creation.
+
+import super::upstream::slot::*;
+
+export const BPS: Int = 10000;
+// The leaf commits to a height `h` no later than the block it lands in and
+// no earlier than this many blocks before it. Every rule that counts blocks
+// from `h` toward something another party relies on (a dispute window, a
+// rotation delay, a campaign start) adds this, so understating `h` can never
+// shorten it.
+export const HEIGHT_WINDOW: Int = 32;
+export const RESERVE_TAG: Int = -42;
+// SEND/RECEIVE_MESSAGE mode: sender identified by puzzle hash, receiver by
+// coin id. The receiver here is always this singleton coin, so a message
+// cannot be replayed against a later generation.
+export const MODE_PUZZLE_TO_COIN: Int = 23;
+// Claims only: sender by puzzle hash, receiver uncommitted (CHIP-0025 mode
+// 0b010_000). A claim's authorization names no generation, so a sequencer can
+// place it in whichever generation it lands in; a message is still received
+// exactly once, and a replayed claim pays nothing (its slot already holds the
+// cumulative it names).
+export const MODE_PUZZLE_TO_ANY: Int = 16;
+// p2_delegated_puzzle_or_hidden_puzzle, the standard wallet puzzle. An address
+// belongs to a synthetic key when it is this mod curried with that key.
+export const STANDARD_MOD_HASH: Bytes32 = 0xe9aaa49f45bad5c889b86ee3341550c155cfdd10c3a6757de618d20612fffd52;
+// How an address (or its delegate) authorizes an action.
+export const AUTH_SIGNATURE: Int = 0;
+export const AUTH_MESSAGE: Int = 1;
+// A delegate the owner granted authorizes it (see delegate.rue).
+export const AUTH_DELEGATE: Int = 2;
+// Reclaim only: the distributor's admin (the dev multisig) authorizes it.
+export const AUTH_ADMIN: Int = 3;
+// Chia's burn address: Forge pools burn their locked LP floor to it. It holds
+// LP but is no one's position, so no campaign ever pays it.
+export const BURN_PUZZLE_HASH: Bytes32 = 0x000000000000000000000000000000000000000000000000000000000000dead;
+// The most addresses a creator can exclude from one campaign. Every claim
+// reveals the list, so it stays short.
+export const MAX_EXCLUDED: Int = 16;
+export const LOW_KEY: Bytes32 = 0x0000000000000000000000000000000000000000000000000000000000000000;
+export const HIGH_KEY: Bytes32 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+
+export struct Config {
+    distributor_id: Bytes32,
+    reward_asset: Bytes32,
+    fee_bps: Int,
+    dev_fee_ph: Bytes32,  // paid the creation fee in the create spend itself
+    admin_ph: Bytes32,    // the dev multisig: may reclaim for a creator, cancel a rotation, resolve a dispute
+    guardian_ph: Bytes32,
+    router_ph: Bytes32,
+    dispute_blocks: Int,
+    rotate_delay: Int,    // blocks before a rotated operator key takes effect
+    delegate_fee: Int,    // mojos every grant or revoke must leave as network fee
+    min_campaign_length: Int,
+    max_campaign_length: Int,
+    max_campaigns: Int,
+    slot_1st_curry_hash: Bytes32,
+    delegation_slot_1st_curry_hash: Bytes32,
+    dispute_bond: Int,            // mojos of XCH a disputer locks to contest a pending root
+    bond_puzzle_hash: Bytes32,    // p2_delegated_by_singleton for this distributor, nonce 3: where the bond sits
+    bond_launcher_hash: Bytes32,  // bond_launcher.rue: the only puzzle a bond coin may be born from
+    reclaim_grace: Int,           // blocks past end + claim_window before a campaign no root covers may be reclaimed
+}
+
+export struct Campaign {
+    id: Bytes32,
+    creator: Bytes32,
+    budget: Int,
+    start: Int,
+    end: Int,
+    claim_window: Int,
+    claimed: Int,
+    // tree_hash of the creator's excluded addresses (params' blacklist):
+    // a claim reveals the list and is refused for anyone on it.
+    excluded: Bytes32,
+    // The `activates_at` of the last root that raised this campaign's total, or that was the
+    // first to cover it (root.end >= campaign.end). 0 until there is one.
+    owed_since: Int,
+}
+
+// Whether `x` is in `list`.
+export fn is_member(list: List<Bytes32>, x: Bytes32) -> Bool {
+    if list is nil {
+        false
+    } else {
+        (list.first == x) | is_member(list.rest, x)
+    }
+}
+
+// Every item is 32 bytes; returns how many there are.
+export fn count_hashes(list: List<Bytes32>) -> Int {
+    if list is nil {
+        0
+    } else {
+        assert list.first.length == 32;
+        1 + count_hashes(list.rest)
+    }
+}
+
+export struct Root {
+    root_id: Int,
+    start: Int,
+    end: Int,
+    root: Bytes32,
+    totals: List<(Bytes32, Int)>,
+    activates_at: Int,
+}
+
+// A rotation the guardian has proposed; it becomes the operator key at
+// `effective_at` unless the admin cancels it first.
+export struct Rotation {
+    engine_ph: Bytes32,
+    effective_at: Int,
+}
+
+// An open dispute of the pending root: who posted the bond (and is refunded
+// if the dispute is upheld), and the bond coin's parent, from which the coin
+// id is derived when the dispute is resolved. While one is open the pending
+// root cannot activate.
+export struct Dispute {
+    root_id: Int,
+    disputer_ph: Bytes32,
+    bond_parent: Bytes32,
+}
+
+export struct State {
+    reserve: Int,
+    engine_ph: Bytes32,
+    initialized: Int,
+    campaigns: List<Campaign>,
+    active: Root | nil,
+    pending: Root | nil,
+    rotation: Rotation | nil,
+    dispute: Dispute | nil,
+}
+
+export struct Truth {
+    ephemeral: List<Int> | nil,
+    ...state: State,
+}
+
+// --- the height pin --------------------------------------------------------
+
+// The first action of a spend pins `h`, promotes a pending root whose dispute
+// window has passed (and is not disputed) and adopts a rotation whose delay
+// has passed; later actions in the same spend must name the same `h`. Returns
+// the state to act on and the conditions to emit.
+export inline fn prologue(truth: Truth, h: Int) -> (Truth, List<Condition>) {
+    if truth.ephemeral is nil {
+        assert h > 0;
+        (
+            Truth { ephemeral: [h], state: adopt(promote(truth.state, h), h) },
+            [
+                AssertHeightAbsolute { height: h },
+                AssertBeforeHeightAbsolute { height: h + HEIGHT_WINDOW },
+            ],
+        )
+    } else {
+        assert truth.ephemeral.first == h;
+        (truth, nil)
+    }
+}
+
+inline fn promote(state: State, h: Int) -> State {
+    if state.pending is nil {
+        state
+    } else {
+        // A disputed root waits for `resolve`, however long that takes.
+        if (h >= state.pending.activates_at) & (state.dispute is nil) {
+            activate(state, state.pending)
+        } else {
+            state
+        }
+    }
+}
+
+// `root` becomes the active root, and each campaign it owes more, or covers first, starts its
+// claim window. The clock is `activates_at`, not `h`: from that height any holder's claim makes
+// the root active, so no one has to spend the singleton to start it and no one can move it.
+inline fn activate(state: State, root: Root) -> State {
+    let before_end = if state.active is nil { 0 } else { state.active.end };
+    let before: List<(Bytes32, Int)> = if state.active is nil { nil } else { state.active.totals };
+    State {
+        reserve: state.reserve,
+        engine_ph: state.engine_ph,
+        initialized: state.initialized,
+        campaigns: start_windows(state.campaigns, before, before_end, root),
+        active: root,
+        pending: nil,
+        rotation: state.rotation,
+        dispute: state.dispute,
+    }
+}
+
+fn start_windows(
+    campaigns: List<Campaign>,
+    before: List<(Bytes32, Int)>,
+    before_end: Int,
+    root: Root,
+) -> List<Campaign> {
+    if campaigns is nil {
+        nil
+    } else {
+        let c = campaigns.first;
+        let rest = start_windows(campaigns.rest, before, before_end, root);
+        if owes_more(c, before, before_end, root) {
+            [
+                Campaign {
+                    id: c.id,
+                    creator: c.creator,
+                    budget: c.budget,
+                    start: c.start,
+                    end: c.end,
+                    claim_window: c.claim_window,
+                    claimed: c.claimed,
+                    excluded: c.excluded,
+                    owed_since: root.activates_at,
+                },
+                ...rest,
+            ]
+        } else {
+            [c, ...rest]
+        }
+    }
+}
+
+// Whether `root` raises the campaign's total over `before`, or is the first root to cover it.
+// `before_end` is 0 when there was no root: a campaign's end is always above it.
+export inline fn owes_more(
+    campaign: Campaign,
+    before: List<(Bytes32, Int)>,
+    before_end: Int,
+    root: Root,
+) -> Bool {
+    (total_for(root.totals, campaign.id) > total_for(before, campaign.id))
+        | ((campaign.end > before_end) & (root.end >= campaign.end))
+}
+
+fn adopt(state: State, h: Int) -> State {
+    if state.rotation is nil {
+        state
+    } else {
+        if h >= state.rotation.effective_at {
+            with_engine(state, state.rotation.engine_ph, nil)
+        } else {
+            state
+        }
+    }
+}
+
+// --- campaigns ---------------------------------------------------------------
+
+export fn find_campaign(campaigns: List<Campaign>, id: Bytes32) -> Campaign | nil {
+    if campaigns is nil {
+        nil
+    } else {
+        if campaigns.first.id == id {
+            campaigns.first
+        } else {
+            find_campaign(campaigns.rest, id)
+        }
+    }
+}
+
+export fn get_campaign(campaigns: List<Campaign>, id: Bytes32) -> Campaign {
+    let found = find_campaign(campaigns, id);
+    assert !(found is nil);
+    unchecked_cast::<Campaign>(found)
+}
+
+export fn replace_campaign(campaigns: List<Campaign>, updated: Campaign) -> List<Campaign> {
+    assert !(campaigns is nil);
+    if campaigns.first.id == updated.id {
+        [updated, ...campaigns.rest]
+    } else {
+        [campaigns.first, ...replace_campaign(campaigns.rest, updated)]
+    }
+}
+
+export fn remove_campaign(campaigns: List<Campaign>, id: Bytes32) -> List<Campaign> {
+    assert !(campaigns is nil);
+    if campaigns.first.id == id {
+        campaigns.rest
+    } else {
+        [campaigns.first, ...remove_campaign(campaigns.rest, id)]
+    }
+}
+
+export fn count(campaigns: List<Campaign>) -> Int {
+    if campaigns is nil {
+        0
+    } else {
+        1 + count(campaigns.rest)
+    }
+}
+
+// Mojos of the budget the schedule has released by `height`; mirrors
+// flpcr/model.py Campaign.emittable.
+export fn emittable(campaign: Campaign, height: Int) -> Int {
+    let clamped = if height < campaign.start {
+        campaign.start
+    } else {
+        if height > campaign.end { campaign.end } else { height }
+    };
+    campaign.budget * (clamped - campaign.start) / (campaign.end - campaign.start)
+}
+
+export fn total_for(totals: List<(Bytes32, Int)>, id: Bytes32) -> Int {
+    if totals is nil {
+        0
+    } else {
+        if totals.first.first == id {
+            totals.first.rest
+        } else {
+            total_for(totals.rest, id)
+        }
+    }
+}
+
+// --- state updates -------------------------------------------------------------
+
+export inline fn with_campaigns(state: State, reserve: Int, campaigns: List<Campaign>) -> State {
+    State {
+        reserve: reserve,
+        engine_ph: state.engine_ph,
+        initialized: state.initialized,
+        campaigns: campaigns,
+        active: state.active,
+        pending: state.pending,
+        rotation: state.rotation,
+        dispute: state.dispute,
+    }
+}
+
+export inline fn with_roots(state: State, active: Root | nil, pending: Root | nil) -> State {
+    State {
+        reserve: state.reserve,
+        engine_ph: state.engine_ph,
+        initialized: state.initialized,
+        campaigns: state.campaigns,
+        active: active,
+        pending: pending,
+        rotation: state.rotation,
+        dispute: state.dispute,
+    }
+}
+
+export inline fn with_engine(state: State, engine_ph: Bytes32, rotation: Rotation | nil) -> State {
+    State {
+        reserve: state.reserve,
+        engine_ph: engine_ph,
+        initialized: state.initialized,
+        campaigns: state.campaigns,
+        active: state.active,
+        pending: state.pending,
+        rotation: rotation,
+        dispute: state.dispute,
+    }
+}
+
+export inline fn with_dispute(state: State, pending: Root | nil, dispute: Dispute | nil) -> State {
+    State {
+        reserve: state.reserve,
+        engine_ph: state.engine_ph,
+        initialized: state.initialized,
+        campaigns: state.campaigns,
+        active: state.active,
+        pending: pending,
+        rotation: state.rotation,
+        dispute: dispute,
+    }
+}
+
+// --- reserve payouts -----------------------------------------------------------
+
+export inline fn reserve_payment(puzzle_hash: Bytes32, amount: Int) -> Condition {
+    unchecked_cast::<Condition>((
+        RESERVE_TAG,
+        CreateCoin {
+            puzzle_hash: puzzle_hash,
+            amount: amount,
+            memos: Memos { value: [puzzle_hash] },
+        },
+    ))
+}
+
+// --- the dispute bond ------------------------------------------------------------
+
+// What a bond launcher announces: it created the bond coin at this puzzle hash,
+// for this amount, for this distributor. The ASCII prefix is a namespace.
+export fn bond_message(bond_puzzle_hash: Bytes32, amount: Int, distributor_id: Bytes32) -> Bytes {
+    "flpcr-bond-v1" + tree_hash([bond_puzzle_hash, amount, distributor_id])
+}
+
+// The delegated puzzle the bond coin runs when the singleton releases it:
+// pay the whole bond to one address, hinted. The bond coin receives the
+// tree hash of exactly this puzzle, so nothing else can be run against it.
+export fn bond_release_puzzle(recipient: Bytes32, amount: Int) -> Bytes32 {
+    tree_hash((1, [CreateCoin { puzzle_hash: recipient, amount: amount, memos: Memos { value: [recipient] } }]))
+}
+
+// --- authorization -----------------------------------------------------------------
+
+// A message from a coin at `sender` to this singleton coin.
+export inline fn receive_from(sender: Bytes32, message: Bytes) -> Condition {
+    ReceiveMessage { mode: MODE_PUZZLE_TO_COIN, message: message, sender: [sender] }
+}
+
+// `address` authorizes `message`:
+//   AUTH_SIGNATURE: `data` is a synthetic public key whose standard puzzle hash
+//     is `address`; it signs `message` with AGG_SIG_ME (bound to this coin).
+//   AUTH_MESSAGE: a coin at `address` sends "k" + message to this coin.
+// Anything else is refused.
+export fn authorize(address: Bytes32, auth: Int, data: Any, message: Bytes32) -> Condition {
+    if auth == AUTH_SIGNATURE {
+        let public_key = unchecked_cast::<PublicKey>(data);
+        assert curry_tree_hash(STANDARD_MOD_HASH, [tree_hash_atom(unchecked_cast::<Bytes>(public_key))]) == address;
+        AggSigMe { public_key: public_key, message: message }
+    } else {
+        assert auth == AUTH_MESSAGE;
+        receive_from(address, "k" + message)
+    }
+}
+
+// A claim's authorization, bound to no generation:
+//   AUTH_SIGNATURE: `data` is a synthetic public key whose standard puzzle hash
+//     is `address`; it signs `message` with AGG_SIG_UNSAFE. A wallet signs the
+//     claims of all its addresses in one approval, and none of those addresses
+//     needs a coin. `message` is a claim leaf: it names the distributor and the
+//     cumulative, so a replay pays nothing and no other distributor accepts it.
+//   AUTH_MESSAGE: a coin at `address` sends "k" + message, mode 16.
+export fn authorize_claim(address: Bytes32, auth: Int, data: Any, message: Bytes32) -> Condition {
+    if auth == AUTH_SIGNATURE {
+        let public_key = unchecked_cast::<PublicKey>(data);
+        assert curry_tree_hash(STANDARD_MOD_HASH, [tree_hash_atom(unchecked_cast::<Bytes>(public_key))]) == address;
+        AggSigUnsafe { public_key: public_key, message: message }
+    } else {
+        assert auth == AUTH_MESSAGE;
+        ReceiveMessage { mode: MODE_PUZZLE_TO_ANY, message: "k" + message, sender: [address] }
+    }
+}
+
+// The same, but only by spending a coin at `address` (AUTH_MESSAGE). For the
+// actions that must cost their author a coin spend: creating a campaign.
+export fn authorize_by_spend(address: Bytes32, auth: Int, message: Bytes32) -> Condition {
+    assert auth == AUTH_MESSAGE;
+    receive_from(address, "k" + message)
+}
+
+// `owner` authorizes `message` directly (AUTH_SIGNATURE, AUTH_MESSAGE), or a
+// delegate the owner granted does (AUTH_DELEGATE). With `spend_only`, the
+// owner or the delegate must authorize by message (a coin spend). One hop
+// only: neither `authorize` nor `authorize_by_spend` accepts AUTH_DELEGATE.
+//
+// A delegated use spends the active delegation slot (key, 1, uses, left,
+// right) and recreates it with uses + 1. The two values always differ, so the
+// slot a spend creates can never be the one that proves the grant: a slot
+// this spend creates could otherwise be spent ephemerally in the same bundle
+// and satisfy its own proof.
+export struct Delegated {
+    delegate: Bytes32,
+    uses: Int,
+    left: Bytes32,
+    right: Bytes32,
+    auth: Int,
+    ...data: Any,
+}
+
+export inline fn authorize_or_delegate(
+    config: Config,
+    owner: Bytes32,
+    auth: Int,
+    data: Any,
+    message: Bytes32,
+    spend_only: Bool,
+) -> List<Condition> {
+    if auth == AUTH_DELEGATE {
+        let d = unchecked_cast::<Delegated>(data);
+        let key = delegation_key(owner, d.delegate);
+        [
+            spend_delegation_slot(config, DelegationSlot { key: key, active: 1, uses: d.uses, left: d.left, right: d.right }),
+            create_delegation_slot(config, DelegationSlot { key: key, active: 1, uses: d.uses + 1, left: d.left, right: d.right }),
+            if spend_only {
+                authorize_by_spend(d.delegate, d.auth, message)
+            } else {
+                authorize(d.delegate, d.auth, d.data, message)
+            },
+        ]
+    } else {
+        [
+            if spend_only {
+                authorize_by_spend(owner, auth, message)
+            } else {
+                authorize(owner, auth, data, message)
+            },
+        ]
+    }
+}
+
+// --- delegation slots ----------------------------------------------------------------
+
+// A sorted, doubly linked list of slots of their own type (nonce 2), one per
+// (owner, delegate), keyed by tree_hash((owner . delegate)), between the
+// sentinels 0x00.. and 0xff... `active` says whether the delegate may act
+// for the owner now; `uses` rises on every spend of the slot. A key appears
+// once, so granting twice and revoking once revokes. Hinted with the key,
+// like the claim slots: a neighbour recreated during an insert keeps its
+// hint without the leaf knowing whose it is.
+export struct DelegationSlot {
+    key: Bytes32,
+    active: Int,
+    uses: Int,
+    left: Bytes32,
+    ...right: Bytes32,
+}
+
+export inline fn delegation_key(owner: Bytes32, delegate: Bytes32) -> Bytes32 {
+    tree_hash((owner, delegate))
+}
+
+export fn spend_delegation_slot(config: Config, slot: DelegationSlot) -> Condition {
+    spend_slot(config.delegation_slot_1st_curry_hash, tree_hash(slot))
+}
+
+export fn create_delegation_slot(config: Config, slot: DelegationSlot) -> Condition {
+    create_slot_with_hint(config.delegation_slot_1st_curry_hash, tree_hash(slot), slot.key)
+}
+
+// --- claim slots -----------------------------------------------------------------
+
+// A sorted, doubly linked list of slots, one per (campaign, holder), keyed by
+// tree_hash((campaign_id . puzzle_hash)), between sentinels 0x00.. and 0xff...
+export struct ClaimSlot {
+    key: Bytes32,
+    claimed: Int,
+    left: Bytes32,
+    ...right: Bytes32,
+}
+
+export inline fn claim_slot_hash(slot: ClaimSlot) -> Bytes32 {
+    tree_hash(slot)
+}
+
+export fn spend_claim_slot(config: Config, slot: ClaimSlot) -> Condition {
+    spend_slot(config.slot_1st_curry_hash, claim_slot_hash(slot))
+}
+
+export fn create_claim_slot(config: Config, slot: ClaimSlot) -> Condition {
+    // Hinted with the key, so a reader can find the slot for (campaign,
+    // holder) without knowing how much has been claimed.
+    create_slot_with_hint(config.slot_1st_curry_hash, claim_slot_hash(slot), slot.key)
+}

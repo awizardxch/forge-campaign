@@ -52,7 +52,7 @@ def campaign_from_json(d: dict) -> Campaign:
             fee_window=p.get("fee_window", DEFAULT_FEE_WINDOW),
         ),
         nonce=d.get("nonce", 0),
-        **{k: d[k] for k in ("fee_bps", "claim_window") if k in d},
+        **{k: d[k] for k in ("fee_bps", "claim_window", "revision") if k in d},
     )
 
 

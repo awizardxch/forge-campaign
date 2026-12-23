@@ -101,7 +101,7 @@ class ReclaimDesk:
         try:
             svc.follow()
             d, h = svc.d, svc.chain.peak()
-            camp = svc.reclaim_ready(d.chain_state, h, raw)
+            camp = svc.reclaim_ready(d.chain_state, h, raw, d.cfg.reclaim_grace)
             call = d.reclaim(h, raw, ByMessage())
             coin_id = d.coin.coin_id()
             mark = d._mark()
@@ -158,7 +158,7 @@ class ReclaimDesk:
             if h >= q.h + HEIGHT_WINDOW - H_MARGIN:
                 svc.lease.release(q.id)
                 raise Requote("the quote's height is too old for the reclaim spend; re-quote")
-            svc.reclaim_ready(d.chain_state, h, q.campaign_id)
+            svc.reclaim_ready(d.chain_state, h, q.campaign_id, d.cfg.reclaim_grace)
             prepared = d.prepare([d.reclaim(q.h, q.campaign_id, ByMessage())])
             successor = d.successor_coin(prepared)
             svc.lease.pin(q.id)

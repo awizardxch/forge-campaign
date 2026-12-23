@@ -40,7 +40,12 @@ from .distributor import Config
 HINT_TAG = b"flpcr-distributor-v1"
 TEMPLATE_FIELDS = ("dev_fee_ph", "admin_ph", "guardian_ph", "router_ph", "fee_bps", "dispute_blocks",
                    "rotate_delay", "delegate_fee", "min_campaign_length", "max_campaign_length",
-                   "max_campaigns", "dispute_bond")
+                   "max_campaigns", "dispute_bond", "reclaim_grace")
+
+
+# Revision 2's fallback for a campaign no root ever covers: 30 days (owner, 2026-12-22,
+# docs/PUZZLES.md, "Revision 2").
+RECLAIM_GRACE = 30 * 4_608
 
 
 class NotPinned(ValueError):
@@ -76,6 +81,7 @@ class BuildPin:
     # Every other operator this host holds (flpcr.service.keys, oldest first): a distributor
     # launched under, or rotated to, any of them is this host's. `operator_ph` launches new ones.
     operators: Tuple[bytes, ...] = ()
+    reclaim_grace: Optional[int] = None  # a revision 2 build (distributor.Config.reclaim_grace); None: revision 1
 
     @classmethod
     def from_config(cls, network: str, cfg: Config, operator_ph: bytes, pins: str) -> "BuildPin":
@@ -95,6 +101,10 @@ class BuildPin:
         pin = cls.from_config(network, cfg, operator_ph, pins)
         others = tuple(dict.fromkeys(bytes(x) for x in operators if bytes(x) != operator_ph))
         return replace(pin, operators=others) if others else pin
+
+    @property
+    def revision(self) -> int:
+        return 1 if self.reclaim_grace is None else 2
 
     @property
     def accepted_operators(self) -> List[bytes]:
@@ -121,6 +131,8 @@ class BuildPin:
         out = {k: (v.hex() if isinstance(v, bytes) else v) for k, v in asdict(self).items()}
         out["operators"] = [x.hex() for x in self.operators]
         out["hint"] = self.hint.hex()
+        if self.reclaim_grace is None:
+            del out["reclaim_grace"]  # revision 1's Config has no such field
         return out
 
     # --- the check ------------------------------------------------------------------------

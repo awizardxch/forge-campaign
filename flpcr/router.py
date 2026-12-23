@@ -137,7 +137,7 @@ class RouterRules:
     # campaign ends should have about 48hrs then the deployer can claim it back ... leave no
     # longer than 30 days"). A campaign holds one of its distributor's slots until it is
     # reclaimed, so a short window also frees slots.
-    min_claim_window: int = 2 * BLOCKS_PER_DAY
+    min_claim_window: int = 7 * BLOCKS_PER_DAY  # 2 days until 2026-12-22 (docs/DECISIONS.md)
     max_claim_window: int = 30 * BLOCKS_PER_DAY
     # The furthest ahead a campaign may start: an idle row holds one of the table's slots.
     max_start_lead: int = 30 * BLOCKS_PER_DAY

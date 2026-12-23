@@ -200,6 +200,8 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                     return self.send_json(503, {"success": False, "error": "booting: resyncing from chain"})
                 if path == "/api/v1/status":
                     return self.send_json(200, {"success": True, **service.status()})
+                if path == "/api/v1/strays":  # payments stuck at the reserve address
+                    return self.send_json(200, {"success": True, "strays": service.strays()})
                 if path == "/api/v1/distributors":
                     return self.send_json(200, {"success": True, **service.distributors()})
                 if path == "/api/v1/router-rules" and intake is not None:
@@ -286,7 +288,7 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                     many = service.claimable_many if path == "/api/v1/claimable" else service.claimed_many
                     return self.send_json(200, {"success": True, **many([puzzle_hash_of(str(x)) for x in raw])})
                 # A 🔐 lock's actions as the distributor's guardian or admin (owner, 2026-11-25 veto;
-                # 2026-11-26 resolve, rotate, cancel-rotation, reclaim). The Forge router calls these
+                # 2026-11-26 resolve, rotate, cancel-rotation, reclaim; 2026-12-22 sweep). The Forge router calls these
                 # over the compose network when a lock proposes and executes one; Caddy refuses
                 # */api/v1/guardian/* from outside, since a hold makes the service's writers wait.
                 action = path.removeprefix("/api/v1/guardian/")
@@ -314,10 +316,17 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                         args = {"root_id": whole("root_id"), "upheld": whole("upheld", {0, 1})}
                     elif action in ("rotate", "cancel-rotation"):
                         args = {"engine_ph": puzzle_hash_of(str(body.get("engine_ph") or ""))}
+                    elif action == "sweep":
+                        args = {"coin": h32("coin"), **({"campaign_id": h32("campaign_id")} if body.get("campaign_id") else {})}
                     else:
                         args = {"campaign_id": h32("campaign_id")}
                     return self.send_json(200, {"success": True,
                                                 **service.lock_action(action, sender, bool(body.get("hold")), **args)})
+                if path == "/api/v1/guardian/refund":
+                    raw = str(body.get("coin") or "").strip().lower().removeprefix("0x")
+                    if len(raw) != 64:
+                        raise ValueError("coin is 32 bytes of hex")
+                    return self.send_json(200, {"success": True, **service.refund_stray(bytes.fromhex(raw))})
                 if path == "/api/v1/guardian/release":
                     service.release_guardian()
                     return self.send_json(200, {"success": True})

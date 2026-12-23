@@ -62,6 +62,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from chia_wallet_sdk import Clvm, Coin
 
 from ..chain.driver import HEIGHT_WINDOW, Prepared, Puzzles
+from ..chain.node_reader import NodeTrails
 from ..chain.resync import Resynced, resync
 from ..engine import EngineState, Root, run_epoch
 from ..manifest import manifest_hash, publish_manifest, root_to_json  # noqa: F401 (publish_manifest: re-exported)
@@ -202,8 +203,8 @@ def _holders_diff(manifest: dict, expected: Root) -> List[dict]:
 def _manifest_tree_root(distributor_id: bytes, manifest: dict) -> Optional[str]:
     leaves = [claim_leaf(distributor_id, bytes.fromhex(c["campaign_id"]), bytes.fromhex(c["puzzle_hash"]), c["cumulative"])
               for c in manifest.get("claims", [])]
-    if not leaves:
-        return None
+    if not leaves:  # a revision 2 root that pays no one (engine.run_epoch)
+        return bytes(32).hex()
     root, _ = build_tree(leaves)
     return root.hex()
 
@@ -351,6 +352,8 @@ class Watcher:
             engine_before = engine
             try:
                 engine, root = run_epoch(engine, covered, self.source_for(covered), posted["end"])
+            except NodeTrails:  # the holders are not read yet: no verdict, the next check asks again
+                raise
             except Exception as e:  # noqa: BLE001
                 adopted = self._adopt(engine_before, rid, posted, covered, report, None) if int(rid) < through else None
                 if adopted is None:

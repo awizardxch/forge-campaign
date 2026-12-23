@@ -4,6 +4,7 @@ its pin and refuses a quote whose message goes elsewhere, so every Config number
 distributor.Config's production default, and its guardian the treasury multisig the host's
 compose.yaml names. Skipped where the site is not beside this package (the public slice)."""
 
+import json
 import pathlib
 import re
 import unittest
@@ -44,6 +45,12 @@ class TestMainnetPin(unittest.TestCase):
         self.assertEqual(ph, decode(TREASURY, "mainnet").hex())
         self.assertIn(f"FLPCR_GUARDIAN_ADDRESS: ${{FLPCR_MAINNET_GUARDIAN_ADDRESS:-{TREASURY}}}",
                       COMPOSE.read_text(encoding="utf-8"))
+
+    def test_the_site_checks_against_this_builds_vectors(self):
+        for ours, theirs in (("vectors.json", "flpcr-vectors.json"), ("vectors_v2.json", "flpcr-vectors-v2.json")):
+            site = PINS.parent / "fixtures" / theirs
+            self.assertEqual(json.loads(site.read_text(encoding="utf-8")),
+                             json.loads((ROOT / "fixtures" / ours).read_text(encoding="utf-8")), theirs)
 
     def test_host_keys_are_puzzle_hashes_or_unset(self):
         for name in ("MAINNET_ROUTER_PH", "MAINNET_OPERATOR_PH"):

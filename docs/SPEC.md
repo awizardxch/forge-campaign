@@ -212,6 +212,7 @@ Config  = [ distributor_id, reward_asset, fee_bps = 300, dev_fee_ph, admin_ph, g
 State   = [ reserve, engine_ph, initialized, campaigns, active, pending, rotation, dispute ]
 Campaign (in state) = [ id, creator_ph, budget, start, end, claim_window, claimed, excluded ]
                       excluded = sha256tree(params.blacklist)
+          (revision 2 appends reclaim_grace to Config and owed_since to Campaign: PUZZLES.md)
 Root     = [ root_id, start, end, root, totals: ((campaign_id . cumulative_total) ...), activates_at ]
 Rotation = [ engine_ph, effective_at ]          (rotation is nil when none is pending)
 Dispute  = [ root_id, disputer_ph, bond_parent ] (dispute is nil when none is open)
@@ -472,6 +473,11 @@ check above, an operator later than this still cannot be overtaken while its roo
 floor is what gives holders a full cycle after it activates. Its ceiling is the longest campaign,
 365 days.
 
+**Revision 2** (2026-12-22, `docs/PUZZLES.md`) puts this into the puzzle. Holders get a full claim window from when
+the last root that owed them more became claimable. A campaign waits for its final root, or for `reclaim_grace`
+blocks past `end + claim_window` if none is ever posted. New distributors run it once the service is set to it;
+launched ones keep the rules above.
+
 **The reclaim guard (operator policy, not a puzzle rule).** By design, unclaimed rewards return to the
 creator from `end + claim_window`. But the puzzle counts the window from `end`, not from when the final
 root became claimable, so a reclaim can land while holders are still waiting on that root. Our tools
@@ -540,11 +546,27 @@ arithmetic is exact rational; the only rounding is a floor of a holder's cumulat
   DID's own spends, filtered to a `col1` collection by verified metadata (§6.8). `ChainNftSource` reads
   them through any `ChainReader`: the simulator, or `flpcr/chain/node_reader.py` `NodeReader`, which
   answers the same three calls (`coin_state`, `children`, `coin_spend`) from a full node or coinset.org,
-  with caching. `Combined` joins it to an LP source.
+  with caching. `Combined` joins it to an LP source. The hosted service reads the same evidence with
+  `flpcr/nft_crawl.py` `CollectionCrawl`, which keeps its place on disk and reads only what is new. An
+  NFT whose metadata file cannot be fetched is **undecided**: it is asked for again, holds up no root,
+  and counts from the block after the last one read once its file is verified, so no earlier root
+  changes.
+- **CAT holdings** for `CAT_HOLD` (`flpcr/cat_crawl.py`, `Source.cat_events`): only a CAT **issued
+  once** (its asset id is the `genesis_by_coin_id` TAIL curried with one coin's id, so the id itself
+  proves the issuing coin). Every coin is followed forward from that issuance, and what is unspent
+  must add up to exactly what was issued; if it does not, there is no root. A CAT that can still be
+  minted has no such total and is refused at the quote.
+  A read may start from a **holder list** (`CatCrawl.from_list`): the puzzle hashes of the CAT's coins at
+  one height. It is not trusted. A coin counts only if the spend that made it was a spend of the CAT, and
+  the coins unspent at that height must add up to everything issued, so a list that misses anyone is
+  refused. Nothing before that height is needed for a campaign that starts at or after it; for one that
+  starts earlier, the whole history is read.
 - **Exclusions:** pool reserve puzzle hashes, the LP mint and melt inner puzzles, OFFER_MOD settlement
   coins (transient, created and spent within a route), the burn address `0x…dead` (the `LOCKED_BURN`
   floor) and the dev fee address. They are derived from the Forge build and registry, never configured
-  by hand. The burn address is excluded from NFT holders too.
+  by hand. For `CAT_HOLD` and
+  `NFT_HOLD` no burn address earns (`model.is_burned`): `0x…dead`, `0x…0`, and any other whose first 20
+  bytes are all `00` or all `ff`. Burned supply is in no holder's share, so the others split the rewards.
 - **Fee events** for `LP_HOLD` (`flpcr/v16_fees.py`, served by `LiveLpSource.fee_events`):
   `PoolFeeWalk` follows the pool singleton from its launcher, one spend at a time (the successor is the
   spend's one odd child), and reads each spent pool coin's puzzle reveal and solution. Nothing is
@@ -944,7 +966,8 @@ Run everything with `.venv/Scripts/python.exe -m pytest tests -q` (378 tests) af
 | `tests/test_lp_crawl.py` | The LP crawl: balances follow the coins, custody is not a position, events before a height, the cache round-trips, and every holder is in the root |
 | `tests/test_reclaim_guard.py` | The operator's reclaim guard (§5.5), five cases including the testnet near-miss |
 | `tests/test_distributor.py` | The reference model alone, including `test_dispute_and_resolve`: the same dispute rules as `TestDisputes` (wrong root, short bond, one at a time, veto refused, no activation while disputed, a stranger cannot resolve, rejected restarts the window, upheld refunds and the id is reused) and `bonds_paid` records where each released bond went |
-| `tests/test_differential.py` | Twelve random scenarios (alternating XCH and CAT) through the reference model and the puzzles side by side, sharing one `Config`: 29 roots, 106 paid claims, 58 refused claims and 13 reclaims (3 of them by the admin); the dev fee paid at creation matches. Every payout and every refusal agrees, and the reserve matches after each step |
+| `tests/test_late_final_root.py` | Revision 2 (`docs/PUZZLES.md`), for XCH and CAT: the late-final-root attack succeeds on revision 1 and is refused on revision 2; each new rule at its first accepted height and one block before it; the engine's closing root |
+| `tests/test_differential.py` | (Counts are revision 1's; revision 2 runs its own scenarios, with vetoes, disputes and late final roots.) Twelve random scenarios (alternating XCH and CAT) through the reference model and the puzzles side by side, sharing one `Config`: 29 roots, 106 paid claims, 58 refused claims and 13 reclaims (3 of them by the admin); the dev fee paid at creation matches. Every payout and every refusal agrees, and the reserve matches after each step |
 | `scripts/mutate.py` | Deleting any single assertion, or any emitted guard line (the height asserts, `receive_from`, `authorize`, `authorize_claim`, `authorize_by_spend`, `AggSigMe`, `ReserveFee`, slot spends), in our leaves makes a test fail, or does not compile (enforced by rue's type narrowing), or is argued in `scripts/mutation-arguments.json` (`amount > 0` and `budget > 0` imply each other while the fee is below 100%). The run must end "0 unargued survivors". The rerun on `claim` and `shared` after the claim-authorization change: 22 killed, 0 unargued survivors, 3 that do not build. After excluded addresses, on `create`, `claim` and `shared`: 44 killed, 0 unargued survivors, 3 that do not build. After `NFT_HOLD`, on `create`: 18 killed, 0 unargued survivors |
 
 A refusal counts only if the leaf raised (`clvm raise`) or consensus rejected the bundle (`Simulator

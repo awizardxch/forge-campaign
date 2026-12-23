@@ -139,7 +139,8 @@ The page shows:
 
 - **Reclaim:** the creator reclaims after `end + claim_window`. The page applies the same guard as
   `reclaim_blockers()`: no button while the final root is pending, or while it has been claimable for less
-  than a window and holders still have unclaimed amounts.
+  than a window and holders still have unclaimed amounts. On a revision 2 distributor the service's
+  `reclaim_from` already follows the puzzle's own rule (`docs/API.md`).
 - **Delegate:** grant and revoke, each costing `delegate_fee`. This can wait until after launch: it serves
   cold wallets and vaults, not first users.
 

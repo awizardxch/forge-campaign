@@ -10,6 +10,7 @@ import pathlib
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from fractions import Fraction
 
 try:
@@ -213,6 +214,24 @@ class TestAdoptChecks(unittest.TestCase):
                          {ph: int(x) for ph, x in self.state.accrued[self.c.id].items()})
         self.assertEqual((engine.root_id, engine.height), (1, 150))
 
+    def test_an_omitted_holder_restarts_from_zero_in_revision_2(self):
+        """Alice was owed half a mojo and the root leaves her out: revision 2 moves the half to
+        `owed`, so accruals sum to the root's total; revision 1 keeps it (its adopted roots stand)."""
+        half = Fraction(1, 2)
+        for revision in (1, 2):
+            with self.subTest(revision):
+                c = replace(self.c, revision=revision)
+                src = FixtureSource(lp_assets={POOL: LP}, events={LP: [HolderEvent(0, self.bob, 1)]})
+                before = EngineState(self.dist, height=100, accrued={c.id: {self.alice: half}})
+                _, wrong = run_epoch(EngineState(self.dist, height=100), [c], src, 150)
+                rebuilt = EngineState(self.dist, root_id=1, height=150,
+                                      accrued={c.id: {self.alice: half, self.bob: Fraction(wrong.totals[c.id])}})
+                engine, _ = adopt(before, "1", self.posted(wrong), root_to_json(wrong), [c], rebuilt)
+                got, owed = engine.accrued[c.id], engine.owed.get(c.id, {})
+                self.assertEqual(got.get(self.alice, 0) + owed.get(self.alice, 0), half)
+                self.assertEqual(sum(got.values()), wrong.totals[c.id] + (half if revision == 1 else 0))
+                self.assertEqual(owed, {} if revision == 1 else {self.alice: half})
+
     def test_refusals(self):
         fresh = EngineState(self.dist, height=100)
         manifest, posted = root_to_json(self.root), self.posted(self.root)
@@ -229,7 +248,7 @@ class TestAdoptChecks(unittest.TestCase):
                                                posted, manifest, [self.c]),
             "does not parse": (fresh, posted, {"claims": [{}]}, [self.c]),
             # Past what the chain's post_root leaf lets through: checked here all the same.
-            "over its schedule": (fresh, posted, manifest, [types.SimpleNamespace(id=self.c.id, emittable=lambda h: 0)]),
+            "over its schedule": (fresh, posted, manifest, [types.SimpleNamespace(id=self.c.id, end=self.c.end, revision=1, emittable=lambda h: 0)]),
             "link log rewrites": (EngineState(self.dist, height=100, link_count=1), posted, manifest, [self.c]),
             "not the engine's rows": (fresh, posted, dict(manifest, claims=manifest["claims"][::-1]), [self.c]),
             "a holder twice": (fresh, posted, dict(manifest, claims=manifest["claims"][:1] * 2), [self.c]),

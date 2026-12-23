@@ -44,15 +44,18 @@ from chia_wallet_sdk import (
     Constants,
     LineageProof,
     Program,
+    PublicKey,
     Spend,
     cat_puzzle_hash,
     curry_tree_hash,
     singleton_struct_hash,
+    standard_puzzle_hash,
 )
 
 from ..clvm import sha256tree
 from ..distributor import HEIGHT_WINDOW, Config
-from ..leaves import LEAVES
+from ..leaves import LEAVES, V2, leaves_of
+from ..model import campaign_tag
 from ..merkle import build_tree, claim_leaf
 from .auth import (
     AUTH_ADMIN,
@@ -82,6 +85,7 @@ from .auth import MODE_PUZZLE_TO_ANY, MODE_PUZZLE_TO_COIN  # noqa: E402
 MODE_PUZZLE_TO_PUZZLE = 18  # a slot spend: the singleton's message to the slot's puzzle hash
 OP_CREATE_COIN = 51
 OP_SEND_MESSAGE = 66
+OP_ASSERT_HEIGHT_RELATIVE = 82
 LOW = bytes(32)
 HIGH = b"\xff" * 32
 MAX_COST = 11_000_000_000
@@ -118,11 +122,21 @@ class Puzzles:
         self.mods: Dict[str, Program] = {}
         for path in COMPILED.glob("*.hex"):
             self.mods[path.stem] = clvm.deserialize(bytes.fromhex(path.read_text().strip()))
+        # Revision 2's leaves, compiled beside revision 1's (contracts/build.py hex_path).
+        for path in COMPILED.with_name(COMPILED.name + "_v2").glob("*.hex"):
+            self.mods[V2 + path.stem] = clvm.deserialize(bytes.fromhex(path.read_text().strip()))
         missing = {"action", "reserve_finalizer", "slot", "p2_delegated_by_singleton", "bond_launcher", *LEAVES} - set(self.mods)
         if missing:
             raise FileNotFoundError(f"compiled puzzles missing {sorted(missing)}; run contracts/build.py")
         self.singleton_mod = clvm.singleton_top_layer_v1_1()
         self.launcher = clvm.singleton_launcher()
+
+    def leaf(self, name: str, revision: int = 1) -> Program:
+        """The uncurried leaf `name` of a puzzle revision (`Config.revision`)."""
+        key = V2 + name if revision == 2 else name
+        if key not in self.mods:
+            raise FileNotFoundError(f"compiled puzzles missing {key}; run contracts/build.py")
+        return self.mods[key]
 
     def hash(self, name: str) -> bytes:
         return self.mods[name].tree_hash()
@@ -312,9 +326,9 @@ class Distributor:
         self.bond_launcher_hash = puzzles.hash("bond_launcher")
 
         config_program = to_program(c, self.config_value())
-        self.leaves = {name: puzzles.mods[name].curry([config_program]) for name in LEAVES}
+        self.leaves = {name: puzzles.leaf(name, cfg.revision).curry([config_program]) for name in leaves_of(cfg.revision)}
         self.leaf_hashes = {name: prog.tree_hash() for name, prog in self.leaves.items()}
-        self.merkle_root, self.leaf_proofs = build_tree([self.leaf_hashes[n] for n in LEAVES])
+        self.merkle_root, self.leaf_proofs = build_tree(list(self.leaf_hashes.values()))
 
         if finalizer is None:
             finalizer = FINALIZER_PINNED if FINALIZER_PINNED in puzzles.mods else FINALIZER_UPSTREAM
@@ -367,6 +381,7 @@ class Distributor:
             cfg.dispute_bond,
             self.bond_ph,
             self.bond_launcher_hash,
+            *([cfg.reclaim_grace] if cfg.revision == 2 else []),
         ]
 
     # --- puzzles -------------------------------------------------------------------
@@ -404,10 +419,12 @@ class Distributor:
         singleton = prepared.spends[0].coin
         parent = None
         if self.pinned:
-            reserves = [s.coin for s in prepared.spends if s.coin.puzzle_hash == self.reserve_full_ph]
-            if len(reserves) != 1:
-                raise ValueError("a prepared spend must spend exactly one reserve coin")
-            parent = reserves[0].coin_id()
+            # `prepare` puts the reserve right after the singleton. A stray of the same asset sits at
+            # the same puzzle hash, so the address alone does not say which coin is the reserve.
+            reserve = prepared.spends[1].coin
+            if reserve.puzzle_hash != self.reserve_full_ph:
+                raise ValueError("a prepared spend must spend the reserve right after the singleton")
+            parent = reserve.coin_id()
         return Coin(singleton.coin_id(), self.full_puzzle(prepared.new_state, parent).tree_hash(), 1)
 
     def successor_puzzle_hash(self, new_state: Program) -> bytes:
@@ -551,7 +568,7 @@ class Distributor:
     def campaign_id(self, creator: bytes, amount: int, start: int, end: int, kind: int, target: bytes,
                     params: list, nonce, claim_window: int) -> bytes:
         return sha256tree([
-            "flpcr-campaign-v1", self.launcher_id, creator, self.cfg.reward_asset, amount, start, end, kind,
+            campaign_tag(self.cfg.revision), self.launcher_id, creator, self.cfg.reward_asset, amount, start, end, kind,
             target, sha256tree(params), nonce, self.cfg.fee_bps, claim_window,
         ])
 
@@ -595,7 +612,7 @@ class Distributor:
 
     def bond_launcher_puzzle(self, disputer_ph: bytes, root: bytes) -> Program:
         """bond_launcher.rue curried for this distributor, one disputer and one
-        Merkle root: its puzzle hash commits to where the bond sits, where an upheld
+        root (`pending_root`): its puzzle hash commits to where the bond sits, where an upheld
         dispute refunds it (review 2026-11-09, NEW-1 and NEW-2) and which root
         it disputes (NEW-4)."""
         c = self.clvm
@@ -614,10 +631,13 @@ class Distributor:
         return CoinSpend(launcher_coin, self.bond_launcher_puzzle(disputer_ph, root).serialize(), solution.serialize())
 
     def pending_root(self) -> bytes:
-        """The pending Merkle root a bond launcher is curried with (zeros when
-        nothing is pending: the leaf refuses that dispute anyway)."""
+        """What a bond launcher names the pending root by: its Merkle root, and in revision 2 the
+        hash of its id and Merkle root (zeros when nothing is pending: the leaf refuses that
+        dispute anyway)."""
         pending = self.chain_state.pending
-        return pending.root if pending is not None else bytes(32)
+        if pending is None:
+            return bytes(32)
+        return pending.root if self.cfg.revision == 1 else sha256tree((pending.root_id, pending.root))
 
     def dispute(self, h: int, root_id: int, disputer_ph: bytes, disputer_coin_id: bytes) -> LeafCall:
         """Contest the pending root. The caller's spend of `disputer_coin_id`
@@ -694,6 +714,47 @@ class Distributor:
         call = LeafCall(Action("delegate", [h, owner, delegate, grant, insert, info, *fields]),
                         fee=self.cfg.delegate_fee, delegation_updates=updates)
         return self._with(call, req)
+
+    def _stray_spend(self, stray, recipient: bytes, age: int) -> List[CoinSpend]:
+        """The stray's own spend: it runs exactly the puzzle stray.rue's release_stray messages."""
+        c = self.clvm
+        coin = stray if isinstance(stray, Coin) else stray.coin
+        delegated = to_program(c, (1, [[OP_CREATE_COIN, recipient, coin.amount, [recipient]],
+                                       [OP_ASSERT_HEIGHT_RELATIVE, age]]))
+        solution = to_program(c, [self.inner_puzzle(self.state).tree_hash(), delegated])
+        if isinstance(stray, Coin):
+            return [CoinSpend(stray, self.reserve_puzzle.serialize(), solution.serialize())]
+        c.spend_cats([CatSpend(stray, Spend(self.reserve_puzzle, solution))])  # its own ring, never the reserve's
+        return list(c.coin_spends())
+
+    def refund_stray(self, h: int, stray, parent: Coin, sender_key: PublicKey) -> LeafCall:
+        """Revision 2: send `stray` (a Coin of XCH, or a Cat of any asset, at the reserve address) back
+        to the standard wallet that paid it. `parent` is the coin that created it and `sender_key` its
+        synthetic public key, which the parent's own spend revealed. Anyone may push it."""
+        asset = b"" if isinstance(stray, Coin) else stray.info.asset_id
+        coin = stray if isinstance(stray, Coin) else stray.coin
+        return LeafCall(
+            Action("refund_stray", [h, asset, parent.parent_coin_info, sender_key.to_bytes(), parent.amount, coin.amount]),
+            fee=self.cfg.delegate_fee,
+            extra_spends=self._stray_spend(stray, standard_puzzle_hash(sender_key), 1))
+
+    def sweep_stray(self, h: int, stray, parent: Coin, campaign_id: Optional[bytes] = None) -> LeafCall:
+        """Revision 2: once `stray` is `reclaim_grace` blocks old, the guardian sends it to itself, or
+        to the creator of the live campaign `campaign_id`."""
+        asset = b"" if isinstance(stray, Coin) else stray.info.asset_id
+        coin = stray if isinstance(stray, Coin) else stray.coin
+        recipient = self.cfg.guardian_ph
+        if campaign_id is not None:
+            campaign = self.chain_state.campaign(campaign_id)
+            if campaign is None:
+                raise ValueError("a stray goes to the guardian or the creator of a live campaign")
+            recipient = campaign.creator
+        message = sha256tree([b"flpcr-stray-sweep-v1", self.launcher_id, coin.coin_id(), recipient])
+        return LeafCall(
+            Action("sweep_stray", [h, asset, parent.parent_coin_info, parent.puzzle_hash, parent.amount, coin.amount,
+                                   campaign_id or b""]),
+            messages=[Message(self.cfg.guardian_ph, b"t" + message, MODE_PUZZLE_TO_ANY)],
+            extra_spends=self._stray_spend(stray, recipient, self.cfg.reclaim_grace))
 
     # --- running leaves locally ---------------------------------------------------------
 

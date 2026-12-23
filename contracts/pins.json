@@ -30,5 +30,19 @@
     "upstream/singleton/reserve_finalizer.rue": "dc8797c98f1fdf698f475c90587daabc20e9bb64d81e05fee0b3d4966482a766",
     "upstream/singleton/slot.rue": "883da41e35deea7d68c2acaedc700534f792d130fa08975b173fe5c3b6d7d3db",
     "upstream/slot.rue": "836936ad8f7b340ba30e2122c81fad4b29c9236748f4a19da135066942cc0d7d"
+  },
+  "leaves_v2": {
+    "init": "497d53fcf69752af8293ff26f9900bb03fd4daa91e9938e020c357d6e8a7fb8a",
+    "create": "cc7dc8b37d22ba458eb9989967048cf663f92f62b1ff5447731e07b4752e59c5",
+    "post_root": "b6c157939986e5971623387ce9a7244fd27ae09f5af9ef8ca9d2a557f4d7ff79",
+    "veto": "0b1f51295aedd8424189f76cb485d7aecdcf264d74762274f265cfc8990cc92a",
+    "claim": "a73fa71f3e75f818030531bc88cb512761276f0b46e2ca675663f6f254e59610",
+    "reclaim": "651cb09c48decba581ceac34ba367c1917afe3c5f41edf87b2d28ae28f5678f9",
+    "rotate": "6aad9ebf400ef1b8184db4a642b606eaa1b5c8ef68803361234b399768a98df0",
+    "delegate": "3411afe07cb714d28fee677adf4a1874d9044e05fdc54e9110864507bf551a0d",
+    "dispute": "2aa481c8b17a321ef09385d54a2643a44c75aa9054dbaf6bd08bdb6e2f572f0a",
+    "resolve": "cd475ec5c87497c6ecbee0098e6cb8557d8f82dcda6786e728ac17fe42ef8a1a",
+    "refund_stray": "3485240aa7413daa800f4ac15660da1139a26dea9d75f0fd8e89c251efc4e7c7",
+    "sweep_stray": "011379bb38f4d7aabea75de4a2501a438c20238736f1be053afaa06ffa96bbaf"
   }
 }

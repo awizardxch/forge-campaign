@@ -30,7 +30,7 @@ records and owner decisions are kept privately. **Live on mainnet since November
 | [`docs/FORGE_SITE_TAB.md`](docs/FORGE_SITE_TAB.md) | The 🪎 tab's contract: what the site reads and what the wallet signs |
 | `flpcr/service/` | The hosted service: operator (posts roots), claim sequencer, create intake, watcher, HTTP API (`docs/API.md`); `Dockerfile` builds it |
 | `registry/` | The chain-verified distributor registry, one file per network |
-| `contracts/` | Rue project: upstream CHIP-0050 puzzles (pinned), the ten FLPCR leaves plus the bond launcher, `build.py`, `pins.json` |
+| `contracts/` | Rue project: upstream CHIP-0050 puzzles (pinned), the ten FLPCR leaves in two revisions (`puzzles/flpcr/`, and `puzzles/flpcr_v2/` with the late-final-root fix, [`docs/PUZZLES.md`](docs/PUZZLES.md) "Revision 2") plus the bond launcher, `build.py`, `pins.json` |
 | `flpcr/` | The engine (campaigns, exact time and fee weighting, forwarding, claim tree, manifests), `distributor.py` (the same rules as the puzzles, in Python, and the one `Config`), `leaves.py` (the one leaf list), `router.py` (which campaigns our router signs) |
 | `flpcr/links.py` | Address links: a wallet's addresses grouped for gates and boosts, both sides signed (CHIP-0002) |
 | `flpcr/lp_crawl.py`, `flpcr/live_source.py` | Live LP holders: every holder of each V16 pool's LP CAT, crawled from the pool's LP mint-eve puzzle hash forward (custody excluded, incremental, cached in the gitignored `lp-crawl-<network>.json`); `LiveLpSource` serves them to the engine, with LP asset ids from the Forge responder |

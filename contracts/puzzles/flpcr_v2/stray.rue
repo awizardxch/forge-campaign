@@ -1,0 +1,50 @@
+// stray.rue: what refund_stray and sweep_stray share. Not a leaf.
+//
+// A stray is a coin of any asset that someone paid straight to the reserve address. No
+// finalizer message ever reaches it, so without these two leaves it is stuck for good.
+// The reserve sits at the same address. What keeps both leaves off it:
+//   - The CURRENT reserve is always spent with the finalizer's message, in this same spend. A
+//     coin runs one delegated puzzle, so a second message to it is never received and
+//     consensus refuses the bundle.
+//   - A LATER reserve can be created and spent in this very bundle, while this spend's message
+//     is still live. Its parent sat at the reserve address, which neither leaf accepts, and it
+//     is younger than the age the released puzzle asserts. Either refuses it alone.
+
+import shared::*;
+
+const SINGLETON_MOD_HASH: Bytes32 = 0x7faa3253bfddd1e0decb0906b2dc6247bbc4cf608f58345d173adb63e8b47c9f;
+const SINGLETON_LAUNCHER_HASH: Bytes32 = 0xeff07522495060c066f66f32acc2a77e3a3e737aca8baea4d1a64ea4cdc13da9;
+const P2_DELEGATED_BY_SINGLETON_HASH: Bytes32 = 0x3f2358e5141470a084ab2f68126f6f07269f01a690994f364e67c9624bb6e05e;
+const CAT_MOD_HASH: Bytes32 = 0x37bef360ee858133b69d595a906dc45d01af50379dad515eb9518abb7c1d2a7a;
+
+// The reserve's own address: p2_delegated_by_singleton for this distributor, nonce 0. Derived
+// rather than curried, so no launch can name a wrong one.
+export fn reserve_inner_hash(distributor_id: Bytes32) -> Bytes32 {
+    curry_tree_hash(P2_DELEGATED_BY_SINGLETON_HASH, [
+        tree_hash_atom(SINGLETON_MOD_HASH),
+        tree_hash_atom(tree_hash((SINGLETON_MOD_HASH, (distributor_id, SINGLETON_LAUNCHER_HASH)))),
+        tree_hash(nil),
+    ])
+}
+
+// The puzzle hash a coin of `asset` has when its inner puzzle hash is `inner`; nil is XCH.
+export fn outer_hash(asset: Bytes32 | nil, inner: Bytes32) -> Bytes32 {
+    if asset is nil {
+        inner
+    } else {
+        curry_tree_hash(CAT_MOD_HASH, [tree_hash_atom(CAT_MOD_HASH), tree_hash_atom(asset), inner])
+    }
+}
+
+// Releases the stray to `recipient`, hinted, once it is `age` blocks old. The stray receives
+// the tree hash of exactly this puzzle, so nothing else can be run against it.
+export inline fn release_stray(stray_id: Bytes32, recipient: Bytes32, amount: Int, age: Int) -> Condition {
+    SendMessage {
+        mode: MODE_PUZZLE_TO_COIN,
+        message: tree_hash((1, [
+            CreateCoin { puzzle_hash: recipient, amount: amount, memos: Memos { value: [recipient] } },
+            AssertHeightRelative { height: age },
+        ])),
+        receiver: [stray_id],
+    }
+}
