@@ -329,7 +329,7 @@ class Fleet:
         self.unread += 1  # until this pass is whole, also when the next line raises
         hinted = [c for hint in self.pin.hints for c in self.chain.hinted(hint)]
         # Anyone can hint a launcher for this host, so those that failed before wait behind the rest:
-        # a few that never read must not take every place in the pass (review 2026-12-22, M-2).
+        # a few that never read must not take every place in the pass.
         known: List[bytes] = []
         for coin in hinted:
             if coin.puzzle_hash != launcher_hash or coin.amount != 1:

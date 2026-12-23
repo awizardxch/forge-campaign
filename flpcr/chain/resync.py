@@ -155,7 +155,7 @@ def _decode(clvm: Clvm, spend) -> Tuple[Program, List[Tuple[Program, Program]]]:
         raise ResyncError("the singleton's inner puzzle is not an action layer")
     state = inner.args[2]
     # The build is not known yet, so the spend may be anyone's: hint a launcher for this host and the
-    # reveal can hold any shape (review 2026-12-22, second pass, M-2).
+    # reveal can hold any shape.
     arguments = to_list(solution)
     parts = to_list(arguments[2]) if len(arguments) > 2 else []
     if len(parts) < 3:

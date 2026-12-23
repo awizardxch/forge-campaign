@@ -1,5 +1,5 @@
-"""Launchers anyone hints for this host cannot keep an honest launch from being found (review
-2026-12-22, M-2): the hint is public, and each discovery pass reads at most MAX_NEW_PER_PASS."""
+"""Launchers anyone hints for this host cannot keep an honest launch from being found: the hint is
+public, and each discovery pass reads at most MAX_NEW_PER_PASS."""
 
 import unittest
 from unittest import mock
