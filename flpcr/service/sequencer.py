@@ -54,7 +54,8 @@ from ..chain.auth import BySignature, ByMessage
 from ..chain.driver import ClaimRequest
 from ..chain.signer import ADDITIONAL_DATA, AGG_SIG_ME, AGG_SIG_UNSAFE, MAX_COST
 from ..chain.values import to_bytes, to_int, to_list
-from .chain import NodeBehind, NodeBusy, PushRefused
+from ..chain.node_reader import NodeTrails
+from .chain import NodeBusy, PushRefused
 from .http import puzzle_hash_of
 
 # What a claim costs the chain, with its fee spend (measured 2026-11-28 on the simulator, the SDK's
@@ -346,11 +347,11 @@ class ClaimSequencer:
                 return None
             if svc.lease.busy():  # a quoted create holds the singleton; the queue waits
                 return None
-            svc.follow()  # another builder may have moved the singleton: build on the chain's state
-            d = svc.d
             try:
+                svc.follow()  # another builder may have moved the singleton: build on the chain's state
+                d = svc.d
                 h = svc.chain.spend_height()
-            except NodeBehind as e:  # the requests stay queued; the next pass reads the node again
+            except NodeTrails as e:  # the requests stay queued; the next pass reads the node again
                 print(f"claims: {e}", flush=True)
                 return None
             for p in queued:  # a coin spent since intake would fail the whole bundle

@@ -34,7 +34,8 @@ from typing import Dict, List, Optional
 
 from chia_wallet_sdk import Clvm, CoinSpend, PublicKey, Signature
 
-from .chain import NodeBehind, NodeBusy, PushRefused
+from ..chain.node_reader import NodeTrails
+from .chain import NodeBusy, PushRefused
 from .sequencer import CLAIM_WAIT_SECONDS, MAX_REQUEST_CLAIMS, MIN_FEE_PER_COST, ClaimSequencer, _bundle
 
 # Distributors in one joint claim. Claim all gathers every pair's rewards, one distributor per reward
@@ -207,12 +208,13 @@ class JointClaims:
                 return {"pushed": False, "retry": True, "error": "a campaign create holds a distributor; waiting"}
             batches = []
             try:
+                for h in hosted:
+                    h.service.follow()
                 height = hosted[0].service.chain.spend_height()
-            except NodeBehind as e:
+            except NodeTrails as e:
                 return {"pushed": False, "retry": True, "error": str(e)}
             for h, (_, reqs) in zip(hosted, p.parts):
                 svc = h.service
-                svc.follow()
                 gone = next((s.coin.coin_id() for s in p.spends if svc.chain.spent(s.coin.coin_id())), None)
                 if gone is not None:
                     p.status, p.detail = "refused", f"coin {gone.hex()[:12]}… was spent after the request was queued"

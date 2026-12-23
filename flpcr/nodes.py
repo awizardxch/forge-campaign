@@ -198,12 +198,17 @@ class NodeSet:
         assert last is not None
         raise last
 
-    def push(self, endpoint: str, body: dict) -> dict:
+    def push(self, endpoint: str, body: dict, every_route: bool = False) -> dict:
         """A push: the first node that answers gives the verdict; once one has taken the bundle, the
-        other nodes are sent it too (their answers, or silence, change nothing)."""
+        other nodes are sent it too (their answers, or silence, change nothing).
+
+        `every_route`: the spend names a height the usual node is known not to have reached, so every
+        way to a node is tried (`routes`), and one that only holds the bundle for later (PENDING) does
+        not end the search for one that takes it now."""
         last: Optional[BaseException] = None
         refused: Optional[dict] = None
-        routes: List[Route] = [(url, self._keyed(url)) for url in self.urls]
+        held: Optional[dict] = None
+        routes: List[Route] = self.routes() if every_route else [(url, self._keyed(url)) for url in self.urls]
         preferred = self._preferred
         if preferred is not None and time.monotonic() - preferred[1] <= PREFER_SECONDS:
             routes = [preferred[0], *(r for r in routes if r != preferred[0])]
@@ -217,6 +222,9 @@ class NodeSet:
             except NO_ANSWER as e:
                 last = e
                 continue
+            if every_route and verdict.get("success") and str(verdict.get("status")).upper() == "PENDING":
+                held = held or verdict
+                continue
             if verdict.get("success"):
                 for other in routes[i + 1:]:
                     try:
@@ -227,6 +235,8 @@ class NodeSet:
             if not any(code in str(verdict.get("error")) for code in BEHIND_REFUSALS):
                 return verdict
             refused = refused or verdict
+        if held is not None:
+            return held
         if refused is not None:
             return refused
         assert last is not None

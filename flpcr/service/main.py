@@ -29,6 +29,11 @@ Environment (the host's service variables):
                          (flpcr.nodes; owner, 2026-11-29: coinset answered 503 for 15 minutes)
     COINSET_API_KEY      coinset's key (Authorization: Bearer cs_<key_id>_<secret>), sent to
                          coinset hosts only; dropped, said once, if coinset refuses it
+    FLPCR_PEER_READS_URL, FLPCR_PEER_READS_TOKEN_FILE  the Forge router's full-node peers, asked
+                         before the node for coin reads, on a private compose network, and the file
+                         the router writes its token to (flpcr.peer_reads). Unset: the node alone.
+                         Never used for what a root pays
+    FLPCR_PEER_READS     off: the node alone, whatever the two lines above say
     FLPCR_FORGE_API      Forge router for pool -> LP asset ids, and for each CAT reward's terms
                          (/api/campaign-assets: the operator's switch and minimum, the Forge price
                          the $1 floor is set from) (default: the network's router)
@@ -127,6 +132,7 @@ from .fleet import Fleet
 from .keys import from_env as keys_from_env
 from .http import serve
 from ..nodes import NodeSet
+from ..peer_reads import PeerReads
 from .intake import forge_mempool_fill, cached, forge_cat_policies, forge_pool_infos, router_create_gate
 from ..registry import Registry
 from ..chain.settled import SettledStore
@@ -272,9 +278,11 @@ def main() -> int:
 
     # Settled chain reads kept across restarts (flpcr.chain.settled; owner, 2026-12-18).
     settled = SettledStore(cache / f"settled-{network}.sqlite")
-    chain = NodeChain(node, settled)
+    peers = PeerReads.from_env(env)
+    chain = NodeChain(node, settled, peers)
     print(f"flpcr-service: node reads {f'paced at {node.rate:g}/s' if node.rate else 'unpaced'}; "
-          f"settled reads on disk: {settled.counts()['states']} coins", flush=True)
+          f"settled reads on disk: {settled.counts()['states']} coins; "
+          f"the router's peers {'are asked first for coin reads' if peers else 'are not asked'}", flush=True)
     source_for = live_source_factory(network, node, api, cache)
     manifests_dir = cache / "manifests"
     router_hex = env.get("FLPCR_ROUTER_SK", "").strip().removeprefix("0x")
