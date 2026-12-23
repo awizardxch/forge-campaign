@@ -133,6 +133,12 @@ class NodeChain:
                 return out
         return self.rpc(endpoint, body)
 
+    def node_alone(self) -> NodeReader:
+        """A reader that never asks the peers: the chain as the node has it, behind or not. A service
+        with no state yet boots on it when the peers know of a spend the node lacks
+        (CampaignService.boot); every spend is still built only after `spent` asks both."""
+        return NodeReader(self.rpc, self.reader.settled, self.settled_height)
+
     def _node_has(self, height: int) -> bool:
         """Whether the node is far enough past `height` to have a coin made there (its height is read
         at most once a minute)."""

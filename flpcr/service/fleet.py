@@ -45,6 +45,7 @@ from chia_wallet_sdk import Clvm, Constants, SecretKey, standard_puzzle_hash
 
 from ..build_pin import BuildPin, NotPinned, canonical_order
 from ..chain.driver import Puzzles
+from ..chain.node_reader import NodeTrails
 from ..chain.resync import ReadsDisagree, ResyncError
 from ..chain.signer import KeySigner
 from ..registry import pins_fingerprint
@@ -58,6 +59,7 @@ from .sequencer import ClaimSequencer
 
 MAX_NEW_PER_PASS = 16  # discovered launchers tried per pass: hinting coins is free, booting is not
 RETRY_FIRST, RETRY_MAX = 60.0, 3600.0  # seconds until a ReadsDisagree refusal is read again: doubling, capped
+QUICK_TRIES = 10  # passes in a row that look for launches again because a read failed, not on the clock
 BOOT_WORKERS = 4  # distributors booted at once (main: FLPCR_BOOT_WORKERS); each is a stream of node reads
 
 
@@ -110,6 +112,7 @@ class Fleet:
         self.hosted: Dict[bytes, Hosted] = {}
         self.rejected: Dict[bytes, str] = {}
         self.retry_at: Dict[bytes, Tuple[float, float]] = {}  # refused, to be read again: (when, the wait before it)
+        self.unread = 0  # discovery passes in a row that a read failed in; 0 once one is whole
         self.pin: Optional[BuildPin] = None
         self.lock = threading.RLock()
         self.launches = LaunchIntake(self, self.lease_seconds)
@@ -291,6 +294,7 @@ class Fleet:
         if self.pin is None or not hasattr(self.chain, "hinted"):
             return []
         launcher_hash = Constants.singleton_launcher_hash()
+        self.unread += 1  # until this pass is whole, also when the next line raises
         hinted = [c for hint in self.pin.hints for c in self.chain.hinted(hint)]
         todo: List[bytes] = []
         for coin in hinted:
@@ -302,7 +306,7 @@ class Fleet:
             if len(todo) >= MAX_NEW_PER_PASS:
                 break
             todo.append(lid)
-        added = []
+        added, whole = [], True
         for lid, error in self._adopt_all(todo):
             if error is None:
                 added.append(lid)
@@ -311,7 +315,10 @@ class Fleet:
                     self._refuse(lid, error, f"resync: {error}")
             elif isinstance(error, NotPinned):
                 self._refuse(lid, error, str(error))
-            # else a node error: tried again next pass (its traceback is printed by _adopt_all)
+            else:  # a node error: tried again next pass (its traceback is printed by _adopt_all)
+                whole = False
+        if whole:
+            self.unread = 0
         return added
 
     def _adopt_all(self, launcher_ids: List[bytes], configured: bool = False) -> List[Tuple[bytes, Optional[BaseException]]]:
@@ -399,7 +406,9 @@ class Fleet:
                 log(f"fleet: hosting {lid.hex()[:12]}… (refused before, read again)")
         except Exception:  # noqa: BLE001
             traceback.print_exc()
-        if discover and self.discover:
+        # A read that failed is not left to the clock: the next pass looks again, QUICK_TRIES in a row
+        # at most, so a hinted launch that breaks every time cannot hold the loop.
+        if self.discover and (discover or 0 < self.unread <= QUICK_TRIES):
             try:
                 for lid in self.discover_new():
                     log(f"fleet: hosting {lid.hex()[:12]}…")
@@ -426,6 +435,9 @@ class Fleet:
                 if paid:
                     log(f"{key[:12]}…: claims {paid}")
                 out[key] = {"posted": posted, "claims": paid}
+            except NodeTrails as e:  # the state held stands; the next pass reads the node again
+                log(f"{key[:12]}…: waiting for the node: {e}")
+                out[key] = {"error": f"{type(e).__name__}: {e}"}
             except Exception as e:  # noqa: BLE001
                 traceback.print_exc()
                 out[key] = {"error": f"{type(e).__name__}: {e}"}

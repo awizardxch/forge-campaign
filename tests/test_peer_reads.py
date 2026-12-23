@@ -200,6 +200,21 @@ class TestReads(Base):
                          "one source: as before")
 
 
+class TestNodeAlone(Base):
+    def test_it_never_asks_the_peers_and_shows_the_nodes_own_view(self):
+        """What a service with no state boots on while the node trails (CampaignService.boot)."""
+        node = node_at(1000, **{BY_NAME: {"coin_record": rec(self.coin, 900)}, KIDS: {"coin_records": []}})
+        peers = Source(**{BY_NAME: {"coin_record": rec(self.coin, 900, 1010)}})
+        chain = self.chain(node, peers)
+        self.assertTrue(chain.spent(self.coin.coin_id()), "the peers know of the spend")
+        asked = len(peers.calls)
+        alone = chain.node_alone()
+        self.assertIsNone(alone.coin_state(self.coin.coin_id()).spent_height)
+        self.assertEqual(alone.children(self.coin.coin_id()), [])
+        self.assertEqual(len(peers.calls), asked)
+        self.assertTrue(chain.spent(self.coin.coin_id()), "and what the service builds on still asks both")
+
+
 class TestHeights(Base):
     def peak(self, height):
         return Source(get_peer_peak={"height": height})

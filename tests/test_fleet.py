@@ -23,11 +23,12 @@ import urllib.request
 from unittest import mock
 
 try:
-    from chia_wallet_sdk import (Cat, CatInfo, CatSpend, Clvm, Coin, CoinSpend, Constants, LineageProof, SecretKey, Signature,
+    from chia_wallet_sdk import (Cat, CatInfo, CatSpend, Clvm, Coin, CoinSpend, CoinState, Constants, LineageProof, SecretKey, Signature,
                                  Spend, SpendBundle, cat_puzzle_hash, standard_puzzle_hash)
 
     from flpcr.build_pin import BuildPin, NotPinned, canonical_order
     from flpcr.chain.driver import FINALIZER_UPSTREAM, HEIGHT_WINDOW, Distributor, Puzzles
+    from flpcr.chain.node_reader import NodeTrails
     from flpcr.chain.resync import ReadsDisagree, resync
     from flpcr.chain.signer import KeySigner
     from flpcr.chain.sim import SimWorld
@@ -37,7 +38,7 @@ try:
     from flpcr.registry import pins_fingerprint
     from flpcr.service.chain import SimChain, bundle_json
     from flpcr.service.core import CampaignService, OperatorKey
-    from flpcr.service.fleet import RETRY_FIRST, RETRY_MAX, Fleet
+    from flpcr.service.fleet import QUICK_TRIES, RETRY_FIRST, RETRY_MAX, Fleet
     from flpcr.service.http import PostLimit, serve
     from flpcr.service.intake import Moved, PoolInfo, Requote
     from flpcr.service.lease import LeaseBusy
@@ -75,6 +76,51 @@ class HeldChain(SimChain):
         sig = Signature.aggregate([x[1] for x in self.held])
         self.held = []
         self.sim.new_transaction(SpendBundle(spends, sig))
+
+
+class TrailingChain(SimChain):
+    """Peers at the tip beside a node that has not seen the spend of coin `last` (None: caught up)."""
+
+    def __init__(self, sim, last):
+        super().__init__(sim)
+        self.last = last
+        self.reader = self._reader(peers=True)
+
+    def _reader(self, peers):
+        chain = self
+
+        class Reader:
+            def coin_state(self, cid):
+                s = chain.sim.coin_state(cid)
+                if peers or s is None or chain.last is None:
+                    return s
+                if cid == chain.last or (s.spent_height and s.spent_height >= chain.gap):
+                    return CoinState(s.coin, None, s.created_height)
+                return None if s.created_height >= chain.gap else s
+
+            def coin_spend(self, cid):
+                s = self.coin_state(cid)
+                return chain.sim.coin_spend(cid) if s is not None and s.spent_height is not None else None
+
+            def children(self, cid):
+                if cid == chain.last:
+                    if peers:
+                        raise NodeTrails("the node does not show what it created yet")
+                    return []
+                return chain.sim.children(cid)
+
+        return Reader()
+
+    @property
+    def gap(self):
+        return self.sim.coin_state(self.last).spent_height
+
+    def spent(self, coin_id):
+        s = self.sim.coin_state(coin_id)
+        return s is not None and s.spent_height is not None
+
+    def node_alone(self):
+        return self._reader(peers=False)
 
 
 class Refreshing:
@@ -480,6 +526,90 @@ class TestDiscovery(unittest.TestCase):
         self.now += RETRY_FIRST
         self.assertEqual(fleet.retry_refused(), [off])
         self.assertFalse(fleet.get(off).build_pinned)
+
+    # --- a restart while the node trails the peers (2026-12-23) ---
+
+    def two_spends(self):
+        """ASSET_A's distributor, launched with a campaign and spent again by a second create."""
+        fx = self.fx
+        maker = fx.creator()
+        fx.launch(maker, ASSET_A)
+        h = fx.fleet.for_asset(ASSET_A)
+        q = h.intake.quote(fx.request(maker, ASSET_A))
+        h.intake.create(fx.cat_create_bundle(maker, q, ASSET_A), wait=5, poll=0)
+        return h.launcher_id
+
+    def trailing(self, lid):
+        """A new fleet over a node that lacks the last spend of `lid`'s singleton, which the peers
+        have: (fleet, chain, the singleton coin that spend made)."""
+        fx = self.fx
+        fx.fleet.discover_new()
+        tip = fx.fleet.get(lid).service.d.coin.coin_id()
+        chain = TrailingChain(fx.w.sim, fx.w.sim.coin_state(tip).coin.parent_coin_info)
+        fleet = Fleet(chain, "testnet11", None, lambda cs: fx.src, operator=fx.op, router_sk=fx.router_sk,
+                      rules=fx.rules, pools=lambda: fx.pools, every=10, template=fx.fleet.pin)
+        return fleet, chain, tip
+
+    def test_a_restart_on_a_trailing_node_hosts_on_its_view_and_builds_nothing(self):
+        fx = self.fx
+        lid = self.two_spends()
+        fleet, chain, tip = self.trailing(lid)
+        fleet.boot()
+        svc = fleet.get(lid).service
+        self.assertEqual(svc.d.coin.coin_id(), chain.last, "the older view, whole")
+        before, said = fx.h, []
+        fleet.step(log=said.append)
+        self.assertEqual((fx.h, svc.d.coin.coin_id()), (before, chain.last), "nothing pushed, the state kept")
+        self.assertTrue(any("waiting for the node" in m or "not posted" in m for m in said), said)
+        with self.assertRaises(NodeTrails):
+            fleet.get(lid).intake.quote(fx.request(fx.creator(), ASSET_A))
+        chain.last = None  # the node catches up
+        self.assertTrue(svc.follow())
+        self.assertEqual(svc.d.coin.coin_id(), tip)
+
+    def test_a_service_that_has_a_state_keeps_it(self):
+        """The older view is for a service with none: a running one never steps back to it."""
+        fx = self.fx
+        svc = fx.fleet.get(self.two_spends()).service
+        held = svc.d.coin.coin_id()
+        svc.chain = TrailingChain(fx.w.sim, fx.w.sim.coin_state(held).coin.parent_coin_info)
+        with self.assertRaises(NodeTrails):
+            svc.boot()
+        self.assertEqual(svc.d.coin.coin_id(), held)
+
+    def test_a_failed_read_is_looked_for_again_on_the_next_pass(self):
+        fx = self.fx
+        lid = raw_launch(fx)
+        hinted, boot, quiet = fx.chain.hinted, CampaignService.boot, lambda m: None
+        with mock.patch.object(fx.chain, "hinted", side_effect=RuntimeError("HTTP 503")):
+            with self.assertRaises(RuntimeError):
+                fx.fleet.discover_new()
+        with mock.patch.object(CampaignService, "boot", side_effect=RuntimeError("HTTP 503")):
+            fx.fleet.step(discover=False, log=quiet)  # the hint read works, the boot does not
+        self.assertNotIn(lid, fx.fleet.hosted)
+        fx.fleet.step(discover=False, log=quiet)
+        self.assertIn(lid, fx.fleet.hosted)
+        calls = []
+        fx.chain.hinted = lambda hint: calls.append(hint) or hinted(hint)
+        fx.fleet.step(discover=False, log=quiet)
+        self.assertEqual(calls, [], "a whole pass goes back to the clock")
+
+    def test_looking_again_is_bounded(self):
+        fx = self.fx
+        raw_launch(fx)
+        tried = []
+
+        def broken(svc):
+            tried.append(svc.launcher_id)
+            raise RuntimeError("breaks every time")
+
+        with mock.patch.object(CampaignService, "boot", broken), mock.patch("traceback.print_exc"):
+            fx.fleet.discover_new()
+            for _ in range(QUICK_TRIES + 5):
+                fx.fleet.hosted.clear()  # only discovery is counted
+                fx.fleet.step(discover=False, log=lambda m: None)
+        self.assertLessEqual(len(set(tried)), 2)
+        self.assertEqual(fx.fleet.unread, QUICK_TRIES + 1)
 
     def test_a_distributor_not_born_empty_is_refused_and_never_canonical(self):
         """F-B1 (2026-11-14 conformance review, part B): the launch chooses the eve's State, so a
