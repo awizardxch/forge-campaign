@@ -38,6 +38,10 @@ class NotSingleIssuance(ValueError):
     """This CAT's holders cannot be proven from the chain."""
 
 
+class TooMany(NotSingleIssuance):
+    """More to read than a new campaign may ask for. Says nothing about a target already followed."""
+
+
 class Incomplete(RuntimeError):
     """The coins found do not add up to what was issued."""
 
@@ -191,7 +195,7 @@ class CatCrawl:
                                 look.append(cid)
                         self.expanded.add(coin.coin_id)
                     if max_coins is not None and len(self.coins) > max_coins:
-                        raise NotSingleIssuance(f"this CAT has had more than {max_coins:,} coins, too many to follow")
+                        raise TooMany(f"this CAT has had more than {max_coins:,} coins, too many to follow")
                     if progress is not None:
                         progress(self)
         self.check()

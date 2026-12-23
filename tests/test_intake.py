@@ -214,10 +214,12 @@ class TestXchCreate(unittest.TestCase):
         x = self.x
         x.svc.source_for = lambda cs: None
         x.svc.source_for.check = lambda campaign: None
+        x.svc.source_for.undecided_files = lambda campaign: 4
         did = b"\xdd" * 32
         q = x.intake.quote(x.request(kind="NFT_HOLD", target=None, collection={"did": did.hex(), "id": "wizards"}))
         self.assertEqual(q["fields"]["target"], collection_id(did, "wizards").hex())
         self.assertEqual(q["fields"]["collection"], {"did": did.hex(), "id": "wizards"})
+        self.assertEqual(q["undecided_files"], 4)
         x.clock.t += 121
         with self.assertRaisesRegex(ValueError, "col1 target needs collection"):
             x.intake.quote(x.request(kind="NFT_HOLD", target=Address(collection_id(did, "w"), "col").encode()))

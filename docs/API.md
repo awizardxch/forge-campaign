@@ -119,6 +119,8 @@ fee-share bucket and lookback of SPEC §6.3):
 Returns:
 - the validated struct and `campaign_id`;
 - `fee` (3%, paid to the dev multisig in the create spend), `budget`, the per-day emission and `reclaim_from`;
+- `undecided_files`: for a collection by id, how many of the DID's NFTs have a metadata file nobody serves now
+  (they earn only once it can be checked);
 - the **spend to sign**: one of the creator's own coins, at the creator's address, supplies `amount` of
   `reward_asset` and sends `"k" + campaign_id` to the distributor's current coin.
 

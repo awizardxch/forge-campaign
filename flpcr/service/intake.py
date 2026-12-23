@@ -501,8 +501,11 @@ class CampaignIntake:
                     "how": "one or more spends of the creator's coins of this CAT whose CREATE_COINs leave exactly "
                            "`amount` behind; the service joins them to the reserve's CAT ring. The message comes "
                            "from an XCH coin at the creator's address, whose spends RESERVE_FEE at least `network_fee`"})
+        undecided = getattr(getattr(self.service, "source_for", None), "undecided_files", None)
         return {
             "quote": q.id, "campaign": c.id.hex(), "status": q.status,
+            # NFTs of the DID whose metadata file nobody serves: not counted until one does.
+            "undecided_files": undecided(c) if undecided is not None else 0,
             "fields": {"distributor": c.distributor_id.hex(), "creator": c.creator.hex(), "reward_asset": c.reward_asset.hex(),
                        "amount": c.amount, "start": c.start, "end": c.end, "kind": c.kind.name, "target": c.target.hex(),
                        "params_hash": c.params.hash().hex(), "excluded": sorted(x.hex() for x in c.params.blacklist),

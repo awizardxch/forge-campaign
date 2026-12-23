@@ -5,24 +5,26 @@ import pathlib
 import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
-from chia_wallet_sdk import Clvm, Constants, Simulator, cat_puzzle_hash  # noqa: E402
+from chia_wallet_sdk import Clvm, Coin, CoinSpend, Constants, Simulator, cat_puzzle_hash  # noqa: E402
 
 from flpcr import Campaign, Kind, Params, accrue  # noqa: E402
-from flpcr import fetch  # noqa: E402
+from flpcr import fetch, holders  # noqa: E402
 from flpcr.cat_crawl import CatCrawl, Incomplete, NotSingleIssuance, find_issuance, issued_by  # noqa: E402
-from flpcr.chain.nfts import ChainNftSource, Combined, collection, collection_id, owner_history  # noqa: E402
+from flpcr.chain.nfts import ChainNftSource, Combined, collection, collection_id, did_coins, owner_history  # noqa: E402
 from flpcr.chain.sim import NftKit  # noqa: E402
 from flpcr.holders import HolderIndex, NotReady  # noqa: E402
 from flpcr.lp_crawl import BURN_PUZZLE_HASH  # noqa: E402
 from flpcr.model import BLOCKS_PER_DAY  # noqa: E402
-from flpcr.chain.node_reader import NodeReader  # noqa: E402
+from flpcr.chain.node_reader import NodeReader, NodeTrails  # noqa: E402
 from flpcr.lp_crawl import LpCrawl
-from flpcr.nft_crawl import READY_TRIES, CollectionCrawl  # noqa: E402
+from flpcr.nft_crawl import READY_TRIES, TRY_PAUSE, CollectionCrawl, _Whole  # noqa: E402
 from flpcr.sources import FixtureSource  # noqa: E402
 from sim_rpc import SimRpc, issue_cat, send_cat  # noqa: E402
 from test_nfts import chip7  # noqa: E402
@@ -394,9 +396,52 @@ class TestCollectionCrawl(Base):
         c = self.fresh()
         for i in range(READY_TRIES):
             self.assertFalse(c.files_ready)
-            c.read_files(lambda uri: None)
+            for _ in range(5):  # asked again at once, it is not a new try
+                c.read_files(lambda uri: None, now=lambda: 1000 + i * TRY_PAUSE)
         self.assertTrue(c.files_ready)
         self.assertEqual(c.members(WIZARDS), [])
+
+    def test_a_node_that_has_not_seen_a_spend_ends_nothing(self):
+        for i in range(3):
+            self.mint(WIZARDS, self.alice, 2)
+        rpc, plain = SimRpc(self.sim), self.fresh()
+        spent = [c.coin_id() for c in did_coins(self.sim, self.clvm, self.did_id)][:-1]
+        launchers = list(plain.nfts)
+        for hidden in [self.did_id, *spent, *launchers]:
+            def trailing(endpoint, body, hidden=hidden):
+                if endpoint == "get_coin_records_by_parent_ids" and body["parent_ids"] == ["0x" + hidden.hex()]:
+                    return {"success": True, "coin_records": []}
+                return rpc(endpoint, body)
+
+            c = CollectionCrawl(self.did_id)
+            with self.assertRaises(NodeTrails):
+                c.update(NodeReader(trailing), self.tip())
+            self.assertEqual((c.did_ended, c.through), (False, -1))
+            c.update(NodeReader(rpc), self.tip())
+            self.assertEqual({k: t.history for k, t in c.nfts.items()}, {k: t.history for k, t in plain.nfts.items()})
+
+    def test_a_spend_that_made_nothing_is_believed(self):
+        coin = Coin(bytes(32), bytes([1]) * 32, 1)
+        for puzzle, solution, made in ((b"\x01", b"\x80", False), (b"\x01", self.clvm.list([self.clvm.create_coin(bytes(32), 1, None)]).serialize(), True)):
+            reader = _Whole(mock.Mock(children=lambda _: [], coin_spend=lambda _: CoinSpend(coin, puzzle, solution)))
+            if made:
+                with self.assertRaises(NodeTrails):
+                    reader.children(coin.coin_id())
+            else:
+                self.assertEqual(reader.children(coin.coin_id()), [])
+
+    def test_a_file_found_after_an_answer_without_it_changes_no_earlier_answer(self):
+        """Also when no block was read in between: the file is asked for again on its own."""
+        self.mint(WIZARDS, self.alice)
+        c = self.fresh()
+        c.read_files(self.files.get)
+        self.mint(WIZARDS, self.bob, uri="https://late.invalid/x.json")
+        c.update(self.sim, self.tip())
+        c.read_files(lambda uri: None)
+        then = c.events(WIZARDS, self.tip() + 1)
+        c.read_files(self.files.get, now=lambda: 1e12, lock=threading.RLock())
+        self.assertEqual(c.undecided, 0)
+        self.assertEqual(c.events(WIZARDS, self.tip() + 1), then)
 
     def test_a_file_that_does_not_match_its_hash_is_not_used(self):
         _, uri = self.mint(FAMILIARS, self.alice)
@@ -482,14 +527,239 @@ class TestHolderIndex(Base):
         with self.assertRaisesRegex(ValueError, "no NFT of this collection"):
             ix.check(self.campaign(Kind.NFT_HOLD, collection_id(self.did_id, "nope"), collection=(self.did_id, "nope")))
 
+    def queued(self, **kw):
+        """An index with its queue, but no threads: the simulator is this thread's own. `ix._turn` is one turn."""
+        ix = HolderIndex(self.rpc, self.dir, 0, kw.pop("hints", lambda a: self.genesis), self.fetch, **kw)
+        ix.started = 0
+        ix.start = lambda: setattr(ix, "started", ix.started + 1)
+        return ix
+
+    def drain(self, ix):
+        while (key := ix._next()) is not None:
+            ix._turn(key)
+
     def test_the_first_read_runs_in_the_background_and_says_how_far_it_is(self):
+        ix = self.queued()
+        for _ in range(2):
+            with self.assertRaisesRegex(NotReady, "try again in a few minutes"):
+                ix.check(self.campaign(Kind.CAT_HOLD, self.asset))
+        self.assertEqual(list(ix._jobs), [("cat", self.asset)])  # one read, however often it is asked
+        self.drain(ix)
+        ix.check(self.campaign(Kind.CAT_HOLD, self.asset))
+        self.assertEqual(ix._jobs, {})
+
+    def test_a_refused_quote_leaves_a_live_campaigns_holders_alone(self):
+        ix, named = self.index(), (self.did_id, WIZARDS)
+        self.blocks(6)
+        ix.check(self.campaign(Kind.NFT_HOLD, self.did_id))
+        ix.nft_events(self.did_id, None, self.tip())
+        path = next(self.dir.glob("nft-*.json"))
+        with mock.patch.object(holders, "MAX_NFTS", 3):  # passed after its campaign began
+            _, self.did = self.kit.mint(self.minter, self.did, 3, to_ph=self.bob.puzzle_hash)
+            self.blocks(2)
+            quote = self.campaign(Kind.NFT_HOLD, collection_id(*named), collection=named)
+            self.assertEqual(balances(ix.nft_events(self.did_id, None, self.tip())), {self.bob.puzzle_hash: 5})
+            with self.assertRaisesRegex(ValueError, "more than 3 NFTs"):
+                ix.check(quote)
+            self.assertTrue(path.exists())
+            self.blocks(2)
+            self.assertEqual(balances(ix.nft_events(self.did_id, None, self.tip())), {self.bob.puzzle_hash: 5})
+            self.assertFalse(ix._crawls[("nft", self.did_id)].files_wanted)
+
+    def test_a_refusal_drops_an_unfinished_read_and_nothing_else(self):
+        ix, key = self.index(), ("nft", self.did_id)
+        self.blocks(1)
+        ix.nft_events(self.did_id, None, self.tip())
+        ix._refuse(key, "no")
+        self.assertTrue(ix._path(key).exists())
+        ix._crawls[key].through = -1
+        ix._refuse(key, "no")
+        self.assertFalse(ix._path(key).exists() or key in ix._crawls)
+
+    def test_the_limits_are_for_quotes_only_also_when_the_files_are_lost(self):
+        cat = self.cat
+        for _ in range(4):
+            cat, = send_cat(self.sim, self.clvm, cat, self.alice, [(self.alice.puzzle_hash, 1000)])
+        self.blocks(1)
+        with mock.patch.object(holders, "MAX_CAT_COINS", 3), mock.patch.object(holders, "MAX_NFTS", 1):
+            ix = self.index(hints=lambda a: self.genesis)
+            for c in (self.campaign(Kind.CAT_HOLD, self.asset), self.campaign(Kind.NFT_HOLD, self.did_id)):
+                with self.assertRaisesRegex(ValueError, "more than"):
+                    ix.check(c)
+            self.assertEqual(list(self.dir.iterdir()), [])
+            self.assertEqual(balances(ix.cat_events(self.asset, self.tip())), {self.alice.puzzle_hash: 1000})
+            self.assertEqual(balances(ix.nft_events(self.did_id, None, self.tip())), {self.bob.puzzle_hash: 2})
+
+    def test_a_campaign_that_joins_a_quotes_read_lifts_its_limit(self):
+        for _ in range(4):
+            self.cat, = send_cat(self.sim, self.clvm, self.cat, self.alice, [(self.alice.puzzle_hash, 1000)])
+        self.blocks(1)
+        with mock.patch.object(holders, "MAX_CAT_COINS", 3):
+            ix = self.queued()
+            with self.assertRaises(NotReady):
+                ix.check(self.campaign(Kind.CAT_HOLD, self.asset))
+            with self.assertRaises(NotReady):
+                ix.cat_events(self.asset, self.tip())
+            self.drain(ix)
+            self.assertEqual(balances(ix.cat_events(self.asset, self.tip())), {self.alice.puzzle_hash: 1000})
+
+    def test_a_campaigns_target_that_cannot_be_read_now_is_not_called_impossible(self):
+        for ix in (self.index(), self.queued(hints=None)):  # the router gives no hint where to start
+            with self.assertRaises(NotReady):
+                ix.cat_events(self.asset, self.tip())
+        ix._turn(("cat", self.asset))
+        self.assertEqual((ix._refused, ix._jobs[("cat", self.asset)].live), ({}, True))
+
+    def test_an_ask_does_not_wait_for_a_long_read(self):
         ix = HolderIndex(self.rpc, self.dir, 0, lambda a: self.genesis, self.fetch)
-        # The simulator is this thread's own, so the reader's thread is only checked to have started.
-        with mock.patch.object(HolderIndex, "_first_read") as read:
-            for _ in range(2):
-                with self.assertRaisesRegex(NotReady, "try again in a few minutes"):
-                    ix.check(self.campaign(Kind.CAT_HOLD, self.asset))
-            self.assertEqual(read.call_count, 1)  # one reader, however often it is asked
+        ix.start = lambda: None
+        stop, held = threading.Event(), threading.Event()
+
+        def reader():
+            with ix._lock(("cat", self.asset)), ix._lock(("nft", self.did_id)):
+                held.set()
+                stop.wait(30)
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        held.wait(5)
+        began = time.monotonic()
+        for ask in (lambda: ix.cat_events(self.asset, 2), lambda: ix.nft_events(self.did_id, None, 2),
+                    lambda: ix.check(self.campaign(Kind.CAT_HOLD, self.asset)), lambda: ix.check(self.campaign(Kind.NFT_HOLD, self.did_id))):
+            with self.assertRaises(NotReady):
+                ask()
+        self.assertLess(time.monotonic() - began, 2)
+        # Read before, and being read again now: an answer waits a moment, then says so.
+        crawl = CollectionCrawl(self.did_id, through=self.tip())
+        ix._crawls[("nft", self.did_id)] = crawl
+        began = time.monotonic()
+        with mock.patch.object(holders, "LOCK_SECONDS", 0.2), self.assertRaises(NotReady):
+            ix.nft_events(self.did_id, None, 2)
+        self.assertLess(time.monotonic() - began, 2)
+
+    def test_a_crawl_far_behind_catches_up_in_the_background(self):
+        with mock.patch.object(holders, "INLINE_BLOCKS", 5):
+            ix = self.queued()
+            for c, ask in ((self.campaign(Kind.CAT_HOLD, self.asset), lambda: ix.cat_events(self.asset, self.tip())),
+                           (self.campaign(Kind.NFT_HOLD, self.did_id), lambda: ix.nft_events(self.did_id, None, self.tip()))):
+                with self.assertRaises(NotReady):
+                    ix.check(c)
+                self.drain(ix)
+                ix.check(c)
+                self.blocks(6)
+                for far in (lambda: ix.check(c), ask):
+                    with self.assertRaisesRegex(NotReady, "catching up"):
+                        far()
+                self.drain(ix)
+                ix.check(c)
+                self.blocks(3)
+                self.assertTrue(ask())  # a little behind: read here and now
+                self.assertEqual(ix._jobs, {})
+
+    def test_the_queue_is_short_for_quotes_and_campaigns_go_first(self):
+        ix = self.queued()
+        with mock.patch.object(holders, "MAX_WAITING", 2):
+            for i in range(2):
+                with self.assertRaisesRegex(NotReady, "still finding"):
+                    ix.check(self.campaign(Kind.CAT_HOLD, bytes([i + 1]) * 32))
+            with self.assertRaisesRegex(NotReady, "too many"):
+                ix.check(self.campaign(Kind.CAT_HOLD, b"\x09" * 32))
+            self.assertFalse(ix._must_give_way(("cat", b"\x01" * 32)))
+            with self.assertRaisesRegex(NotReady, "still finding"):
+                ix.cat_events(self.asset, self.tip())
+        self.assertEqual(ix._next(), ("cat", self.asset))
+        self.assertTrue(ix._must_give_way(("cat", b"\x01" * 32)))
+        self.assertFalse(ix._must_give_way(("cat", self.asset)))
+
+    def test_a_quotes_read_stopped_for_a_campaign_carries_on_after_it(self):
+        self.blocks(1)
+        ix = self.queued()
+        with self.assertRaises(NotReady):
+            ix.check(self.campaign(Kind.NFT_HOLD, self.did_id))
+        with self.assertRaises(NotReady):
+            ix.cat_events(self.asset, self.tip())
+        ix._turn(("nft", self.did_id))
+        self.assertEqual((ix._crawls[("nft", self.did_id)].through, len(ix._jobs)), (-1, 2))
+        self.drain(ix)
+        self.assertEqual(ix._jobs, {})
+        self.assertEqual(balances(ix.nft_events(self.did_id, None, self.tip())), {self.bob.puzzle_hash: 2})
+
+    def test_what_is_not_a_did_is_refused_before_it_is_queued(self):
+        ix = self.queued()
+        nft = next(iter(collection(self.sim, self.clvm, self.did_id)))
+        for not_a_did in (b"\x33" * 32, self.genesis, nft):
+            with self.assertRaisesRegex(ValueError, "check the minting DID"):
+                ix.check(self.campaign(Kind.NFT_HOLD, not_a_did))
+        self.assertEqual((ix._jobs, ix.started), ({}, 0))
+
+    def test_files_are_asked_for_again_after_a_pause_and_before_the_campaign_starts(self):
+        body = chip7(WIZARDS, nonce=9)
+        uri, asks, down = "https://meta.invalid/late", [], [3]
+        _, self.did = self.kit.mint(self.minter, self.did, 1, to_ph=self.carol.puzzle_hash, metadata_uris=[uri],
+                                    metadata_hash=hashlib.sha256(body).digest())
+        clock = [1000.0]
+
+        def serve(u):
+            if u != uri:
+                return self.files.get(u)
+            asks.append(clock[0])
+            return body if len(asks) > down[0] else None
+
+        self.fetch, named = serve, (self.did_id, WIZARDS)
+        quote = self.campaign(Kind.NFT_HOLD, collection_id(*named), collection=named)
+        self.blocks(3)
+        ix = self.index()
+        ix.clock, ix.sleep = lambda: clock[0], lambda s: clock.__setitem__(0, clock[0] + s)
+        ix.check(quote)
+        self.assertEqual([b - a for a, b in zip(asks, asks[1:])], [TRY_PAUSE] * 2)
+        self.assertEqual(ix.undecided_files(quote), 1)  # and the quote says so
+        ix.retry_files()
+        self.assertEqual(len(asks), 3)  # too soon
+        clock[0] += 3600
+        ix.retry_files()
+        self.assertEqual((len(asks), ix.undecided_files(quote)), (4, 0))
+        start = self.tip() + 2  # the campaign begins after that, and its holder loses nothing
+        self.blocks(12)
+        for index in (ix, self.index()):  # kept over a restart
+            held = balances([e for e in index.nft_events(quote.target, named, self.tip()) if e.height <= start])
+            self.assertEqual(held, {self.bob.puzzle_hash: 2, self.carol.puzzle_hash: 1})
+
+    def test_files_nobody_needs_any_more_are_left_alone(self):
+        _, self.did = self.kit.mint(self.minter, self.did, 1, to_ph=self.carol.puzzle_hash, metadata_uris=["https://gone.invalid/x"],
+                                    metadata_hash=bytes(32))
+        self.blocks(2)
+        ix, clock, asks, named = self.index(), [1000.0], [], (self.did_id, WIZARDS)
+        ix.fetch = lambda u: asks.append(u) or self.files.get(u)
+        ix.clock, ix.sleep = lambda: clock[0], lambda s: clock.__setitem__(0, clock[0] + s)
+        ix.check(self.campaign(Kind.NFT_HOLD, collection_id(*named), collection=named))
+        asks.clear()
+        clock[0] += holders.KEEP_ASKING + 1
+        ix.retry_files()
+        self.assertEqual(asks, [])
+
+    def test_the_threads_read_and_answer(self):
+        """The real loops, over a node that answers from any thread."""
+        calls = []
+
+        def rpc(endpoint, body):
+            calls.append(endpoint)
+            if endpoint == "get_blockchain_state":
+                return {"blockchain_state": {"peak": {"height": 100}}}
+            return {"success": True, "coin_records": []}
+
+        ix = HolderIndex(rpc, self.dir, 0, lambda a: None)
+        for _ in range(200):
+            try:
+                ix.check(self.campaign(Kind.CAT_HOLD, b"\x07" * 32))
+            except NotReady:
+                time.sleep(0.02)
+            except ValueError as e:
+                self.assertIn("no coin of this CAT", str(e))
+                break
+        else:
+            self.fail("never read")
 
 
 class TestFetch(unittest.TestCase):
@@ -534,6 +804,71 @@ class TestFetch(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         self.assertIsNone(fetch.fetch_public(f"http://127.0.0.1:{srv.server_port}/secret"))
         self.assertEqual(hits, [])
+
+    def drip(self, first, then):
+        """fetch_public with a 1 s limit on a server that sends `first`, then `then` byte by byte for 12 s."""
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        self.addCleanup(s.close)
+
+        def serve():
+            c, _ = s.accept()
+            with c:
+                c.recv(4096)
+                try:
+                    c.sendall(first)
+                    for _ in range(60):
+                        c.sendall(then)
+                        time.sleep(0.2)
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        return s.getsockname()[1]
+
+    def test_a_server_that_drips_does_not_outlast_the_limit(self):
+        cases = (("http", b"HTTP/1.1 200 OK\r\nX: ", b"a"), ("http", b"HTTP/1.1 200 OK\r\n\r\n", b"a"),
+                 ("https", b"\x16\x03\x03\x40\x00", b"\x02"))  # headers, body, TLS handshake
+        with mock.patch.object(fetch, "public_address", lambda h, p: "127.0.0.1"):
+            for scheme, first, then in cases:
+                port, began = self.drip(first, then), time.monotonic()
+                self.assertIsNone(fetch.fetch_public(f"{scheme}://x.invalid:{port}/", seconds=1), (scheme, first))
+                self.assertLess(time.monotonic() - began, 3, (scheme, first))
+
+    def test_the_cut_reaches_a_connection_tls_took_over(self):
+        s = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(s.close)
+        with mock.patch.object(fetch, "public_address", lambda h, p: "127.0.0.1"), fetch._Deadline(0.3) as deadline:
+            fd = deadline.connect(("x.invalid", s.getsockname()[1])).detach()  # as ssl's wrap_socket does
+            taken = socket.socket(fileno=fd)
+            self.addCleanup(taken.close)
+            peer, _ = s.accept()
+            self.addCleanup(peer.close)
+            peer.settimeout(5)
+            self.assertEqual(peer.recv(1), b"")
+
+    def test_redirects_share_one_limit(self):
+        import http.server
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(0.4)
+                self.send_response(302)
+                self.send_header("Location", self.path + "x")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch.object(fetch, "public_address", lambda h, p: "127.0.0.1"):
+            began = time.monotonic()
+            self.assertIsNone(fetch.fetch_public(f"http://x.invalid:{srv.server_port}/", seconds=1))
+            self.assertLess(time.monotonic() - began, 2)
 
     def test_schemes_credentials_size_and_time(self):
         class Resp:
