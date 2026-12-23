@@ -28,10 +28,11 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from ..engine import Claim, EngineState, Root
+from ..engine import Claim, EngineState, Root, files_heights
 from ..links import EMPTY_LOG_HASH
 from ..manifest import manifest_hash
 from ..merkle import build_tree, claim_leaf
+from ..nft_files import files_from_json
 
 ManifestLookup = Callable[[int, str], Optional[dict]]  # (root id, manifest hash hex) -> manifest JSON
 
@@ -92,7 +93,7 @@ def root_from_manifest(data: dict) -> Root:
     links = data.get("links") or {}
     return Root(h(data["distributor_id"]), int(data["root_id"]), int(data["start"]), int(data["end"]),
                 h(data["root"]), {h(k): int(v) for k, v in data["totals"].items()}, claims,
-                int(links.get("count", 0)), h(links.get("sha256", EMPTY_LOG_HASH.hex())))
+                int(links.get("count", 0)), h(links.get("sha256", EMPTY_LOG_HASH.hex())), files_from_json(data.get("nft_files")))
 
 
 def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns: Iterable,
@@ -128,7 +129,7 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
     if [c.proof for c in claims] != [c.proof for c in root.claims]:
         refuse("its proofs are not the tree its claims make")
     root = Root(root.distributor_id, root.root_id, root.start, root.end, tree, root.totals, claims,
-                root.link_count, root.links_hash)
+                root.link_count, root.links_hash, root.nft_files)
 
     committed = posted.get("manifest_hash")
     if not committed or committed == bytes(32).hex():
@@ -186,5 +187,10 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
                 o[ph] = o.get(ph, Fraction(0)) + exact.get(ph, Fraction(0)) - got.get(ph, Fraction(0))
     owed = {cid: {ph: x for ph, x in v.items() if x} for cid, v in owed.items()}
     owed = {cid: v for cid, v in owed.items() if v}
-    engine = EngineState(state.distributor_id, root.root_id, root.end, accrued, root.link_count, root.links_hash, owed)
+    heights = files_heights(campaigns, root.start, root.end)
+    if not set(root.nft_files) <= set(heights):
+        refuse("it records the NFTs of a collection it does not cover")
+    files = {**state.nft_files, **(rebuilt.nft_files if rebuilt is not None else {}),
+             **{k: (heights[k], f) for k, f in root.nft_files.items()}}
+    engine = EngineState(state.distributor_id, root.root_id, root.end, accrued, root.link_count, root.links_hash, owed, files)
     return engine, root

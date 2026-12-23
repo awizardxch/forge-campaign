@@ -203,7 +203,10 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
             collections = {c.target: c.params.collection for c in campaigns
                            if c.kind == Kind.NFT_HOLD and c.params.collection}
             cats = [c.target for c in campaigns if c.kind == Kind.CAT_HOLD]
-            nfts = types.SimpleNamespace(nft_events=lambda target, before: index.nft_events(target, collections.get(target), before))
+            nfts = types.SimpleNamespace(
+                nft_events=lambda target, before, counted=None: index.nft_events(target, collections.get(target), before, counted),
+                nft_files=lambda target, before, prior, given: (index.nft_files(collections[target], before, prior, given)
+                                                               if target in collections else None))
             starts = {a: min(c.start for c in campaigns if c.kind == Kind.CAT_HOLD and c.target == a) for a in cats}
             return Combined(lp, nfts, cats, lambda asset, before: index.cat_events(asset, before, starts[asset]))
 

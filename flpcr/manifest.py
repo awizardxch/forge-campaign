@@ -10,6 +10,10 @@ entries (every entry with a height below `end`) whose canonical JSON hashes to
 `links.sha256`. The log itself (`flpcr.links.log_to_json`) is published next
 to the manifest, so a watcher can replay a root whose gates or boosts depend
 on links, and can tell if a later log rewrites it.
+
+A root over a campaign for an NFT collection by its `col1` id also commits which NFTs it counted, from
+which height, and which had no file to read (`nft_files`, see flpcr.nft_files): what no one can tell from
+the chain later. Any other root has no such key.
 """
 
 from __future__ import annotations
@@ -18,9 +22,11 @@ import json
 import pathlib
 from fractions import Fraction
 from hashlib import sha256
+from typing import Dict, Optional
 
 from .engine import EngineState, Root
 from .links import EMPTY_LOG_HASH
+from .nft_files import NftFiles, files_from_json, files_to_json
 
 
 def root_to_json(root: Root) -> dict:
@@ -42,6 +48,7 @@ def root_to_json(root: Root) -> dict:
             }
             for c in root.claims
         ],
+        **({"nft_files": files_to_json(root.nft_files)} if root.nft_files else {}),
     }
 
 
@@ -54,6 +61,16 @@ def manifest_hash(root: Root) -> bytes:
 def manifest_bytes(root: Root) -> bytes:
     """The canonical JSON `manifest_hash` hashes: what is published."""
     return json.dumps(root_to_json(root), sort_keys=True, separators=(",", ":")).encode()
+
+
+def committed_files(manifest: Optional[dict], committed: str) -> Optional[Dict[bytes, NftFiles]]:
+    """The NFT records of a published manifest, if it is the one whose hash the chain holds; else None."""
+    if manifest is None or sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != committed:
+        return None
+    try:
+        return files_from_json(manifest.get("nft_files"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 def publish_manifest(folder: pathlib.Path, root: Root) -> pathlib.Path:
@@ -83,6 +100,8 @@ def state_to_json(state: EngineState) -> dict:
             cid.hex(): {ph.hex(): [x.numerator, x.denominator] for ph, x in sorted(v.items())}
             for cid, v in sorted(state.owed.items())
         }} if state.owed else {}),
+        **({"nft_files": {k.hex(): [before, f.to_json()] for k, (before, f) in sorted(state.nft_files.items())}}
+           if state.nft_files else {}),
     }
 
 
@@ -102,4 +121,5 @@ def state_from_json(data: dict) -> EngineState:
             h(cid): {h(ph): Fraction(n, d) for ph, (n, d) in v.items()}
             for cid, v in data.get("owed", {}).items()
         },
+        nft_files={h(k): (before, NftFiles.from_json(f)) for k, (before, f) in data.get("nft_files", {}).items()},
     )

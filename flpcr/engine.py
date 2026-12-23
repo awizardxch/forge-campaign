@@ -27,6 +27,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from .links import EMPTY_LOG_HASH, Link, LinkBook, check_log, log_hash
 from .merkle import Proof, build_tree, claim_leaf
 from .model import BPS, Campaign, Holding, Kind, Requirement
+from .nft_files import NftFiles, Prior
 from .sources import HolderEvent, Source, fee_weight
 
 Balances = Dict[bytes, Fraction]
@@ -46,6 +47,8 @@ class EngineState:
     # negative: too much. `accrued + owed` is what the engine computes from the chain. Settled
     # from new emission only (`settle`), so no cumulative ever falls and no total moves.
     owed: Dict[bytes, Dict[bytes, Fraction]] = field(default_factory=dict)
+    # `col1` collection -> the record of the last root that covered it, and the height it was made for.
+    nft_files: Dict[bytes, Prior] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,8 @@ class Root:
     claims: List[Claim]
     link_count: int = 0  # the link log prefix (heights < end) this root used
     links_hash: bytes = EMPTY_LOG_HASH
+    # `col1` collection -> the NFTs this root counted and those whose file was missing (flpcr.nft_files).
+    nft_files: Dict[bytes, NftFiles] = field(default_factory=dict)
 
     def claim_for(self, campaign_id: bytes, puzzle_hash: bytes) -> Optional[Claim]:
         for c in self.claims:
@@ -364,6 +369,59 @@ def _settle_all(state: EngineState, accrued: Dict[bytes, Dict[bytes, Fraction]],
     return {cid: v for cid, v in owed.items() if v}
 
 
+# --- the NFTs a root counts -------------------------------------------------------
+
+
+class _Recorded:
+    """A `Source` whose NFT events for the collections in `records` are those the records count."""
+
+    def __init__(self, source: Source, records: Dict[bytes, NftFiles]):
+        self._source, self._records = source, records
+
+    def __getattr__(self, name):
+        return getattr(self._source, name)
+
+    def nft_events(self, collection_id: bytes, before: int) -> List[HolderEvent]:
+        found = self._records.get(collection_id)
+        if found is None:
+            return self._source.nft_events(collection_id, before)
+        return self._source.nft_events(collection_id, before, found.counted)
+
+
+def files_heights(campaigns: Iterable[Campaign], start: int, end: int) -> Dict[bytes, int]:
+    """NFT collection -> the height a root over [start, end) reads its holders below."""
+    out: Dict[bytes, int] = {}
+    for c in campaigns:
+        window = c.active_in(start, end)
+        if window is None:
+            continue
+        wanted = [c.target] if c.kind == Kind.NFT_HOLD else []
+        wanted += [r.asset for r in (*c.params.gates, *(b.requirement for b in c.params.boosts)) if r.holding == Holding.NFT]
+        for target in wanted:
+            out[target] = max(out.get(target, 0), window[1])
+    return dict(sorted(out.items()))
+
+
+def needs_files(campaigns: Iterable[Campaign], start: int, end: int) -> bool:
+    """Whether a root over [start, end) records NFTs: it covers a campaign for a collection by its `col1` id."""
+    return any(c.kind == Kind.NFT_HOLD and c.params.collection and c.active_in(start, end) for c in campaigns)
+
+
+def with_files(state: EngineState, campaigns: Iterable[Campaign], source: Source, start: int, end: int,
+               given: Optional[Dict[bytes, NftFiles]] = None, notes: Optional[dict] = None) -> Tuple[Source, Dict[bytes, Prior]]:
+    """(the source to score [start, end) from, collection -> the record it goes by). `given`: the records a
+    posted root's manifest carries; one it lacks is made here. `notes`: collection -> `nft_files.check`'s lists."""
+    read = getattr(source, "nft_files", None)
+    found: Dict[bytes, Prior] = {}
+    for target, before in (files_heights(campaigns, start, end).items() if read is not None else ()):
+        got = read(target, before, state.nft_files.get(target), (given or {}).get(target))
+        if got is not None:  # a whole DID needs no file, so no record
+            found[target] = (before, got[0])
+            if notes is not None:
+                notes[target] = got[1:]
+    return (_Recorded(source, {k: f for k, (_, f) in found.items()}) if found else source), found
+
+
 # --- one root for one distributor ----------------------------------------------
 
 
@@ -395,6 +453,7 @@ def preview_accrued(
     if campaigns:
         start = state.height if state.height is not None else min(c.start for c in campaigns)
         if end > start:
+            source, _ = with_files(state, campaigns, source, start, end)
             for c in campaigns:
                 acc = accrued.setdefault(c.id, {})
                 for ph, x in accrue(c, source, start, end).items():
@@ -410,6 +469,8 @@ def run_epoch(
     campaigns: Iterable[Campaign],
     source: Source,
     end: int,
+    files: Optional[Dict[bytes, NftFiles]] = None,
+    notes: Optional[dict] = None,
 ) -> Tuple[EngineState, Optional[Root]]:
     """Accrue [state.height, end) and build root `state.root_id + 1`.
 
@@ -421,6 +482,10 @@ def run_epoch(
     reaches its end gives a root even if nothing in it was earned, listing it with whatever its
     total is, 0 included. Later roots list it again. Without that root its creator would wait out
     `reclaim_grace`. If no holder is paid anything, the root is 32 zero bytes: no proof ends there.
+
+    `files`: to build a posted root again, the NFT records its manifest carries (flpcr.nft_files); FilesDiffer
+    if one is wrong. A collection it has no record of is scored from the files read here, and the root built
+    carries none either. `notes` as in `with_files`.
     """
     campaigns = [c for c in campaigns if c.distributor_id == state.distributor_id]
     if not campaigns:
@@ -429,6 +494,7 @@ def run_epoch(
     if end <= start:
         raise ValueError("window must end after it starts")
     links = committed_links(state, source.links(), end)
+    source, found = with_files(state, campaigns, source, start, end, files, notes)
 
     accrued = {cid: dict(v) for cid, v in state.accrued.items()}
     changed = False
@@ -473,5 +539,8 @@ def run_epoch(
 
     root_id = state.root_id + 1
     links_hash = log_hash(links)
-    new_state = EngineState(state.distributor_id, root_id, end, accrued, len(links), links_hash, owed)
-    return new_state, Root(state.distributor_id, root_id, start, end, root, dict(totals), claims, len(links), links_hash)
+    new_state = EngineState(state.distributor_id, root_id, end, accrued, len(links), links_hash, owed,
+                            {**state.nft_files, **found})
+    recorded = {k: f for k, (_, f) in found.items() if files is None or k in files}
+    return new_state, Root(state.distributor_id, root_id, start, end, root, dict(totals), claims, len(links), links_hash,
+                           recorded)

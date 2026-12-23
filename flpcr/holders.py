@@ -31,6 +31,7 @@ from .chain.node_reader import NodeReader, NodeTrails
 from .fetch import fetch_public
 from .lp_crawl import Rpc
 from .model import Campaign, Kind
+from .nft_files import NftFiles, Prior, check, record
 from .nft_crawl import CollectionCrawl, _Whole
 from .sources import HolderEvent
 
@@ -375,12 +376,26 @@ class HolderIndex:
         with self._held(key):
             return crawl.events(before)
 
-    def nft_events(self, target: bytes, collection: Optional[Tuple[bytes, str]], before: int) -> List[HolderEvent]:
+    def nft_events(self, target: bytes, collection: Optional[Tuple[bytes, str]], before: int,
+                   counted: Optional[Dict[bytes, int]] = None) -> List[HolderEvent]:
         did, named = collection if collection else (target, None)
         key = ("nft", did)
         crawl = self._at(key, named is not None, before)
         with self._held(key):
-            return crawl.events(named, before)
+            return crawl.events(named, before, counted=counted)
+
+    def nft_files(self, collection: Tuple[bytes, str], before: int, prior: Optional[Prior] = None,
+                  given: Optional[NftFiles] = None) -> Tuple[NftFiles, List[bytes], List[bytes]]:
+        """The record of a root (flpcr.nft_files): from what is read here, or `given`, checked against it.
+        With it `nft_files.check`'s two lists, empty for a record made here."""
+        did, named = collection
+        key = ("nft", did)
+        crawl = self._at(key, True, before)
+        with self._held(key):
+            nfts = crawl.files()
+        if given is None:
+            return record(nfts, named, before, prior), [], []
+        return (given, *check(given, nfts, named, before, prior))
 
     # --- what quotes ask ------------------------------------------------------------------------
 

@@ -63,6 +63,8 @@ Returns the struct from SPEC §3.1 in full (params expanded, including the exclu
 The manifest exactly as pinned (see `flpcr/manifest.py`), with its `manifest_hash`, the `post_root`
 spend's coin id and height, `activates_at`, and, while one is open, `dispute` (`disputer`,
 `bond_parent`, the dispute spend's height); a disputed root does not activate at `activates_at`.
+For a campaign on a `col1` collection the manifest also has `nft_files`: the NFTs counted and the height each
+counts from, and those whose metadata file nobody served (SPEC 6.5).
 
 ### `GET /links?address=`, `GET /links/log?distributor=` and `POST /links`
 

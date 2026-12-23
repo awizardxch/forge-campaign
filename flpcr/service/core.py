@@ -58,8 +58,8 @@ from ..chain.driver import HEIGHT_WINDOW, Distributor, Puzzles
 from ..chain.resync import Resynced, resync
 from ..chain.signer import KeySigner
 from ..chain.values import to_bytes, to_int, to_list
-from ..engine import EngineState, Root, preview_accrued, run_epoch
-from ..manifest import manifest_hash, publish_manifest, root_to_json
+from ..engine import EngineState, Root, needs_files, preview_accrued, run_epoch
+from ..manifest import committed_files, manifest_hash, publish_manifest, root_to_json
 from ..merkle import claim_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
 from .adopt import AdoptionRefused, Adoptions, adopt
@@ -375,7 +375,8 @@ class CampaignService:
                     reuse = False  # from here on, rerun the engine
                     covered = root_campaigns(got, rid, campaigns, reclaimed)
                     try:
-                        engine, root = run_epoch(state.engine, covered, source_for(covered), posted["end"])
+                        engine, root = run_epoch(state.engine, covered, source_for(covered), posted["end"],
+                                                 self._committed_files(rid, posted, covered))
                     except NodeTrails:  # the holders cannot be read yet: boot again, the root is not at fault
                         raise
                     except Exception as e:  # noqa: BLE001
@@ -404,6 +405,21 @@ class CampaignService:
             with self.lock:
                 self.s = state
             return state
+
+    def _committed_files(self, rid: str, posted: dict, covered):
+        """The NFT records posted root `rid` committed (flpcr.nft_files), from its manifest: what files were
+        served then is known from nowhere else once this host's own holder files are lost. None: it needs none,
+        or its manifest is not found, and the files are taken as read here."""
+        committed = posted.get("manifest_hash", ZERO_HASH)
+        if not needs_files(covered, posted["start"], posted["end"]) or committed == ZERO_HASH or not HASH_HEX.match(committed):
+            return None
+        path = self.manifests_dir / f"{committed}.json" if self.manifests_dir is not None else None
+        try:
+            found = json.loads(path.read_text()) if path is not None and path.is_file() else None
+        except ValueError:
+            found = None
+        files = committed_files(found, committed)
+        return files if files is not None else committed_files(self.adoptions.manifest(self.launcher_id, int(rid), committed), committed)
 
     def _adopt(self, state: ServiceState, rid: str, posted: dict, covered, why: str, rebuilt=None):
         """(engine, root) from the published manifest of a posted root the owner named for adoption,

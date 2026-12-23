@@ -336,12 +336,23 @@ class CollectionCrawl:
         """The DID's NFTs, or those whose file names the collection `named`."""
         return [t for t in self.nfts.values() if named is None or t.collection == named]
 
-    def events(self, named: Optional[str], before: int, excluded: Iterable[bytes] = ()) -> List[HolderEvent]:
+    def files(self) -> List[Tuple[bytes, int, Optional[str], int]]:
+        """What flpcr.nft_files decides from: (launcher id, height minted, collection, height verified if late)."""
+        return [(k, t.history[0][0], t.collection, t.counts_from) for k, t in self.nfts.items()]
+
+    def events(self, named: Optional[str], before: int, excluded: Iterable[bytes] = (),
+               counted: Optional[Dict[bytes, int]] = None) -> List[HolderEvent]:
+        """`counted`: the NFTs of a root's record and the heights they count from (flpcr.nft_files), in place
+        of what the files say here."""
         out: List[HolderEvent] = []
         skip = NOT_HOLDERS | set(excluded)
-        for t in self.members(named):
+        if counted is not None:
+            tracks = [(self.nfts[k], since) for k, since in counted.items()]
+        else:
+            tracks = [(t, t.counts_from if named is not None else 0) for t in self.members(named)]
+        for t, since in tracks:
             for i, (height, owner) in enumerate(t.history):
-                start = max(height, t.counts_from if named is not None else 0)
+                start = max(height, since)
                 end = t.history[i + 1][0] if i + 1 < len(t.history) else None
                 if owner is None or owner in skip or is_burned(owner) or start >= before or (end is not None and end <= start):
                     continue
