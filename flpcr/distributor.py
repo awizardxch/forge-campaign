@@ -68,6 +68,9 @@ class Config:
     max_campaign_length: int = 365 * BLOCKS_PER_DAY
     max_campaigns: int = 32
     dispute_bond: int = DEFAULT_DISPUTE_BOND
+    # Revision 2 only (None: a revision 1 distributor): blocks past a campaign's end + claim_window
+    # before its creator may reclaim although no root ever covered it.
+    reclaim_grace: Optional[int] = None
 
     def __post_init__(self) -> None:
         for name in ("distributor_id", "reward_asset", "dev_fee_ph", "admin_ph", "guardian_ph", "router_ph"):
@@ -85,6 +88,13 @@ class Config:
             raise ValueError("bad campaign length bounds")
         if self.max_campaigns <= 0:
             raise ValueError("max_campaigns must be positive")
+        if self.reclaim_grace is not None and self.reclaim_grace < self.min_claim_window:
+            raise ValueError("reclaim_grace must be at least four root cycles")  # init.rue asserts the same
+
+    @property
+    def revision(self) -> int:
+        """Which leaves the distributor runs: contracts/puzzles/flpcr (1) or flpcr_v2 (2)."""
+        return 1 if self.reclaim_grace is None else 2
 
     @property
     def min_claim_window(self) -> int:
@@ -119,6 +129,7 @@ class Config:
 class CampaignRecord:
     campaign: Campaign
     claimed: int = 0  # sum of every holder's claims
+    owed_since: int = 0  # revision 2: when the last root that owed holders more became claimable
 
 
 @dataclass
@@ -167,9 +178,21 @@ class Distributor:
         whose dispute window has passed becomes the active one, and a rotation
         whose delay has passed becomes the operator key."""
         if self.pending is not None and h >= self.pending.activates_at and self.dispute is None:
+            for cid, rec in self.campaigns.items():
+                if self._owes_more(cid, rec, self.pending):
+                    rec.owed_since = self.pending.activates_at
             self.active, self.pending = self.pending, None
         if self.rotation is not None and h >= self.rotation.effective_at:
             self.engine_ph, self.rotation = self.rotation.engine_ph, None
+
+    def _owes_more(self, cid: bytes, rec: CampaignRecord, root: PostedRoot) -> bool:
+        """Whether `root` raises the campaign's total over the active root's, or is the first to
+        cover the campaign (shared.rue owes_more)."""
+        before = self.active.totals.get(cid, 0) if self.active else 0
+        return root.totals.get(cid, 0) > before or (not self._covered(rec) and root.end >= rec.campaign.end)
+
+    def _covered(self, rec: CampaignRecord) -> bool:
+        return self.active is not None and self.active.end >= rec.campaign.end
 
     def _last_posted(self) -> Optional[PostedRoot]:
         return self.pending or self.active
@@ -252,6 +275,14 @@ class Distributor:
                 raise Refused("cumulative totals never decrease")
             if total > rec.campaign.emittable(end):
                 raise Refused("over the campaign's emission schedule")
+            if self.config.revision == 2 and self._covered(rec) and total != prev.get(cid, 0):
+                raise Refused("the campaign's final total is already posted")
+        if self.config.revision == 2:
+            for cid, rec in self.campaigns.items():
+                if rec.campaign.end <= end and cid not in totals:
+                    raise Refused("a campaign that ended must be listed")
+                if rec.campaign.end > end and h >= rec.campaign.reclaim_from:
+                    raise Refused("past its claim window, a campaign's next root must reach its end")
         # Counted from h + HEIGHT_WINDOW: never fewer than dispute_blocks after
         # the block that includes the post, however far `h` trails it.
         activates_at = h + HEIGHT_WINDOW + self.config.dispute_blocks
@@ -374,7 +405,10 @@ class Distributor:
         (`as_admin`, authorized by admin_ph) can reclaim; the payment always
         goes to the creator. Refused while a dispute is open or while the
         pending root raises this campaign's total over the active root's
-        (review 2026-11-09, NEW-3): those holders' accrual is still in flight."""
+        (review 2026-11-09, NEW-3): those holders' accrual is still in flight.
+
+        Revision 2 also counts the claim window from `owed_since`, and waits for a root that covers
+        the campaign, or `reclaim_grace` blocks more (docs/PUZZLES.md, "Revision 2")."""
         self._settle(h)
         rec = self.campaigns.get(campaign_id)
         if rec is None:
@@ -387,11 +421,18 @@ class Distributor:
             raise Refused("only the creator, their delegate or the admin can reclaim")
         if h < rec.campaign.reclaim_from:
             raise Refused("claim window still open")
+        if self.config.revision == 2:
+            if h < rec.owed_since + rec.campaign.claim_window:
+                raise Refused("the last root's claim window is still open")
+            if not self._covered(rec) and h < rec.campaign.reclaim_from + self.config.reclaim_grace:
+                raise Refused("no root covers the campaign yet")
         # NEW-3: not while holders' accrual is still in flight.
         if self.dispute is not None:
             raise Refused("a dispute is open")
         if self.pending is not None:
             before = self.active.totals.get(campaign_id, 0) if self.active is not None else 0
+            if self.config.revision == 2 and self._owes_more(campaign_id, rec, self.pending):
+                raise Refused("the pending root owes this campaign's holders more")
             if self.pending.totals.get(campaign_id, 0) != before:
                 raise Refused("the pending root raises this campaign's total")
         amount = rec.campaign.budget - rec.claimed

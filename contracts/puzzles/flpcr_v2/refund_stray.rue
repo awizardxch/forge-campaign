@@ -1,0 +1,41 @@
+// refund_stray.rue: sends a coin someone paid straight to the reserve address back to the wallet
+// that paid it (stray.rue says what a stray is, and why this cannot touch the reserve).
+//
+// Anyone may run it and nobody chooses the recipient. The stray's id commits to its parent, and
+// the parent's inner puzzle must be the standard wallet puzzle of `sender_key`, a key that the
+// parent's own spend revealed on chain. That excludes every sender a refund could lose or give
+// away: an offer's settlement puzzle, which anyone can spend; a singleton, whose exact puzzle
+// never runs again outside it; and the reserve itself. Those strays wait for sweep_stray.
+//
+// State does not change. The leaf leaves `delegate_fee` mojos as network fee, as delegate.rue
+// does, so using it to invalidate other people's bundles is never free.
+
+import shared::*;
+import stray::*;
+
+fn main(
+    CONFIG: Config,
+    truth: Truth,
+    h: Int,
+    asset: Bytes32 | nil,    // what was sent, whatever this distributor pays in; nil is XCH
+    grandparent: Bytes32,
+    sender_key: PublicKey,   // the synthetic key of the wallet coin that paid
+    parent_amount: Int,
+    amount: Int,
+) -> (Truth, List<Condition>) {
+    let (pinned, conditions) = prologue(truth, h);
+    let sender_ph = curry_tree_hash(STANDARD_MOD_HASH, [tree_hash_atom(unchecked_cast::<Bytes>(sender_key))]);
+    let stray_id = coinid(
+        coinid(grandparent, outer_hash(asset, sender_ph), parent_amount),
+        outer_hash(asset, reserve_inner_hash(CONFIG.distributor_id)),
+        amount,
+    );
+    (
+        pinned,
+        [
+            release_stray(stray_id, sender_ph, amount, 1),
+            ReserveFee { amount: CONFIG.delegate_fee },
+            ...conditions,
+        ],
+    )
+}

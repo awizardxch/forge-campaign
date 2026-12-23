@@ -159,10 +159,10 @@ class FleetWorld:
         self.fleet = self.new_fleet(discover=discover)
         self.fleet.boot()
 
-    def new_fleet(self, discover=True):
+    def new_fleet(self, discover=True, **kw):
         return Fleet(self.chain, "testnet11", self.w.launcher_id, lambda cs: self.src, operator=self.op,
                      router_sk=self.router_sk, rules=self.rules, pools=lambda: self.pools, every=10,
-                     discover=discover)
+                     discover=discover, **kw)
 
     @property
     def h(self):
@@ -786,6 +786,122 @@ class TestLaunchRace(unittest.TestCase):
         out = fx.fleet.step(discover=False, log=lambda m: None)
         self.assertEqual(out[second.hex()]["posted"]["root_id"], 1)
         self.assertEqual(out[first.hex()]["posted"]["root_id"], 1)
+
+
+@unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
+class TestTwoRevisions(unittest.TestCase):
+    """Owner (2026-12-22): running campaigns stay on the distributors they were launched on, as they
+    are, until they end; new campaigns go to distributors with revision 2's puzzles."""
+
+    GRACE = 200
+
+    def setUp(self):
+        self.fx = FleetWorld()  # an XCH primary of revision 1
+        self.old_cat = bytes.fromhex(self.fx.launch(self.fx.creator(), ASSET_A)[0]["launch"]["launcher_id"])
+        self.fx.fleet = self.fx.new_fleet(reclaim_grace=self.GRACE)  # restarted with the setting
+        self.fx.fleet.boot()
+        self.old_xch = self.fx.w.launcher_id
+
+    def test_the_old_ones_stay_hosted_and_take_no_creates(self):
+        fx = self.fx
+        rows = {r["launcher_id"]: r for r in fx.fleet.describe()["distributors"]}
+        self.assertEqual(set(rows), {self.old_xch.hex(), self.old_cat.hex()})
+        self.assertEqual(fx.fleet.rejected, {})
+        for lid, asset in ((self.old_xch, XCH), (self.old_cat, ASSET_A)):
+            row = rows[lid.hex()]
+            self.assertEqual((row["revision"], row["build_pinned"], row["canonical"], row["creates"]), (1, False, False, False))
+            self.assertIsNone(fx.fleet.canonical(asset))
+            self.assertEqual(fx.fleet.for_asset(asset).launcher_id, lid)  # its reads still answer
+            with self.assertRaises(Moved) as e:
+                fx.fleet.get(lid).intake.quote(fx.request(fx.creator(), asset))
+            self.assertIn("quote a launch", str(e.exception))
+        self.assertEqual(fx.fleet.home().launcher_id, self.old_xch)
+
+    def test_new_campaigns_launch_revision_2_beside_them(self):
+        fx = self.fx
+        creators = {XCH: fx.creator(), ASSET_A: fx.creator()}
+        lids = {}
+        for asset, old in ((XCH, self.old_xch), (ASSET_A, self.old_cat)):
+            q, _ = fx.launch(creators[asset], asset)
+            lid = lids[asset] = bytes.fromhex(q["launch"]["launcher_id"])
+            self.assertEqual(q["launch"]["config"]["reclaim_grace"], self.GRACE)
+            hosted = fx.fleet.get(lid)
+            self.assertTrue(hosted.build_pinned, hosted.why_not)
+            self.assertEqual(hosted.service.s.resynced.config.revision, 2)
+            self.assertEqual(fx.fleet.canonical(asset), lid)
+            self.assertEqual(fx.fleet.gate(old), lid)
+            with self.assertRaises(Moved) as e:
+                fx.fleet.get(old).intake.quote(fx.request(fx.creator(), asset))
+            self.assertEqual(e.exception.distributor, lid)
+        # The second campaign for the asset is an ordinary create, on revision 2.
+        b = fx.creator()
+        q = fx.fleet.for_asset(ASSET_A).intake.quote(fx.request(b, ASSET_A))
+        fx.fleet.for_asset(ASSET_A).intake.create(fx.cat_create_bundle(b, q, ASSET_A), wait=5, poll=0)
+        self.assertEqual(q["fields"]["distributor"], lids[ASSET_A].hex())
+        # Both revisions get their roots from the one loop, and a restart finds all of them.
+        fx.w.advance_to(q["fields"]["start"] + 12)
+        out = fx.fleet.step(discover=False, log=lambda m: None)
+        for lid in (self.old_cat, *lids.values()):
+            self.assertEqual(out[lid.hex()]["posted"]["root_id"], 1, out[lid.hex()])
+        again = fx.new_fleet(reclaim_grace=self.GRACE)
+        again.boot()
+        self.assertEqual(set(again.hosted), {self.old_xch, self.old_cat, *lids.values()})
+        self.assertEqual([again.canonical(a) for a in (XCH, ASSET_A)], [lids[XCH], lids[ASSET_A]])
+
+    def test_a_revision_2_campaign_runs_to_its_reclaim(self):
+        """The service alone: roots, the final root, the claim window from it, the reclaim check."""
+        fx = self.fx
+        q, _ = fx.launch(fx.creator(), XCH)
+        svc = fx.fleet.get(bytes.fromhex(q["launch"]["launcher_id"])).service
+        cid, end = bytes.fromhex(q["campaign"]), q["fields"]["end"]
+        row = lambda: svc.status()["campaigns"][0]  # noqa: E731
+        self.assertEqual((row()["reclaim_from"], row()["final_root"]), (end + 160, False))
+        fx.w.advance_to(end + 150)  # the operator was away
+        posted = svc.operator_step(wait=5, poll=0)
+        self.assertEqual(posted["end"], end)
+        at = svc.d.chain_state.pending.activates_at
+        self.assertGreater(at, end + 160)
+        self.assertEqual((row()["reclaim_from"], row()["final_root"]), (at + 160, True))
+        fx.w.advance_to(at)
+        self.assertEqual(row()["phase"], "claim window")
+        with self.assertRaisesRegex(ValueError, "full claim window"):
+            svc.reclaim_ready(svc.d.chain_state, fx.h, cid, self.GRACE)
+        fx.w.advance_to(at + 160)
+        self.assertEqual(row()["phase"], "reclaimable")
+        self.assertEqual(svc.reclaim_ready(svc.d.chain_state, fx.h, cid, self.GRACE).id, cid)
+
+    def test_a_campaign_nobody_earned_gets_its_final_root(self):
+        fx = self.fx
+        q, _ = fx.launch(fx.creator(), XCH, kind="LP_HOLD", excluded=[fx.alice.puzzle_hash.hex()])
+        lid = bytes.fromhex(q["launch"]["launcher_id"])
+        svc = fx.fleet.get(lid).service
+        fx.w.advance_to(q["fields"]["end"] + 1)
+        svc.operator_step(wait=5, poll=0)
+        root = svc.d.chain_state.pending
+        self.assertEqual((root.root, root.totals), (bytes(32), ((bytes.fromhex(q["campaign"]), 0),)))
+        fx.w.advance_to(root.activates_at)
+        self.assertIsNone(svc.operator_step(wait=5, poll=0))  # nothing more to say
+        again = fx.new_fleet(reclaim_grace=self.GRACE)
+        again.boot()
+        self.assertIsNone(again.get(lid).service.s.mismatch)  # the engine rebuilds that root
+        from flpcr.service.watcher import Watcher
+        report = Watcher(fx.chain, lid, lambda cs: fx.src, network="testnet11",
+                         manifests=lambda rid, mh: svc.manifest(mh)).check()
+        self.assertEqual((report.reasons, report.diff), ([], []), vars(report))
+
+    def test_without_the_setting_a_revision_2_distributor_is_not_this_build(self):
+        fx = self.fx
+        q, _ = fx.launch(fx.creator(), XCH)
+        plain = fx.new_fleet()
+        plain.boot()
+        lid = bytes.fromhex(q["launch"]["launcher_id"])
+        self.assertNotIn(lid, plain.hosted)
+        self.assertIn("wrong", plain.rejected[lid])
+        self.assertEqual(plain.canonical(XCH), self.old_xch)
+
+    def test_a_grace_under_the_floor_does_not_boot(self):
+        with self.assertRaises(ValueError):
+            self.fx.new_fleet(reclaim_grace=159).boot()
 
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")

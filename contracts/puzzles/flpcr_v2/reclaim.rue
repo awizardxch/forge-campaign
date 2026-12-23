@@ -1,0 +1,89 @@
+// reclaim.rue: once a campaign's claim window has passed, its creator gets
+// back everything holders left (budget never earned plus earnings never
+// claimed) and the campaign is removed. Until this lands, holders can still
+// claim.
+//
+// Who may reclaim: the creator, by signature or a message from the creator's
+// address, or through a delegate the creator granted (a hot wallet for a
+// cold-wallet creator); or the distributor's admin (AUTH_ADMIN: a coin at
+// admin_ph, the dev multisig, sends "k" + message), so a fully claimed or
+// abandoned campaign cannot hold a table slot forever. The payment always
+// goes to the creator, whoever authorizes it.
+//
+// Not while holders' accrual is still in flight (review 2026-11-09, NEW-3):
+// a reclaim is refused while a dispute is open (its outcome may be a
+// corrected root that owes holders more), and while the pending root raises
+// this campaign's total above the active root's. Otherwise a creator could
+// dispute its own final root, or simply time the reclaim inside the final
+// root's dispute window, and take what that root owes holders. A pending root
+// that leaves the campaign's total where it was does not block: roots keep
+// naming every live campaign, so blocking on any mention would let a steady
+// stream of roots hold a finished campaign forever.
+
+import shared::*;
+
+// Revision 2: the claim window alone, counted from the campaign's end, could pass before the
+// final root was claimable, and the spend that activated that root could then reclaim it. So:
+//   * holders get a full claim window from `owed_since`, when the last root that owed them more
+//     became claimable;
+//   * a campaign waits for its final root (the first to cover its end). If none ever comes, the
+//     operator is gone, and the creator may reclaim `reclaim_grace` blocks later. The first rule
+//     still holds then: a plain deadline would bring the same attack back at the deadline.
+
+// Whether the pending root, if any, owes holders of `campaign` more than the active one does.
+inline fn pending_owes_more(state: State, campaign: Campaign) -> Bool {
+    if state.pending is nil {
+        false
+    } else {
+        let before_end = if state.active is nil { 0 } else { state.active.end };
+        let before: List<(Bytes32, Int)> = if state.active is nil { nil } else { state.active.totals };
+        owes_more(campaign, before, before_end, state.pending)
+    }
+}
+
+fn is_covered(state: State, campaign: Campaign) -> Bool {
+    if state.active is nil { false } else { state.active.end >= campaign.end }
+}
+
+fn main(
+    CONFIG: Config,
+    truth: Truth,
+    h: Int,
+    campaign_id: Bytes32,
+    auth: Int,
+    auth_data: Any,
+) -> (Truth, List<Condition>) {
+    let (pinned, conditions) = prologue(truth, h);
+    let state = pinned.state;
+    let campaign = get_campaign(state.campaigns, campaign_id);
+    assert h >= campaign.end + campaign.claim_window;
+    assert h >= campaign.owed_since + campaign.claim_window;
+    assert is_covered(state, campaign) | (h >= campaign.end + campaign.claim_window + CONFIG.reclaim_grace);
+    assert state.dispute is nil;
+    assert !pending_owes_more(state, campaign);
+
+    let message = tree_hash(["flpcr-reclaim-v1", CONFIG.distributor_id, campaign_id]);
+    let authorization = if auth == AUTH_ADMIN {
+        [
+            receive_from(CONFIG.admin_ph, "k" + message),
+        ]
+    } else {
+        authorize_or_delegate(CONFIG, campaign.creator, auth, auth_data, message, false)
+    };
+
+    let amount = campaign.budget - campaign.claimed;
+    let new_state = with_campaigns(
+        state,
+        state.reserve - amount,
+        remove_campaign(state.campaigns, campaign_id),
+    );
+
+    (
+        Truth { ephemeral: pinned.ephemeral, state: new_state },
+        if amount > 0 {
+            [reserve_payment(campaign.creator, amount), ...merge_list(authorization, conditions)]
+        } else {
+            merge_list(authorization, conditions)
+        },
+    )
+}

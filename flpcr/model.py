@@ -9,8 +9,14 @@ import hashlib
 from typing import FrozenSet, Optional, Tuple
 
 from .clvm import sha256tree
+from .leaves import REVISIONS
 
 CAMPAIGN_TAG = "flpcr-campaign-v1"
+
+
+def campaign_tag(revision: int) -> str:
+    """The first item a campaign id commits to: which puzzle revision's terms the campaign has."""
+    return CAMPAIGN_TAG if revision == 1 else f"flpcr-campaign-v{revision}"
 BPS = 10_000
 # Creation fee, taken out of the deposit: a creator who deposits
 # 1,000 funds a 970 budget. The distributor curries the same number.
@@ -55,6 +61,14 @@ MIN_FEE_WINDOW = BLOCKS_PER_DAY // 24
 # Chia's burn address: Forge pools burn their locked LP floor to it. Never a
 # position; no campaign pays it (claim.rue refuses it too).
 BURN_PUZZLE_HASH = bytes.fromhex("000000000000000000000000000000000000000000000000000000000000dead")
+
+
+def is_burned(puzzle_hash: bytes) -> bool:
+    """An address written by hand to burn to (0x…dead, 0x…0 and the like): 20 or more leading bytes
+    all 00 or all ff, which no puzzle hashes to. What a CAT or NFT campaign's readers leave out."""
+    return puzzle_hash[:20] in (bytes(20), b"\xff" * 20)
+
+
 # The most addresses a creator can exclude from one campaign (create.rue MAX_EXCLUDED).
 MAX_EXCLUDED = 16
 
@@ -196,6 +210,7 @@ class Campaign:
     # and committed in the id, so the campaign's terms are complete at creation.
     # Holders can claim past it, right up until a reclaim actually lands.
     claim_window: int = DEFAULT_CLAIM_WINDOW
+    revision: int = 1  # the distributor's puzzle revision (Config.revision), committed in the id
 
     def __post_init__(self) -> None:
         if self.amount <= 0:
@@ -206,6 +221,8 @@ class Campaign:
             raise ValueError("nothing left to distribute after the fee")
         if self.claim_window <= 0:
             raise ValueError("claim_window must be positive")
+        if self.revision not in REVISIONS:
+            raise ValueError("unknown puzzle revision")
         if self.end <= self.start:
             raise ValueError("end must be after start")
         p = self.params
@@ -239,7 +256,8 @@ class Campaign:
 
     @property
     def reclaim_from(self) -> int:
-        """First height at which the creator may reclaim what is left."""
+        """First height at which the creator may reclaim what is left. In revision 2 the earliest
+        one: the last root that owed holders more moves it later (`ChainState.reclaim_opens`)."""
         return self.end + self.claim_window
 
     @property
@@ -248,7 +266,7 @@ class Campaign:
 
     def as_clvm(self) -> list:
         return [
-            CAMPAIGN_TAG,
+            campaign_tag(self.revision),
             self.distributor_id,
             self.creator,
             self.reward_asset,

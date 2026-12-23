@@ -25,9 +25,10 @@ WINDOW = 160
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
 class TestResync(unittest.TestCase):
     ASSET = bytes(32)  # XCH; TestResyncCat replays a CAT-reward distributor
+    GRACE = None  # revision 1; the V2 twins replay revision 2
 
     def setUp(self):
-        w = self.w = SimWorld(delegate_fee=0, reward_asset=self.ASSET)
+        w = self.w = SimWorld(delegate_fee=0, reward_asset=self.ASSET, reclaim_grace=self.GRACE)
         w.advance_to(w.h + 3)
         k = w.keys
         self.alice, self.bob, self.carol = k.ph("alice"), k.ph("bob"), k.ph("carol")
@@ -95,7 +96,7 @@ class TestResync(unittest.TestCase):
         w.resolve(0)
         w.advance_to(w.h + HEIGHT_WINDOW + w.cfg.dispute_blocks)
         w.claim(r2, self.c1.id, "bob")
-        w.advance_to(self.c1.end + self.c1.claim_window + 1)
+        w.advance_to(w.state().reclaim_opens(self.c1.id, self.GRACE))
         w.reclaim(self.c1.id)
         got = self.assert_same()
         self.assertTrue({"dispute", "resolve", "reclaim", "post_root"} <= {a.leaf for a in got.actions})
@@ -107,7 +108,7 @@ class TestResync(unittest.TestCase):
         w.set_delegate("creator", hot.puzzle_hash)
         r1 = self.root(self.c1.end)
         w.claim(r1, self.c1.id, "alice")
-        w.advance_to(self.c1.end + self.c1.claim_window + 1)
+        w.advance_to(w.state().reclaim_opens(self.c1.id, self.GRACE))
         w.reclaim(self.c1.id, delegate=hot)
         got = self.assert_same()
         key = w.d.delegation_key(w.keys.ph("creator"), hot.puzzle_hash)
@@ -172,6 +173,14 @@ class TestResyncCat(TestResync):
     """The same histories with a CAT reward: the reserve is found from the first spend
     and carries its lineage, and the resynced driver keeps paying the CAT."""
 
+    ASSET = bytes([0xA5]) * 32
+
+
+class TestResyncV2(TestResync):
+    GRACE = 200
+
+
+class TestResyncV2Cat(TestResyncV2):
     ASSET = bytes([0xA5]) * 32
 
 

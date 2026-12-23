@@ -20,6 +20,13 @@ Which distributors it hosts:
   except a replay the node's own answers contradicted (ReadsDisagree): that one is read again
   after RETRY_FIRST seconds, then at doubling waits up to RETRY_MAX, and hosted once it passes.
 
+Puzzle revisions (owner, 2026-12-22: "a campaign once launched should just stay as set", and new
+launches use the latest). `pins_by_revision` holds a build pin for each revision this host runs; the
+highest one is `pin`, which launches new distributors and takes every new campaign. The distributors
+of the others stay hosted until their campaigns end (roots, claims, reclaims) and take no creates: a
+launched distributor's puzzles cannot change. `reclaim_grace` (FLPCR_RECLAIM_GRACE) adds revision 2;
+unset, everything is revision 1.
+
 Which takes creates (the race rule, flpcr.build_pin.canonical_order): per reward asset, the
 build-pinned distributor whose launcher confirmed first. Every hosted distributor gets roots,
 claims and reclaims; a create quoted on any but the canonical one is answered 409 with the
@@ -38,7 +45,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional, Tuple
 
 from chia_wallet_sdk import Clvm, Constants, SecretKey, standard_puzzle_hash
@@ -55,6 +62,7 @@ from .intake import CampaignIntake, RouterCoins
 from .launch import LaunchIntake
 from .lease import LEASE_SECONDS
 from .joint import JointClaims
+from .joint_roots import JointRoots
 from .sequencer import ClaimSequencer
 
 MAX_NEW_PER_PASS = 16  # discovered launchers tried per pass: hinting coins is free, booting is not
@@ -72,6 +80,7 @@ class Hosted:
     asset: bytes = bytes(32)
     launched_at: int = 0  # the launcher coin's confirmed height
     build_pinned: bool = False
+    older: bool = False  # this host's build of a revision before the pin's: hosted, takes no creates
     why_not: Optional[str] = None  # why it takes no creates by the build pin, if it does not
     watcher: object = None
 
@@ -106,14 +115,18 @@ class Fleet:
     prepay_every: Optional[int] = None  # blocks per root a create prepays (main: FLPCR_PREPAY_EVERY); None: `every`
     claim_root_fee: int = 0  # mojos each claim request pays the operator toward roots (FLPCR_CLAIM_ROOT_FEE)
     boot_workers: int = BOOT_WORKERS  # distributors adopted at once (FLPCR_BOOT_WORKERS); 1: one after another
+    reclaim_grace: Optional[int] = None  # launch revision 2 distributors with this grace (FLPCR_RECLAIM_GRACE)
     adoptions: object = None  # posted roots the owner named for adoption (flpcr.service.adopt; FLPCR_ADOPT_ROOTS)
 
     def __post_init__(self) -> None:
         self.hosted: Dict[bytes, Hosted] = {}
         self.rejected: Dict[bytes, str] = {}
+        self.failed: Dict[bytes, int] = {}  # hinted, and not read for an error of the node's or the coin's: how often
         self.retry_at: Dict[bytes, Tuple[float, float]] = {}  # refused, to be read again: (when, the wait before it)
         self.unread = 0  # discovery passes in a row that a read failed in; 0 once one is whole
         self.pin: Optional[BuildPin] = None
+        self.pins_by_revision: Dict[int, BuildPin] = {}  # `pin` is the highest one
+        self.joint_roots = JointRoots()  # the roots due together, in one bundle
         self.lock = threading.RLock()
         self.launches = LaunchIntake(self, self.lease_seconds)
         self.joint = JointClaims(self)  # one holder's rewards from several distributors in one bundle
@@ -187,8 +200,12 @@ class Fleet:
         try:
             if self.pin is None:
                 raise NotPinned("no build pin")
-            self.pin.check(service.s.resynced, pins=self.pins)
-            h.build_pinned = True
+            pin = self.pins_by_revision.get(d.cfg.revision, self.pin)
+            older = pin.revision < self.pin.revision
+            pin.check(service.s.resynced, pins=self._pins_of(d.cfg.revision))
+            h.build_pinned, h.older = not older, older
+            if older:
+                h.why_not = "an earlier puzzle revision: it takes no new campaigns"
         except NotPinned as e:
             h.why_not = str(e)
         h.intake = CampaignIntake(service, self.pools, self.rules, router_sk=self.router_sk,
@@ -199,6 +216,21 @@ class Fleet:
         if self.watcher_factory is not None:
             h.watcher = self.watcher_factory(launcher_id)
         return h
+
+    def _pins_of(self, revision: int) -> str:
+        return self.pins if revision == 1 else pins_fingerprint(revision=revision)
+
+    def _set_pin(self, pin: BuildPin) -> None:
+        """The build pins from the template or the primary: its own revision's, and one for each other
+        revision this host is set to run. A later revision adds its entry here; the rest stay as they are."""
+        pins = {pin.revision: pin}
+        if self.reclaim_grace is not None:
+            pins[1] = replace(pin, reclaim_grace=None, pins=self._pins_of(1))
+            pins[2] = replace(pin, reclaim_grace=self.reclaim_grace, pins=self._pins_of(2))
+        for p in pins.values():
+            p.config_for(bytes(32), bytes(32))  # Config refuses a grace under its floor
+        with self.lock:
+            self.pins_by_revision, self.pin = pins, pins[max(pins)]
 
     def _check_keys(self, pin: BuildPin, what: str) -> None:
         if self.router_sk is not None and pin.router_ph != self.router_ph:
@@ -219,16 +251,16 @@ class Fleet:
             if self.template.pins != self.pins:
                 raise ValueError("the template build pin names another compiled build")
             self._check_keys(self.template, "the template build pin")
-            with self.lock:
-                self.pin = self.template
+            self._set_pin(self.template)
         else:
             svc = self._service(self.primary)
             svc.boot()
             got = svc.s.resynced
-            pin = BuildPin.from_config(self.network, got.config, got.distributor.chain_state.engine_ph, self.pins)
+            pin = BuildPin.from_config(self.network, got.config, got.distributor.chain_state.engine_ph,
+                                       self._pins_of(got.config.revision))
             self._check_keys(pin, "the primary distributor")
+            self._set_pin(pin)
             with self.lock:
-                self.pin = pin
                 self.hosted[self.primary] = self._host(self.primary, svc)
         configured = [lid for lid in dict.fromkeys(self.configured) if lid not in self.hosted]
         for lid, error in self._adopt_all(configured, configured=True):
@@ -246,7 +278,7 @@ class Fleet:
         svc = self._service(launcher_id)
         svc.boot()
         h = self._host(launcher_id, svc)
-        if not h.build_pinned and not configured:
+        if not h.build_pinned and not h.older and not configured:
             raise NotPinned(h.why_not or "not the pinned build")
         with self.lock:
             self.hosted.setdefault(launcher_id, h)
@@ -296,27 +328,31 @@ class Fleet:
         launcher_hash = Constants.singleton_launcher_hash()
         self.unread += 1  # until this pass is whole, also when the next line raises
         hinted = [c for hint in self.pin.hints for c in self.chain.hinted(hint)]
-        todo: List[bytes] = []
+        # Anyone can hint a launcher for this host, so those that failed before wait behind the rest:
+        # a few that never read must not take every place in the pass (review 2026-12-22, M-2).
+        known: List[bytes] = []
         for coin in hinted:
             if coin.puzzle_hash != launcher_hash or coin.amount != 1:
                 continue
             lid = coin.coin_id()
-            if lid in self.hosted or lid in self.rejected or lid in todo:
+            if lid in self.hosted or lid in self.rejected or lid in known:
                 continue
-            if len(todo) >= MAX_NEW_PER_PASS:
-                break
-            todo.append(lid)
+            known.append(lid)
+        self.failed = {lid: self.failed[lid] for lid in known if lid in self.failed}
+        todo = sorted(known, key=lambda lid: self.failed.get(lid, 0))[:MAX_NEW_PER_PASS]
         added, whole = [], True
         for lid, error in self._adopt_all(todo):
             if error is None:
                 added.append(lid)
             elif isinstance(error, ResyncError):
-                if "never spent" not in str(error):  # an unspent eve may still be initialized: try again later
-                    self._refuse(lid, error, f"resync: {error}")
+                self._refuse(lid, error, f"resync: {error}")  # an unspent eve is read again, ever less often
             elif isinstance(error, NotPinned):
                 self._refuse(lid, error, str(error))
             else:  # a node error: tried again next pass (its traceback is printed by _adopt_all)
+                self.failed[lid] = self.failed.get(lid, 0) + 1
                 whole = False
+                continue
+            self.failed.pop(lid, None)
         if whole:
             self.unread = 0
         return added
@@ -365,7 +401,15 @@ class Fleet:
         return self.hosted.get(launcher_id)
 
     def for_asset(self, asset: bytes) -> Optional[Hosted]:
+        """The asset's canonical distributor; before the pinned revision has one, the newest older
+        revision's, whose reads, claims and reclaims go on (its creates are refused, `gate`)."""
         best = self.canonical(asset)
+        if best is None:
+            with self.lock:
+                older = [h for h in self.hosted.values() if h.older and h.asset == asset]
+            newest = max((h.service.d.cfg.revision for h in older), default=0)
+            best = next(iter(canonical_order((h.launcher_id, h.launched_at) for h in older
+                                             if h.service.d.cfg.revision == newest)), None)
         return self.hosted.get(best) if best else None
 
     # --- reads ----------------------------------------------------------------------------
@@ -379,6 +423,7 @@ class Fleet:
             rows.append({
                 "launcher_id": h.launcher_id.hex(), "reward_asset": h.asset.hex(), "launched_at": h.launched_at,
                 "build_pinned": h.build_pinned, "why_not": h.why_not,
+                "revision": st.resynced.config.revision if st else None,
                 "canonical": self.canonical(h.asset) == h.launcher_id,
                 "creates": self.gate(h.launcher_id) is None and self.router_sk is not None,
                 "api": f"/d/{h.launcher_id.hex()}", "booted": st is not None,
@@ -416,6 +461,11 @@ class Fleet:
                 traceback.print_exc()
         with self.lock:
             hosted = list(self.hosted.values())
+        together: Dict[bytes, dict] = {}
+        try:
+            together = self.joint_roots.post([h.service for h in hosted], log=log)
+        except Exception:  # noqa: BLE001 -- each posts alone below
+            traceback.print_exc()
         for h in hosted:
             key = h.launcher_id.hex()
             try:
@@ -424,11 +474,14 @@ class Fleet:
                     log(f"{key[:12]}…: resynced after another builder's spend")
                 elif svc.s.mismatch and int(time.time()) % 10 == 0:
                     svc.boot()
-                posted = svc.operator_step()
+                posted = together.get(h.launcher_id) or svc.operator_step()
                 if posted:
-                    log(f"{key[:12]}…: posted root {posted['root_id']} [{posted['start']}, {posted['end']}) fee {posted['fee']:,}")
+                    log(f"{key[:12]}…: posted root {posted['root_id']} [{posted['start']}, {posted['end']}) fee {posted['fee']:,}"
+                        + (f" ({posted['joint']} roots in one bundle)" if posted.get('joint') else ""))
                 try:  # the live view between roots; a failure here never stops roots or claims
                     svc.refresh_preview()
+                except NodeTrails:  # not read that far yet: the last view stands
+                    pass
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
                 paid = h.sequencer.run_batch()

@@ -416,6 +416,11 @@ def run_epoch(
     Returns a new state and the root; `state` is not modified. If nothing
     claimable changed in the window, returns `(state, None)`: nothing is to be
     posted, and the next run covers the longer window.
+
+    A revision 2 campaign that ended is an exception: its last root closes it, so a window that
+    reaches its end gives a root even if nothing in it was earned, listing it with whatever its
+    total is, 0 included. Later roots list it again. Without that root its creator would wait out
+    `reclaim_grace`. If no holder is paid anything, the root is 32 zero bytes: no proof ends there.
     """
     campaigns = [c for c in campaigns if c.distributor_id == state.distributor_id]
     if not campaigns:
@@ -433,7 +438,8 @@ def run_epoch(
             if x:
                 acc[ph] = acc.get(ph, Fraction(0)) + x
                 changed = True
-    if not changed:
+    closing = any(c.revision == 2 and start < c.end <= end for c in campaigns)
+    if not changed and not closing:
         return state, None
 
     # Only the campaigns passed in: a reclaimed campaign has left the
@@ -451,16 +457,18 @@ def run_epoch(
     for cid, _, amount in rows:
         totals[cid] += amount
     for c in campaigns:
+        if c.revision == 2 and c.end <= end:
+            totals.setdefault(c.id, 0)
         # The engine's own copy of the puzzle's ceiling check. Failing here is a
         # bug in the engine, never something to post.
         if totals.get(c.id, 0) > c.emittable(end):
             raise AssertionError(f"campaign {c.id.hex()} over the schedule")
 
-    if not rows:
+    if not rows and not closing:
         # Accrual so far is all sub-mojo; nothing claimable yet.
         return state, None
     leaves = [claim_leaf(state.distributor_id, cid, ph, amount) for cid, ph, amount in rows]
-    root, proofs = build_tree(leaves)
+    root, proofs = build_tree(leaves) if leaves else (bytes(32), {})
     claims = [Claim(cid, ph, amount, leaf, proofs[leaf]) for (cid, ph, amount), leaf in zip(rows, leaves)]
 
     root_id = state.root_id + 1

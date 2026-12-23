@@ -52,7 +52,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from chia_wallet_sdk import Clvm, Coin, SecretKey, SpendBundle, standard_puzzle_hash
+from chia_wallet_sdk import Clvm, Coin, SecretKey, Signature, SpendBundle, standard_puzzle_hash
 
 from ..chain.driver import HEIGHT_WINDOW, Distributor, Puzzles
 from ..chain.resync import Resynced, resync
@@ -116,7 +116,7 @@ def campaigns_from(got: Resynced, clvm: Clvm) -> Dict[bytes, Campaign]:
         c = Campaign(d.launcher_id, bytes.fromhex(rec["creator"]), d.cfg.reward_asset, rec["amount"], rec["start"],
                      rec["end"], Kind(rec["kind"]), bytes.fromhex(rec["target"]),
                      params=params_from_program(clvm, rec["params"]), nonce=rec["nonce"],
-                     fee_bps=d.cfg.fee_bps, claim_window=rec["claim_window"])
+                     fee_bps=d.cfg.fee_bps, claim_window=rec["claim_window"], revision=d.cfg.revision)
         if c.id.hex() != cid:
             raise ValueError(f"campaign {cid[:12]} does not rebuild to its id from the chain's fields")
         campaigns[c.id] = c
@@ -204,6 +204,18 @@ class OperatorKey:
         return standard_puzzle_hash(self.public_key)
 
 
+@dataclass(frozen=True)
+class RootPlan:
+    """A root that is due, and the singleton spend that posts it (CampaignService.plan_post)."""
+
+    engine: EngineState  # after the root
+    root: Root
+    manifest_hash: bytes
+    prepared: object  # driver.Prepared
+    coin_id: bytes  # the singleton coin it spends
+    op: OperatorKey
+
+
 @dataclass
 class ServiceState:
     resynced: Resynced
@@ -264,6 +276,8 @@ class CampaignService:
         self.lock = threading.RLock()
         self.s: Optional[ServiceState] = None
         self.signer = KeySigner.for_network([k.secret for k in self.operators.values()], network)
+        self._strays: tuple = (0.0, None)
+        self._strays_lock = threading.Lock()
         self.lease = SingletonLease()  # held by a create the intake has quoted (flpcr.service.lease)
         self._reclaims = None  # the creator's reclaim desk (flpcr.service.reclaim), made on first use
         self.manifests_dir = pathlib.Path(manifests_dir) if manifests_dir else None  # <hash>.json per posted root
@@ -285,8 +299,9 @@ class CampaignService:
         return self._reclaims
 
     @staticmethod
-    def reclaim_ready(st, h: int, campaign_id: bytes):
-        """The campaign, if the reclaim leaf would take it at height `h`; else ValueError naming why."""
+    def reclaim_ready(st, h: int, campaign_id: bytes, reclaim_grace: Optional[int] = None):
+        """The campaign, if the reclaim leaf would take it at height `h`; else ValueError naming why.
+        `reclaim_grace` is the distributor's (None: revision 1)."""
         camp = st.campaign(campaign_id)
         if camp is None:
             raise ValueError("no such campaign on this distributor (reclaimed already?)")
@@ -304,6 +319,12 @@ class CampaignService:
             if dict(pending.totals).get(campaign_id, 0) > before:
                 raise ValueError("the pending root owes this campaign's holders more; "
                                  f"reclaim once it activates at height {pending.activates_at:,}")
+        opens = st.reclaim_opens(campaign_id, reclaim_grace)
+        if h < opens:  # revision 2 only: the checks above are all of revision 1's
+            if any(r is not None and r.end >= camp.end for r in (st.active, st.pending)):
+                raise ValueError("holders have a full claim window from the last root that paid them more: "
+                                 f"open until height {opens:,}")
+            raise ValueError(f"the campaign's final root is not posted yet; without one, reclaim from height {opens:,}")
         return camp
 
     # --- boot -------------------------------------------------------------------------
@@ -355,6 +376,8 @@ class CampaignService:
                     covered = root_campaigns(got, rid, campaigns, reclaimed)
                     try:
                         engine, root = run_epoch(state.engine, covered, source_for(covered), posted["end"])
+                    except NodeTrails:  # the holders cannot be read yet: boot again, the root is not at fault
+                        raise
                     except Exception as e:  # noqa: BLE001
                         engine, root = None, None
                         why = f"the engine could not rebuild it ({type(e).__name__}: {e})"
@@ -444,7 +467,7 @@ class CampaignService:
 
     # --- the guardian ---------------------------------------------------------------------
 
-    LOCK_ACTIONS = ("veto", "resolve", "rotate", "cancel-rotation", "reclaim")
+    LOCK_ACTIONS = ("veto", "resolve", "rotate", "cancel-rotation", "reclaim", "sweep")
     # How long a hold lasts for an action with no deadline of its own (resolve, rotate, cancel,
     # reclaim): long enough for a 2-of-4 lock's owners to sign, short enough that claims are not
     # kept waiting for long if they never do.
@@ -456,7 +479,7 @@ class CampaignService:
 
     def lock_action(self, action: str, sender_ph: bytes, hold: bool = False, *, root_id: Optional[int] = None,
                     upheld: Optional[int] = None, engine_ph: Optional[bytes] = None,
-                    campaign_id: Optional[bytes] = None) -> dict:
+                    campaign_id: Optional[bytes] = None, coin: Optional[bytes] = None) -> dict:
         """The distributor's half of an action a 🔐 lock takes as its guardian or admin (owner,
         2026-11-25 veto; 2026-11-26 "build the resolve, rotate and reclaim lock proposals"): the
         keyless singleton spend that runs the leaf, built at the chain's height now on the
@@ -471,6 +494,9 @@ class CampaignService:
           cancel-rotation  admin     "x" + engine_ph                        the rotation still waiting
           reclaim          admin     "k" + tree_hash(["flpcr-reclaim-v1",   a campaign past its claim
                                              launcher, campaign_id])        window; paid to its creator
+          sweep            guardian  "t" + tree_hash(["flpcr-stray-sweep-v1",  revision 2: `coin`, a payment
+                                             launcher, coin, recipient])    stuck at the reserve address, to the
+                                     (mode 16: it names no coin id)         guardian or `campaign_id`'s creator
 
         The leaf refuses any other sender; these checks only say why before anyone signs.
 
@@ -551,13 +577,33 @@ class CampaignService:
                     why = "the admin is signing the cancel of this distributor's operator rotation"
                     out = {"engine_ph": engine_ph.hex(), "effective_at": rotation.effective_at,
                            "blocks_left": rotation.effective_at - h}
+            elif action == "sweep":
+                if sender_ph != guardian:
+                    raise ValueError("this address is not the distributor's guardian")
+                if d.cfg.revision < 2:
+                    raise ValueError("this distributor's puzzles cannot move a payment stuck at its reserve address")
+                if not isinstance(coin, (bytes, bytearray)) or len(coin) != 32:
+                    raise ValueError("coin is the stuck payment's 32-byte coin id")
+                from ..chain.strays import read_stray
+                stray = read_stray(self.chain.reader, d, bytes(coin))
+                ready = stray.created_height + d.cfg.reclaim_grace
+                if h < ready:
+                    raise ValueError(f"the payment can be swept from height {ready:,}; until then its sender's "
+                                     "wallet can be refunded")
+                call = d.sweep_stray(h, stray.spendable, stray.parent, bytes(campaign_id) if campaign_id else None)
+                message = call.messages[0].message
+                why = "the guardian is signing a sweep of a payment stuck at this distributor's reserve address"
+                out = {"coin": stray.coin.coin_id().hex(), "amount": stray.coin.amount,
+                       "asset": stray.asset_id.hex() if stray.asset_id else None,
+                       "paid_by": stray.parent.puzzle_hash.hex(), "refundable": stray.sender_key is not None,
+                       "recipient": (st.campaign(bytes(campaign_id)).creator if campaign_id else guardian).hex()}
             else:  # reclaim
                 if sender_ph != admin:
                     raise ValueError("this address is not the distributor's admin")
                 if not isinstance(campaign_id, (bytes, bytearray)) or len(campaign_id) != 32:
                     raise ValueError("campaign_id is 32 bytes")
                 campaign_id = bytes(campaign_id)
-                camp = self.reclaim_ready(st, h, campaign_id)
+                camp = self.reclaim_ready(st, h, campaign_id, self.d.cfg.reclaim_grace)
                 message = b"k" + sha256tree(["flpcr-reclaim-v1", d.launcher_id, campaign_id])
                 from ..chain.auth import ByAdmin
                 call = d.reclaim(h, campaign_id, ByAdmin())
@@ -579,10 +625,68 @@ class CampaignService:
                 "action": action, "launcher_id": d.launcher_id.hex(), "coin_id": coin_id.hex(), "height": h,
                 **out,
                 "sender_ph": sender_ph.hex(), "guardian_ph": sender_ph.hex(), "message": message.hex(),
-                "condition": [66, 23, "0x" + message.hex(), "0x" + coin_id.hex()],
+                "condition": ([66, 16, "0x" + message.hex()] if action == "sweep"
+                              else [66, 23, "0x" + message.hex(), "0x" + coin_id.hex()]),
                 "spends": bundle_json(spends, Signature.infinity())["coin_spends"], "cost": cost,
                 "held": hold,
             }
+
+    STRAYS_SECONDS = 120  # how long one listing answers for: it is a public read of many coins
+
+    def strays(self, fresh: bool = False) -> List[dict]:
+        """The payments stuck at this distributor's reserve address, and what can move each."""
+        with self._strays_lock:  # one listing at a time, whoever asks
+            at, rows = self._strays
+            if fresh or rows is None or time.monotonic() - at > self.STRAYS_SECONDS:
+                rows = self._read_strays()
+                self._strays = (time.monotonic(), rows)
+            return rows
+
+    def _read_strays(self) -> List[dict]:
+        from ..chain.strays import find_strays
+
+        d, h = self.d, self.chain.peak()
+        out = []
+        for s in find_strays(self.chain, d):
+            can = d.cfg.revision >= 2
+            out.append({"coin": s.coin.coin_id().hex(), "amount": s.coin.amount, "height": s.created_height,
+                        "asset": s.asset_id.hex() if s.asset_id else None,
+                        "refund_to": standard_puzzle_hash(s.sender_key).hex() if can and s.sender_key else None,
+                        "sweep_from": s.created_height + d.cfg.reclaim_grace if can else None,
+                        "sweepable": can and h >= s.created_height + d.cfg.reclaim_grace})
+        return out
+
+    def refund_stray(self, coin: bytes, wait: float = POST_WAIT_SECONDS, poll: float = 15) -> dict:
+        """Send a stuck payment back to the standard wallet that paid it, the network fee paid by the
+        operator. Asked for one coin at a time by whoever runs the host: an exchange's payout wallet
+        rarely credits a deposit to the customer it came from, so nothing here is automatic."""
+        from ..chain.strays import read_stray
+
+        if self.operator is None:
+            raise ValueError("this host holds no operator key to pay the network fee")
+        with self.write_lock:
+            if self.lease.busy():
+                raise ValueError("a campaign create or a lock holds this distributor; retry shortly")
+            self.follow()
+            d = self.d
+            if d.cfg.revision < 2:
+                raise ValueError("this distributor's puzzles cannot move a payment stuck at its reserve address")
+            stray = read_stray(self.chain.reader, d, coin)
+            if stray.sender_key is None:
+                raise ValueError("a standard wallet did not pay it, so it cannot be refunded; the guardian can sweep it "
+                                 f"from height {stray.created_height + d.cfg.reclaim_grace:,}")
+            prepared = d.prepare([d.refund_stray(self.chain.spend_height(), stray.spendable, stray.parent, stray.sender_key)])
+            own, fee = self._sized_spends([(prepared, d.coin.coin_id())])
+            spends, signature = list(prepared.spends) + own, self.signer.sign(own)
+            successor = d.successor_coin(prepared).coin_id()
+            self.chain.push(spends, signature)
+            at = self._wait_pushed(spends, signature, successor, wait, poll)
+            to = standard_puzzle_hash(stray.sender_key).hex()
+            with self.lock:
+                d.apply(prepared)
+                self.s.log.append({"step": "refund_stray", "coin": coin.hex(), "amount": stray.coin.amount, "to": to,
+                                   "fee": fee, "time": int(time.time())})
+            return {"coin": coin.hex(), "amount": stray.coin.amount, "refunded_to": to, "fee": fee, "height": at}
 
     def release_guardian(self) -> None:
         self.lease.release_guardian()
@@ -616,13 +720,23 @@ class CampaignService:
             camps = []
             for c in st.campaigns:
                 full = self.s.campaigns.get(c.id)
+                opens = shown = c.end + c.claim_window
+                if d.cfg.revision == 2:  # later roots move it; None while a dispute is open
+                    opens = st.reclaim_opens(c.id, d.cfg.reclaim_grace)
+                    final = any(r is not None and r.end >= c.end for r in (st.active, st.pending))
+                    # Before the final root is posted, the date is the earliest it can be; once that
+                    # has passed without one, it is when the fallback opens.
+                    shown = opens if final or h >= shown else shown
                 camps.append({
                     "id": c.id.hex(), "creator": c.creator.hex(), "budget": c.budget, "claimed": c.claimed,
                     "start": c.start, "end": c.end, "claim_window": c.claim_window,
                     "kind": full.kind.name if full else None, "target": full.target.hex() if full else None,
                     "excluded": [x.hex() for x in d.excluded.get(c.id, [])],
+                    **({"collection": {"did": full.params.collection[0].hex(), "id": full.params.collection[1]}}
+                       if full and full.params.collection else {}),
                     "phase": ("scheduled" if h < c.start else "running" if h < c.end
-                              else "claim window" if h < c.end + c.claim_window else "reclaimable"),
+                              else "claim window" if opens is None or h < opens else "reclaimable"),
+                    **({"reclaim_from": shown, "final_root": final} if d.cfg.revision == 2 else {}),
                 })
             def root(r):
                 if r is None:
@@ -634,6 +748,9 @@ class CampaignService:
             return {
                 "network": self.network, "launcher_id": self.launcher_id.hex(), "peak": h,
                 "coin": d.coin.coin_id().hex(), "reserve": d.reserve_coin.amount,
+                "reserve_warning": "Not a payment address: money sent to reserve_puzzle_hash funds no campaign. " + (
+                    "It can be refunded to a standard wallet, or moved by the guardian after "
+                    f"{d.cfg.reclaim_grace:,} blocks." if d.cfg.revision >= 2 else "It is lost for good."),
                 # Where the reserve sits (its inner puzzle hash: the address a holder list shows), so
                 # the Forge's top-holder lists can name it (owner, 2026-11-29).
                 "reserve_puzzle_hash": d.reserve_ph.hex(),
@@ -891,7 +1008,7 @@ class CampaignService:
             length = row["end"] - row["start"]
             h = st["peak"]
             out = {**row, "length": length, "daily_emission": row["budget"] * BLOCKS_PER_DAY // length,
-                   "reclaim_from": row["end"] + row["claim_window"],
+                   "reclaim_from": row.get("reclaim_from", row["end"] + row["claim_window"]),
                    "emittable": row["budget"] * (min(max(h, row["start"]), row["end"]) - row["start"]) // length}
             if full is not None:
                 out.update({"amount": full.amount, "fee": full.fee, "nonce": full.nonce,
@@ -971,58 +1088,99 @@ class CampaignService:
         if not self.operators:
             return None
         with self.write_lock:
-            if self.lease.busy():  # a quoted create holds the singleton's next generation
-                return None
             try:
-                self.follow()  # someone else may have spent it: a dispute, a veto, a rotation
-                h = self.chain.root_height()
+                plan = self.plan_post()
             except NodeTrails as e:  # a root built on it would expire before it lands: next pass
                 print(f"{self.launcher_id.hex()[:12]}…: root not posted: {e}", flush=True)
                 return None
-            end = self.due(h)
-            if end is None:
+            if plan is None:
                 return None
-            d = self.d
-            op = self.operators.get(d.engine_at(h))
-            if op is None:
-                raise RuntimeError("the service's operator key is not this distributor's engine")
-            live = [self.s.campaigns[c.id] for c in d.chain_state.campaigns if c.id in self.s.campaigns]
-            engine, root = run_epoch(self.s.engine, live, self.source_for(live), end)
-            if root is None or root.root is None:
-                return None
-            totals = sorted(root.totals.items())
-            mh = manifest_hash(root)
-            if self.manifests_dir is not None:  # published before the push: the root names it
-                publish_manifest(self.manifests_dir, root)
-            prepared = d.prepare([d.post_root(h, root.root_id, root.start, root.end, root.root, totals,
-                                              manifest_hash=mh)])
-            own = self._message_spends(prepared, d.coin.coin_id(), op=op)
-            spends = list(prepared.spends) + own
-            fee = max(MIN_FEE, FEE_PER_COST * d.spend_cost(spends))
-            if fee > MIN_FEE:  # rebuild the operator's spend with the fee the bundle's cost needs
-                own = self._message_spends(prepared, d.coin.coin_id(), fee, op=op)
-                spends = list(prepared.spends) + own
-            successor = d.successor_coin(prepared)
-            signature = self.signer.sign(own)
+            spends, signature, fee = self.fund_posts([plan])
             self.chain.push(spends, signature)
             # `write_lock` only: reads go on meanwhile. Kept in the mempool, and given up early when
             # it cannot land, so a stuck post does not hold the claims back for the whole wait.
-            self._wait_pushed(spends, signature, successor.coin_id(), wait, poll)
-            self.root_requested = False  # this root answers every request made before it
-            entry = {"step": "post_root", "root_id": root.root_id, "start": root.start, "end": root.end,
-                     "time": int(time.time()), "fee": fee, "manifest_hash": mh.hex()}
-            with self.lock:
-                d.apply(prepared)
-                self.s.engine = engine
-                self.s.roots[root.root_id] = root
-                self.s.engines[root.root_id] = engine
-                self.s.posted[root.root_id] = (root.root.hex(), mh.hex())
-                self.s.published[mh.hex()] = root.root_id
-                self.s.log.append(entry)
-            return entry
+            self._wait_pushed(spends, signature, self.d.successor_coin(plan.prepared).coin_id(), wait, poll)
+            return self.record_post(plan, fee)
 
-    def _message_spends(self, prepared, coin_id: bytes, fee: int = MIN_FEE, op: Optional[OperatorKey] = None) -> list:
+    def post_height(self) -> Optional[int]:
+        """The end height of the root due now, by the state held (no follow); None if none is, or the
+        node cannot say."""
+        try:
+            return self.due(self.chain.root_height())
+        except NodeTrails:
+            return None
+
+    def plan_post(self) -> Optional["RootPlan"]:
+        """The root due now and the spend that posts it, or None. Call it with `write_lock` held;
+        nothing changes until `record_post`. Raises NodeTrails when the node is behind."""
+        if self.lease.busy():  # a quoted create holds the singleton's next generation
+            return None
+        self.follow()  # someone else may have spent it: a dispute, a veto, a rotation
+        h = self.chain.root_height()
+        end = self.due(h)
+        if end is None:
+            return None
+        d = self.d
+        op = self.operators.get(d.engine_at(h))
+        if op is None:
+            raise RuntimeError("the service's operator key is not this distributor's engine")
+        live = [self.s.campaigns[c.id] for c in d.chain_state.campaigns if c.id in self.s.campaigns]
+        engine, root = run_epoch(self.s.engine, live, self.source_for(live), end)
+        if root is None or root.root is None:
+            return None
+        if self.manifests_dir is not None:  # published before the push: the root names it
+            publish_manifest(self.manifests_dir, root)
+        mh = manifest_hash(root)
+        prepared = d.prepare([d.post_root(h, root.root_id, root.start, root.end, root.root, sorted(root.totals.items()),
+                                          manifest_hash=mh)])
+        return RootPlan(engine, root, mh, prepared, d.coin.coin_id(), op)
+
+    def fund_posts(self, plans: Sequence["RootPlan"]) -> Tuple[list, Signature, int]:
+        """(spends, signature, fee) of one bundle posting `plans`, which share an operator key. One
+        operator coin sends every message and pays FEE_PER_COST for what the bundle costs. No floor
+        applies: a post is about 0.001 XCH at that rate, twice what a full mempool asks."""
+        op = plans[0].op
+        prepared = [s for p in plans for s in p.prepared.spends]
+        own, fee = self._sized_spends([(p.prepared, p.coin_id) for p in plans], op)
+        return prepared + own, self.signer.sign(own), fee
+
+    def record_post(self, plan: "RootPlan", fee: int, joint: int = 1) -> dict:
+        """The planned root confirmed: advance the driver and the engine, and log it."""
+        root, mh = plan.root, plan.manifest_hash.hex()
+        self.root_requested = False  # this root answers every request made before it
+        entry = {"step": "post_root", "root_id": root.root_id, "start": root.start, "end": root.end,
+                 "time": int(time.time()), "fee": fee, "manifest_hash": mh, **({"joint": joint} if joint > 1 else {})}
+        with self.lock:
+            self.d.apply(plan.prepared)
+            self.s.engine = plan.engine
+            self.s.roots[root.root_id] = root
+            self.s.engines[root.root_id] = plan.engine
+            self.s.posted[root.root_id] = (root.root.hex(), mh)
+            self.s.published[mh] = root.root_id
+            self.s.log.append(entry)
+        return entry
+
+    def _sized_spends(self, parts: Sequence[tuple], op: Optional[OperatorKey] = None) -> Tuple[list, int]:
+        """(`_operator_spends`, the fee): FEE_PER_COST for all the bundle costs, the operator's own spend
+        included, and never less than the leaves reserve. Its coin is chosen by the fee and the fee
+        by its spend, so both are settled together; any coin that covers the real fee will do."""
+        leaves = [s for prepared, _ in parts for s in prepared.spends]
+        fee = max(1, sum(prepared.fee for prepared, _ in parts))
+        for _ in range(4):
+            own = self._operator_spends(parts, fee, op)
+            need = FEE_PER_COST * self.d.spend_cost(leaves + own)
+            if need <= fee:
+                break
+            fee = need
+        else:
+            own = self._operator_spends(parts, fee, op)
+        return own, fee
+
+    def _operator_spends(self, parts: Sequence[tuple], fee: int, op: Optional[OperatorKey] = None) -> list:
         """The operator's coin spend carrying every message the leaves need from it, and the fee.
+        `parts`: (prepared, the singleton coin it spends), one for each distributor in the bundle.
+        `fee` is the whole bundle's. A leaf that reserves some of it (delegate_fee) asserts that part
+        itself, and consensus adds every RESERVE_FEE up, so the coin leaves all of it but asserts the rest.
 
         After a rotation the new engine's address starts empty while creators' prepaid post fees
         sit at the old one. With no coin of its own, a coin of another held operator key moves
@@ -1047,11 +1205,15 @@ class CampaignService:
                                      clvm.delegated_spend([to_program(clvm, [51, op, src.amount, [op]])]))
             coin = Coin(src.coin_id(), op, src.amount)
         conds = []
-        for m in prepared.messages:
-            if m.sender != op:
-                raise RuntimeError("a leaf asks for a message the operator cannot send")
-            conds.append([66, m.mode, m.message] + ([] if m.mode == 16 else [coin_id]))
-        conds += [[51, op, coin.amount - fee, [op]], [52, fee]]
+        for prepared, coin_id in parts:
+            for m in prepared.messages:
+                if m.sender != op:
+                    raise RuntimeError("a leaf asks for a message the operator cannot send")
+                conds.append([66, m.mode, m.message] + ([] if m.mode == 16 else [coin_id]))
+        conds.append([51, op, coin.amount - fee, [op]])
+        reserved = fee - sum(prepared.fee for prepared, _ in parts)
+        if reserved > 0:
+            conds.append([52, reserved])
         clvm.spend_standard_coin(coin, key.public_key, clvm.delegated_spend([to_program(clvm, c) for c in conds]))
         return list(clvm.coin_spends())
 

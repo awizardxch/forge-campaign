@@ -77,12 +77,13 @@ class SimWorld:
                  max_campaign_length: int = 365 * 4608, fee_bps: int = 300, max_campaigns: int = 32,
                  reward_asset: bytes = bytes(32), rotate_delay: int = 24, delegate_fee: int = 0,
                  init: bool = True, raw_config: Optional[dict] = None, raw_bond: Optional[dict] = None,
-                 engine_ph: Optional[bytes] = None, finalizer: Optional[str] = None):
+                 engine_ph: Optional[bytes] = None, finalizer: Optional[str] = None,
+                 reclaim_grace: Optional[int] = None):
         """`reward_asset` bytes(32) pays rewards in XCH; anything else is a CAT
         asset id, minted here with a fabricated lineage (test setup only).
         `delegate_fee` defaults to 0 here so most tests need no fee coin; the
         fee's own tests set it. `raw_config` overwrites Config fields after
-        its own validation, so a probe can hand the init leaf a Config the
+        its own validation (`reclaim_grace` makes a revision 2 distributor), so a probe can hand the init leaf a Config the
         Python side would refuse; `init=False` leaves the distributor
         uninitialized."""
         self.clvm = Clvm()
@@ -97,7 +98,7 @@ class SimWorld:
             self.launcher_id, reward_asset, k.ph("dev"), k.ph("admin"), k.ph("guardian"), k.ph("router"),
             fee_bps=fee_bps, dispute_blocks=dispute_blocks, rotate_delay=rotate_delay, delegate_fee=delegate_fee,
             min_campaign_length=min_campaign_length, max_campaign_length=max_campaign_length,
-            max_campaigns=max_campaigns,
+            max_campaigns=max_campaigns, reclaim_grace=reclaim_grace,
         )
         for name, value in (raw_config or {}).items():
             object.__setattr__(self.cfg, name, value)
@@ -109,11 +110,11 @@ class SimWorld:
             for name, value in raw_bond.items():
                 setattr(self.d, {"bond_puzzle_hash": "bond_ph", "bond_launcher_hash": "bond_launcher_hash"}[name], value)
             config_program = to_program(self.clvm, self.d.config_value())
-            from flpcr.leaves import LEAVES
+            from flpcr.leaves import leaves_of
             from flpcr.merkle import build_tree
-            self.d.leaves = {n: self.puzzles.mods[n].curry([config_program]) for n in LEAVES}
+            self.d.leaves = {n: self.puzzles.leaf(n, self.cfg.revision).curry([config_program]) for n in leaves_of(self.cfg.revision)}
             self.d.leaf_hashes = {n: prog.tree_hash() for n, prog in self.d.leaves.items()}
-            self.d.merkle_root, self.d.leaf_proofs = build_tree([self.d.leaf_hashes[n] for n in LEAVES])
+            self.d.merkle_root, self.d.leaf_proofs = build_tree(list(self.d.leaf_hashes.values()))
             self.d.state = to_program(self.clvm, self.d.chain_state.to_value())
         seed = self.mint_cat("deployer", 1) if self.d.is_cat else None
         self.sim.spend_coins(
@@ -259,7 +260,7 @@ class SimWorld:
 
     def campaign(self, creator: str, amount: int, start: int, end: int, kind, target: bytes, **kw) -> Campaign:
         return Campaign(self.launcher_id, self.keys.ph(creator), self.cfg.reward_asset, amount, start, end, kind,
-                        target, fee_bps=self.cfg.fee_bps, **kw)
+                        target, fee_bps=self.cfg.fee_bps, revision=self.cfg.revision, **kw)
 
     def create(self, campaign: Campaign, creator: str, router: str = "router", deposit: Optional[int] = None,
                consent: Optional[str] = None):

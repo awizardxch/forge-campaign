@@ -332,6 +332,89 @@ puzzle cannot enforce that condition on the disputer's coin; our tools add it.
 While a dispute is open, `post_root` is refused for want of a nil `pending` and `veto` is refused
 outright; claims against the previous active root continue. Only one dispute at a time.
 
+## Revision 2 (2026-12-22)
+
+`contracts/puzzles/flpcr_v2/` holds a second revision of the ten leaves plus two new ones (`refund_stray`,
+`sweep_stray`), compiled to `contracts/compiled_v2/`
+and pinned under `leaves_v2` in `pins.json`. Everything above describes revision 1, which launched distributors run
+for good. The finalizer, the slots, the bond launcher and the upstream puzzles are shared. A distributor is revision
+2 when its Config has the field `reclaim_grace`.
+
+It makes three changes: a full claim window after a late final root, a way out for payments stuck at the reserve
+address, and smaller leaves.
+
+### A full claim window after a late final root
+
+Revision 1 counts the claim window from the campaign's `end`. If the final root becomes
+claimable after `end + claim_window`, the spend that activates it can also reclaim the campaign, and holders lose
+what only that root made payable (`tests/test_late_final_root.py`, `TestTheAttackOnRevision1`).
+
+A root *covers* a campaign when `root.end >= campaign.end`. What changes:
+
+- **Config** gains `reclaim_grace`, last. `init` asserts `reclaim_grace >= 4 * (dispute_blocks + 32)`,
+  `min_campaign_length > 0` and `dispute_blocks > 0`.
+- **Campaign** gains `owed_since`, last; `create` writes 0. The id prefix is `"flpcr-campaign-v2"`.
+- **The prologue**, when it makes the pending root active, sets `owed_since = root.activates_at` for each campaign
+  whose total that root raises, or that it is the first to cover.
+- **`post_root`** must list every live campaign with `campaign.end <= end`, with a total of 0 if nobody earned. Once
+  the active root covers a campaign, later roots repeat its total unchanged. At `h >= campaign.end + claim_window`
+  a root must reach the campaign's end, so an operator cannot hold the creator's leftovers by raising the total a
+  mojo at a time and never covering it.
+- **`dispute`** curries the bond launcher with `sha256tree((root_id . root))` where revision 1 has `root`: two roots
+  can have the same tree here, and a launcher funded for one must not dispute the other. `bond_launcher` itself is
+  shared.
+- **`reclaim`** needs all of these:
+  1. no dispute is open;
+  2. no pending root raises the campaign's total, or is the first to cover it;
+  3. `h >= end + claim_window`;
+  4. `h >= owed_since + claim_window`;
+  5. the active root covers the campaign, or `h >= end + claim_window + reclaim_grace`.
+
+Condition 3 follows from the others (a covering root activates after `end`, and the grace is positive). It is kept
+as a second layer, with its argument in `scripts/mutation-arguments.json`.
+
+### Payments stuck at the reserve address (Forge issue 740)
+
+A coin someone pays straight to the reserve address is never messaged by the finalizer. Revision 1 can never move it.
+Neither new leaf changes State, and both work for XCH and any CAT without a hidden puzzle, whatever the distributor
+pays in. `stray.rue` derives the reserve address from `distributor_id`, so no launch can misconfigure it.
+
+#### `refund_stray` `[h, asset, grandparent, sender_key, parent_amount, amount]`
+
+Anyone may run it. It releases the stray to the standard wallet of `sender_key`, one block or more after it was paid,
+and reserves `delegate_fee`. The parent coin's inner puzzle must be exactly that key's standard puzzle, which the
+stray's coin id proves. An offer's settlement coin, a singleton or any other puzzle therefore cannot be refunded: a
+refund to the first could be taken by anyone, and one to the second would be lost.
+
+#### `sweep_stray` `[h, asset, grandparent, parent_full_ph, parent_amount, amount, campaign_id]`
+
+Once the stray is `reclaim_grace` blocks old (30 days), the guardian sends it to itself (`campaign_id` nil) or to a
+live campaign's creator. The guardian's message is `"t" + tree_hash(["flpcr-stray-sweep-v1", distributor_id, stray_id,
+recipient])` in mode 16: it names no singleton coin, so an M-of-N approval does not go stale. The admin cannot sweep.
+
+#### Why neither can take the reserve
+
+- The current reserve is spent in the same bundle with the finalizer's message. It runs one delegated puzzle, so a
+  second message to it is never received, and consensus refuses the bundle.
+- The reserve this spend creates could be spent in the same bundle. `sweep_stray` refuses a parent at the reserve
+  address and `refund_stray` a parent that is not a standard wallet, and the age condition refuses a coin created in
+  the same block. Each is enough alone (`tests/test_strays.py`, `TestReserveIsSafe`, which also shows the theft with
+  both removed).
+
+### Smaller leaves
+
+Eight helper functions are `inline`, which rue compiles to fewer bytes. No rule changes. The ten leaves shared with
+revision 1 are 4 to 11% smaller than without it, and a spend costs 1 to 4% less.
+
+### Every leaf
+
+The other leaves keep their rules, but every leaf's hash differs, because they share the Config, the State and the
+prologue. An independent review is in `reviews/2026-12-22/REVIEW.md`. `ChainState.reclaim_opens` gives the first height the leaf accepts, and the random scenarios in
+`tests/test_differential.py` hold it to the puzzle.
+
+With 32 campaigns, a spend that activates a root and posts the next costs about 175 million (162 million in revision
+1), and one that activates a root and reclaims 179 million (168), of a block's 11 billion.
+
 ## Driver conventions (`flpcr/chain/driver.py`)
 
 - **Flow:**

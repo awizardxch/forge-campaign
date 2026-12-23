@@ -33,7 +33,7 @@ class TestMainStarts(unittest.TestCase):
             raise Served()
 
         with mock.patch.dict("os.environ", {**base, **env}, clear=True), \
-                mock.patch.object(service_main, "live_source_factory", lambda *a: (lambda cs: None)), \
+                mock.patch.object(service_main, "live_source_factory", lambda *a, **k: (lambda cs: None)), \
                 mock.patch.object(service_main, "serve", serve):
             try:
                 code = service_main.main()

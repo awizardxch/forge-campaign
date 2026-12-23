@@ -30,6 +30,7 @@ from flpcr import EngineState, FixtureSource, HolderEvent, Kind, run_epoch
 
 POOL, LP = b"\xb0" * 32, b"\x1b" * 32
 WINDOW = 160  # the testnet floor: 4 * (dispute_blocks + HEIGHT_WINDOW)
+GRACE = 200  # revision 2's reclaim_grace here (its floor is WINDOW)
 LEAD = 32  # a campaign starts at least HEIGHT_WINDOW blocks after its create's `h`
 CAT_ASSET = b"\xa5" * 32  # a reward CAT; every test class also runs with it below
 
@@ -68,6 +69,7 @@ def lifecycle_src(*holders):
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
 class ChainTest(unittest.TestCase):
     ASSET = bytes(32)  # XCH
+    GRACE = None  # reclaim_grace: None runs revision 1's puzzles, the V2 twins below revision 2's
 
     def setUp(self):
         self.w = self.world()
@@ -79,11 +81,15 @@ class ChainTest(unittest.TestCase):
         self.src = lifecycle_src((self.alice, 3), (self.bob, 1))
 
     def world(self, **kw):
-        return SimWorld(reward_asset=self.ASSET, **kw)
+        return SimWorld(reward_asset=self.ASSET, **{"reclaim_grace": self.GRACE, **kw})
 
     def engine(self, campaign=None):
         c = campaign or self.camp
         return EngineState(self.w.launcher_id, height=c.start)
+
+    def opens(self, campaign=None):
+        """The first height the reclaim leaf takes the campaign at, given the roots posted so far."""
+        return self.w.state().reclaim_opens((campaign or self.camp).id, self.GRACE)
 
     def created(self):
         self.w.create(self.camp, "creator")
@@ -122,9 +128,9 @@ class TestLifecycle(ChainTest):
         self.active(r2)
         self.assertEqual(w.claim(r2, c.id, "alice"), 363_750)
 
-        if w.h < c.end + WINDOW:
+        if w.h < self.opens():
             refused(self, w.reclaim, c.id, expect=CLVM_RAISE)  # window still open
-        w.advance_to(c.end + WINDOW)
+        w.advance_to(self.opens())
         self.assertEqual(w.reclaim(c.id), 242_500)  # Bob never claimed
         refused(self, w.claim, r2, c.id, "bob", expect=CLVM_RAISE)  # reclaimed: nothing left to claim from
         self.assertEqual(w.state().reserve, 0)
@@ -353,7 +359,7 @@ class TestHeightPin(ChainTest):
         self.created()
         _, r = self.root_at(self.engine(), c.end)
         self.active(r)
-        call = w.d.reclaim(c.end + c.claim_window, c.id, ByMessage())
+        call = w.d.reclaim(self.opens(), c.id, ByMessage())
         refused(self, w.push, [call], expect="AssertHeightAbsoluteFailed")
 
 
@@ -934,7 +940,7 @@ class TestDelegateFee(ChainTest):
     fee, so spamming the singleton through `delegate` costs every block."""
 
     def world(self, **kw):
-        return SimWorld(reward_asset=self.ASSET, delegate_fee=1_000_000, **kw)
+        return super().world(delegate_fee=1_000_000, **kw)
 
     def test_fee_is_required(self):
         w = self.w
@@ -1216,7 +1222,7 @@ class TestOnlyTheCreatorReclaims(ChainTest):
         self.created()
         _, r = self.root_at(self.engine(), self.camp.end)
         self.active(r)
-        w.advance_to(self.camp.end + WINDOW)
+        w.advance_to(self.opens())
 
     def test_stranger_cannot_reclaim(self):
         refused(self, self.w.reclaim, self.camp.id, sender="stranger", expect="MessageNotSentOrReceived")
@@ -1260,7 +1266,7 @@ class TestAdminWaitsForTheWindow(ChainTest):
         _, r = self.root_at(self.engine(), self.camp.end)
         self.active(r)
         refused(self, w.reclaim, self.camp.id, admin=True, expect=CLVM_RAISE)
-        w.advance_to(self.camp.end + WINDOW)
+        w.advance_to(self.opens())
         w.reclaim(self.camp.id, admin=True)
         w.create(w.campaign("creator", 1000, w.h + LEAD, w.h + LEAD + 16, Kind.LP_HOLD, POOL, claim_window=WINDOW),
                  "creator")
@@ -1512,7 +1518,7 @@ class TestDisputes(ChainTest):
         path: the leaf, not the Python side, must refuse it."""
         for field_name, value in (("bond_puzzle_hash", b"\x01" * 31), ("bond_launcher_hash", b"\x01" * 33)):
             with self.assertRaises(ValueError) as ctx:
-                SimWorld(reward_asset=self.ASSET, raw_bond={field_name: value})
+                self.world(raw_bond={field_name: value})
             self.assertIn(CLVM_RAISE, str(ctx.exception), field_name)
 
     def test_cannot_dispute_an_active_root(self):
@@ -1652,18 +1658,19 @@ class TestReclaimWaitsForTheFinalRoot(ChainTest):
     def setUp(self):
         super().setUp()
         self.created()
-        self.opens = self.camp.end + WINDOW
+        self.window_end = self.camp.end + WINDOW
 
     def test_a_pending_final_root_blocks_reclaim(self):
         w, c = self.w, self.camp
         _, r = self.root_at(self.engine(), c.end)
-        w.advance_to(self.opens - 1)
+        w.advance_to(self.window_end - 1)
         w.post(r)  # the final root lands just before reclaiming opens
-        w.advance_to(self.opens)
+        w.advance_to(self.window_end)
         refused(self, w.reclaim, c.id, expect=CLVM_RAISE)
         refused(self, w.reclaim, c.id, admin=True, expect=CLVM_RAISE)
         w.advance_to(w.state().pending.activates_at)
         self.assertEqual(w.claim(r, c.id, "alice"), 727_500)
+        w.advance_to(self.opens())  # revision 2: a claim window after the root activated
         self.assertEqual(w.reclaim(c.id), 242_500)  # only Bob's unclaimed share
 
     def test_the_creator_cannot_freeze_its_final_root_and_reclaim(self):
@@ -1672,12 +1679,13 @@ class TestReclaimWaitsForTheFinalRoot(ChainTest):
         w.post(r)
         w.advance_to(w.state().pending.activates_at - 1)
         w.dispute(r.root_id, disputer="creator")
-        w.advance_to(self.opens)
+        w.advance_to(self.window_end)
         refused(self, w.reclaim, c.id, expect=CLVM_RAISE)
         w.resolve(0)  # rejected: the bond is forfeited, the window restarts
         refused(self, w.reclaim, c.id, expect=CLVM_RAISE)  # still pending
         self.settle()
         self.assertEqual(w.claim(r, c.id, "alice"), 727_500)
+        w.advance_to(self.opens())
         self.assertEqual(w.reclaim(c.id), 242_500)
 
     def _second_root(self):
@@ -1686,9 +1694,10 @@ class TestReclaimWaitsForTheFinalRoot(ChainTest):
         w, c = self.w, self.camp
         _, r1 = self.root_at(self.engine(), c.end)
         self.active(r1)
-        w.advance_to(self.opens - 1)
+        opens = self.opens()
+        w.advance_to(opens - 1)
         w.post(r1, root_id=r1.root_id + 1, start=r1.end, end=r1.end + 10)
-        w.advance_to(self.opens)
+        w.advance_to(opens)
         return r1.root_id + 1
 
     def test_an_open_dispute_blocks_reclaim(self):
@@ -1707,11 +1716,14 @@ class TestReclaimWaitsForTheFinalRoot(ChainTest):
         self.assertIsNotNone(w.state().pending)
         self.assertEqual(w.reclaim(c.id), 970_000)
 
-# --- the CAT twins: every class above, paying rewards in a CAT -----------------------------
+# --- the twins: every class above, paying rewards in a CAT, and both again on revision 2 ----
 
 for _name, _cls in list(globals().items()):
     if isinstance(_cls, type) and issubclass(_cls, ChainTest) and _cls is not ChainTest:
         globals()[_name + "Cat"] = type(_name + "Cat", (_cls,), {"ASSET": CAT_ASSET, "__module__": __name__})
+        globals()[_name + "V2"] = type(_name + "V2", (_cls,), {"GRACE": GRACE, "__module__": __name__})
+        globals()[_name + "V2Cat"] = type(_name + "V2Cat", (_cls,),
+                                          {"ASSET": CAT_ASSET, "GRACE": GRACE, "__module__": __name__})
 del _name, _cls
 
 

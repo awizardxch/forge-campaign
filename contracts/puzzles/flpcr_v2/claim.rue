@@ -1,0 +1,139 @@
+// claim.rue: pays a holder `cumulative - claimed` for one campaign, against
+// the active root. Only the holder, or a delegate the holder granted, can
+// claim, and no authorization names a generation (shared.rue authorize_claim),
+// so claims from many wallets share whichever spend a sequencer builds:
+//   AUTH_SIGNATURE: the holder's synthetic key signs the leaf (AGG_SIG_UNSAFE);
+//     a wallet signs for all its addresses at once, none of which needs a coin;
+//   AUTH_MESSAGE: a coin at the holder's puzzle hash sends "k" + leaf, mode 16
+//     (a vault, a multisig or any other puzzle); or
+//   AUTH_DELEGATE: auth_data is (delegate, uses, left, right, auth, data).
+//     The holder's active delegation slot for that delegate is spent and
+//     recreated with uses + 1 (proving the grant exists), and the delegate
+//     authorizes the leaf by either of the above. One hop only.
+// The burn address never claims, nor does any address the creator excluded:
+// `excluded` is the campaign's list, checked against the hash the campaign
+// stored at creation.
+// The payment always goes to the leaf's puzzle hash. There is no deadline: a
+// claim works until the campaign has been reclaimed.
+//
+// `claimed` lives in a claim slot. The first claim for a key inserts a slot
+// between its neighbours (whose values name each other, so adjacency is
+// structural); a later claim spends and recreates the key's own slot.
+
+import shared::*;
+import super::upstream::singleton::merkle_utils::*;
+
+struct OwnSlot {
+    claimed: Int,
+    left: Bytes32,
+    ...right: Bytes32,
+}
+
+struct Neighbours {
+    left_key: Bytes32,
+    left_claimed: Int,
+    left_left: Bytes32,
+    right_key: Bytes32,
+    right_claimed: Int,
+    right_right: Bytes32,
+}
+
+fn main(
+    CONFIG: Config,
+    truth: Truth,
+    h: Int,
+    campaign_id: Bytes32,
+    puzzle_hash: Bytes32,
+    cumulative: Int,
+    proof: MerkleProof,
+    insert: Int,
+    slot_info: Any,
+    auth: Int,
+    auth_data: Any,
+    excluded: List<Bytes32>,
+) -> (Truth, List<Condition>) {
+    let (pinned, conditions) = prologue(truth, h);
+    let state = pinned.state;
+    assert puzzle_hash.length == 32;
+    // CE-02 (audit 2026-11-10): `insert` is compared as an atom below, so only the two canonical
+    // spellings are accepted (0x00 used to take the insert branch).
+    assert (insert == 0) | (insert == 1);
+    assert !(state.active is nil);
+    let campaign = get_campaign(state.campaigns, campaign_id);
+    assert puzzle_hash != BURN_PUZZLE_HASH;
+    assert tree_hash(excluded) == campaign.excluded;
+    assert !is_member(excluded, puzzle_hash);
+
+    let leaf = tree_hash(["flpcr-claim-v1", CONFIG.distributor_id, campaign_id, puzzle_hash, cumulative]);
+    assert simplify_merkle_proof(leaf, proof) == state.active.root;
+
+    let authorization = if auth == AUTH_DELEGATE {
+        let d = unchecked_cast::<Delegated>(auth_data);
+        let dkey = delegation_key(puzzle_hash, d.delegate);
+        [
+            spend_delegation_slot(CONFIG, DelegationSlot { key: dkey, active: 1, uses: d.uses, left: d.left, right: d.right }),
+            create_delegation_slot(CONFIG, DelegationSlot { key: dkey, active: 1, uses: d.uses + 1, left: d.left, right: d.right }),
+            authorize_claim(d.delegate, d.auth, d.data, leaf),
+        ]
+    } else {
+        [authorize_claim(puzzle_hash, auth, auth_data, leaf)]
+    };
+
+    let key = tree_hash((campaign_id, puzzle_hash));
+
+    let (previous, slot_conditions): (Int, List<Condition>) = if insert == 0 {
+        let own = unchecked_cast::<OwnSlot>(slot_info);
+        (
+            own.claimed,
+            [
+                spend_claim_slot(CONFIG, ClaimSlot { key: key, claimed: own.claimed, left: own.left, right: own.right }),
+                create_claim_slot(CONFIG, ClaimSlot { key: key, claimed: cumulative, left: own.left, right: own.right }),
+            ],
+        )
+    } else {
+        let n = unchecked_cast::<Neighbours>(slot_info);
+        assert key > n.left_key;
+        assert n.right_key > key;
+        (
+            0,
+            [
+                spend_claim_slot(CONFIG, ClaimSlot { key: n.left_key, claimed: n.left_claimed, left: n.left_left, right: n.right_key }),
+                spend_claim_slot(CONFIG, ClaimSlot { key: n.right_key, claimed: n.right_claimed, left: n.left_key, right: n.right_right }),
+                create_claim_slot(CONFIG, ClaimSlot { key: n.left_key, claimed: n.left_claimed, left: n.left_left, right: key }),
+                create_claim_slot(CONFIG, ClaimSlot { key: n.right_key, claimed: n.right_claimed, left: key, right: n.right_right }),
+                create_claim_slot(CONFIG, ClaimSlot { key: key, claimed: cumulative, left: n.left_key, right: n.right_key }),
+            ],
+        )
+    };
+
+    let amount = cumulative - previous;
+    assert amount > 0;
+    assert campaign.claimed + amount <= total_for(state.active.totals, campaign_id);
+
+    let updated = Campaign {
+        id: campaign.id,
+        creator: campaign.creator,
+        budget: campaign.budget,
+        start: campaign.start,
+        end: campaign.end,
+        claim_window: campaign.claim_window,
+        claimed: campaign.claimed + amount,
+        excluded: campaign.excluded,
+        owed_since: campaign.owed_since,
+    };
+
+    (
+        Truth {
+            ephemeral: pinned.ephemeral,
+            state: with_campaigns(
+                state,
+                state.reserve - amount,
+                replace_campaign(state.campaigns, updated),
+            ),
+        },
+        [
+            reserve_payment(puzzle_hash, amount),
+            ...merge_list(authorization, merge_list(slot_conditions, conditions)),
+        ],
+    )
+}

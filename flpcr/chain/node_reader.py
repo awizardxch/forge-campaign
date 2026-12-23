@@ -99,6 +99,16 @@ class NodeReader:
                 self.settled.put_state(self._states[coin_id])
         return self._states[coin_id]
 
+    def coin_states(self, coin_ids: List[bytes], batch: int = 100) -> Dict[bytes, Optional[CoinState]]:
+        """Many coins' records, a batch a read; None for one the node does not know."""
+        todo = [k for k in dict.fromkeys(coin_ids) if k not in self._states]
+        for i in range(0, len(todo), batch):
+            out = self._call("get_coin_records_by_names", {"names": ["0x" + k.hex() for k in todo[i:i + batch]],
+                                                            "include_spent_coins": True})
+            for state in (_state(r) for r in out.get("coin_records") or []):
+                self._states[state.coin.coin_id()] = state
+        return {k: self._states.get(k) for k in coin_ids}
+
     def children(self, coin_id: bytes) -> List[CoinState]:
         if coin_id not in self._children and self.settled is not None:
             kept = self.settled.children(coin_id)

@@ -1,0 +1,48 @@
+// sweep_stray.rue: the default for a stray that nothing else returned (stray.rue says what a
+// stray is). Once it is `reclaim_grace` blocks old, the guardian (on mainnet the 2-of-4 aWizard
+// multisig) sends it either to itself or to the creator of a live campaign. Not the admin: that
+// lock is 1-of-2, and one key should not be able to take a payment. From the multisig it can be
+// repaid by hand, the only way to reach someone the chain cannot identify (a seller who mistyped
+// a payout address).
+//
+// There is no automatic "pay the creator" rule. A distributor can have many creators, and anyone
+// could create a small campaign to become one and collect other people's mistakes.
+//
+// Unlike a refund this does not pay the money back where it came from, so reaching the reserve
+// here would be theft and not only a freeze. See stray.rue for what prevents it.
+//
+// The message names no singleton coin (mode 16), so an M-of-N approval can take its time. It
+// names the distributor, the coin and the recipient, and a coin is spent once.
+
+import shared::*;
+import stray::*;
+
+fn main(
+    CONFIG: Config,
+    truth: Truth,
+    h: Int,
+    asset: Bytes32 | nil,           // nil is XCH
+    grandparent: Bytes32,
+    parent_full_ph: Bytes32,
+    parent_amount: Int,
+    amount: Int,
+    campaign_id: Bytes32 | nil,     // nil pays the guardian, else this live campaign's creator
+) -> (Truth, List<Condition>) {
+    let (pinned, conditions) = prologue(truth, h);
+    let reserve_full_ph = outer_hash(asset, reserve_inner_hash(CONFIG.distributor_id));
+    assert parent_full_ph != reserve_full_ph;
+    let recipient = if campaign_id is nil {
+        CONFIG.guardian_ph
+    } else {
+        get_campaign(pinned.state.campaigns, campaign_id).creator
+    };
+    let stray_id = coinid(coinid(grandparent, parent_full_ph, parent_amount), reserve_full_ph, amount);
+    (
+        pinned,
+        [
+            release_stray(stray_id, recipient, amount, CONFIG.reclaim_grace),
+            ReceiveMessage { mode: MODE_PUZZLE_TO_ANY, message: "t" + tree_hash(["flpcr-stray-sweep-v1", CONFIG.distributor_id, stray_id, recipient]), sender: [CONFIG.guardian_ph] },
+            ...conditions,
+        ],
+    )
+}

@@ -188,8 +188,32 @@ class TestXchCreate(unittest.TestCase):
             strict.intake.quote(strict.request())
         self.assertFalse(x.svc.lease.busy())  # a refused quote takes no lease
 
+    def test_a_cat_or_nft_campaign_waits_until_its_holders_can_be_read(self):
+        from flpcr.holders import NotReady
+        x = self.x
+        ask = dict(kind="NFT_HOLD", target=(b"\xdd" * 32).hex())
+        with self.assertRaisesRegex(ValueError, "cannot read the holders"):
+            x.intake.quote(x.request(**ask))
+        asked = []
+
+        def check(campaign):
+            asked.append(campaign.target)
+            raise NotReady("still reading this collection")
+        x.svc.source_for = lambda cs: None
+        x.svc.source_for.check = check
+        with self.assertRaisesRegex(ValueError, "not routable: still reading"):
+            x.intake.quote(x.request(**ask))
+        with self.assertRaisesRegex(ValueError, "not routable: still reading"):
+            x.intake.quote(x.request(kind="CAT_HOLD", target=ASSET.hex()))
+        self.assertEqual(asked, [b"\xdd" * 32, ASSET])
+        self.assertFalse(x.svc.lease.busy())
+        x.intake.quote(x.request())  # an LP campaign asks nothing of it
+        self.assertEqual(len(asked), 2)
+
     def test_nft_quotes(self):
         x = self.x
+        x.svc.source_for = lambda cs: None
+        x.svc.source_for.check = lambda campaign: None
         did = b"\xdd" * 32
         q = x.intake.quote(x.request(kind="NFT_HOLD", target=None, collection={"did": did.hex(), "id": "wizards"}))
         self.assertEqual(q["fields"]["target"], collection_id(did, "wizards").hex())
@@ -311,8 +335,9 @@ class TestDefaultRouterRules(unittest.TestCase):
         self.assertEqual(q["fields"]["claim_window"], 7 * 4608)
         body = x.request(amount=10**11)
         del body["claim_window"]  # what the site sends: the window is left to the service
-        # 48 hours, then the creator may reclaim (owner, 2026-11-27); at most 30 days.
-        self.assertEqual(x.intake.quote(body)["fields"]["claim_window"], 2 * 4608)
+        # 7 days (owner, 2026-12-22; 48 hours before), then the creator may reclaim; at most 30 days.
+        self.assertEqual(x.intake.quote(body)["fields"]["claim_window"], 7 * 4608)
+        self.refused("claim window is under", claim_window=2 * 4608)
         self.assertEqual(x.intake.quote(x.request(**{**self.ok, "claim_window": 30 * 4608}))["fields"]["claim_window"], 30 * 4608)
 
     def test_what_the_defaults_refuse(self):

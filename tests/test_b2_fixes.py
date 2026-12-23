@@ -38,9 +38,9 @@ from test_chain import refused
 POOL, LP = b"\xb0" * 32, b"\x1b" * 32
 
 
-def funded_world(finalizer=None, reward_asset=bytes(32)):
+def funded_world(finalizer=None, reward_asset=bytes(32), reclaim_grace=None):
     """A distributor with one campaign and an active root; alice (3) and bob (1) hold LP."""
-    w = SimWorld(delegate_fee=0, finalizer=finalizer, reward_asset=reward_asset)
+    w = SimWorld(delegate_fee=0, finalizer=finalizer, reward_asset=reward_asset, reclaim_grace=reclaim_grace)
     w.advance_to(w.h + 3)
     alice, bob = w.keys.ph("alice"), w.keys.ph("bob")
     src = FixtureSource(lp_assets={POOL: LP}, events={LP: [HolderEvent(0, alice, 3), HolderEvent(0, bob, 1)]})
@@ -273,6 +273,8 @@ def respell(n: int) -> bytes:
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
 class TestCP08AndCE02CanonicalAtoms(unittest.TestCase):
+    GRACE = None  # revision 1; the V2 twin below runs revision 2's leaves
+
     """CP-08 (Low) and CE-02's leaf half: `create` and `post_root` store only canonical integers
     and 32-byte ids; `claim` and `delegate` take `insert` only as 0 or 1. Each case runs the
     compiled leaf on the honest solution (passes) and on the respelled one (refused). Each new
@@ -289,7 +291,7 @@ class TestCP08AndCE02CanonicalAtoms(unittest.TestCase):
     def test_create_stores_canonical_integers_and_a_32_byte_target(self):
         # claim_window above its floor: AT the floor the range check's `=` already refuses a
         # respelled atom, and the new assert would never be reached (mutation run, 2026-11-13).
-        w = SimWorld(delegate_fee=0)
+        w = SimWorld(delegate_fee=0, reclaim_grace=self.GRACE)
         w.advance_to(w.h + 3)
         start = w.h + HEIGHT_WINDOW + 2
         c = w.campaign("creator", 1_000_000, start, start + 40, Kind.LP_HOLD, POOL, claim_window=200)
@@ -305,7 +307,7 @@ class TestCP08AndCE02CanonicalAtoms(unittest.TestCase):
         # Root 1: nothing earlier pins its `start`, and a total above the previous one (0) is
         # range-checked only, so these reach the new asserts (a root 2 is refused earlier by
         # `start == active.end` and an equal total's `=`).
-        w = SimWorld(delegate_fee=0)
+        w = SimWorld(delegate_fee=0, reclaim_grace=self.GRACE)
         w.advance_to(w.h + 3)
         alice = w.keys.ph("alice")
         src = FixtureSource(lp_assets={POOL: LP}, events={LP: [HolderEvent(0, alice, 1)]})
@@ -326,17 +328,22 @@ class TestCP08AndCE02CanonicalAtoms(unittest.TestCase):
         self.assert_only_honest_runs(w, action, 5, [[(cid, respell(total))]])
 
     def test_claim_takes_insert_only_as_0_or_1(self):
-        w, c, r = funded_world()
+        w, c, r = funded_world(reclaim_grace=self.GRACE)
         call = w.claim_call(r, c.id, w.keys.ph("alice"))  # a first claim: insert = 1
         self.assert_only_honest_runs(w, call.action, 5, [b"\x00", b"\x02", b"\x00\x01"])
         self.assertGreater(w.claim(r, c.id, "alice"), 0)
 
     def test_delegate_takes_insert_only_as_0_or_1(self):
         from flpcr.chain.auth import ByMessage
-        w = SimWorld(delegate_fee=0)
+        w = SimWorld(delegate_fee=0, reclaim_grace=self.GRACE)
         w.advance_to(w.h + 3)
         action = w.d.delegate(w.h, w.keys.ph("alice"), w.keys.ph("hot"), 1, ByMessage()).action
         self.assert_only_honest_runs(w, action, 4, [b"\x00", b"\x02", b"\x00\x01"])
+
+
+class TestCP08AndCE02CanonicalAtomsV2(TestCP08AndCE02CanonicalAtoms):
+    GRACE = 200
+
 
 
 if __name__ == "__main__":

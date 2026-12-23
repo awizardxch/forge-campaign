@@ -52,17 +52,27 @@ def _hex32(name: str, v: str) -> str:
     return v
 
 
-def pins_fingerprint(compiled: Optional[pathlib.Path] = None) -> str:
-    """`(cd contracts/compiled && sha256sum *.hex | sha256sum)`: the build a distributor runs."""
+def pins_fingerprint(compiled: Optional[pathlib.Path] = None, revision: int = 1) -> str:
+    """`(cd contracts/compiled && sha256sum *.hex | sha256sum)`: the build a distributor runs.
+
+    Revision 2 distributors run contracts/compiled_v2's leaves with compiled/'s finalizer, slots and
+    bond launcher, so theirs is `(cd contracts && sha256sum compiled/*.hex compiled_v2/*.hex |
+    sha256sum)` with the names relative to contracts/. Revision 1's does not depend on revision 2."""
     from .chain.driver import COMPILED  # the folder the driver loads (FLPCR_COMPILED aware)
 
     folder = pathlib.Path(compiled or COMPILED)
     # Line endings normalized: a Windows checkout (core.autocrlf) holds the same build as CRLF
     # text, and the fingerprint names the build, not the checkout.
     crlf, lf = b"\r\n", b"\n"
-    lines = "".join(f"{hashlib.sha256(p.read_bytes().replace(crlf, lf)).hexdigest()}  {p.name}\n"
-                    for p in sorted(folder.glob("*.hex")))
-    return hashlib.sha256(lines.encode()).hexdigest()
+
+    def lines(files: pathlib.Path, prefix: str = "") -> str:
+        return "".join(f"{hashlib.sha256(p.read_bytes().replace(crlf, lf)).hexdigest()}  {prefix}{p.name}\n"
+                       for p in sorted(files.glob("*.hex")))
+
+    text = lines(folder)
+    if revision == 2:
+        text = lines(folder, "compiled/") + lines(folder.with_name(folder.name + "_v2"), "compiled_v2/")
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 @dataclass

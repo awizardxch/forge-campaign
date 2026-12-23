@@ -32,7 +32,9 @@ Returns the struct from SPEC §3.1 in full (params expanded, including the exclu
 - `created_height` and `distributor`;
 - `emitted`, which is `emittable(peak)`;
 - `posted_total` (in the active root) and `claimed`;
-- `claim_window` (the creator's choice) and `reclaim_from` (`end + claim_window`);
+- `claim_window` (the creator's choice) and `reclaim_from` (`end + claim_window`). On a revision 2
+  distributor `reclaim_from` is the earliest it can be until the final root is posted (`final_root: true`),
+  then the real height, a claim window after that root activates; it is null while a dispute is open;
 - `reclaimable` (`budget − claimed`, from `reclaim_from`) and `reclaimed`. Until `reclaimed`, holders can
   still claim, even past `reclaim_from`.
 

@@ -33,6 +33,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from chia_wallet_sdk import Clvm, Coin, cat_puzzle_hash
 
+from .chain.nfts import MAX_COST
 from .sources import HolderEvent
 
 # Pinned by the V16 build (chia-cfmm forge_v16_driver: LP_MINT_INNER, LP_MELT_INNER,
@@ -70,6 +71,22 @@ def node_rpc(url) -> Rpc:
 
 def _hex(value: str) -> bytes:
     return bytes.fromhex(value.removeprefix("0x"))
+
+
+# A spend that runs its TAIL says so with a CREATE_COIN of amount -113, which the CAT layer takes out.
+# The SDK can read that byte (0x8f) as a child of 143 mojos.
+RUN_TAIL_AS_AMOUNT = 143
+
+
+def cat_children(clvm: Clvm, parent: Coin, spend: dict) -> list:
+    """The CAT coins `parent`'s spend made. One of 143 mojos is kept only if the whole puzzle, run, makes it."""
+    reveal, solution = clvm.deserialize(_hex(spend["puzzle_reveal"])), clvm.deserialize(_hex(spend["solution"]))
+    cats = reveal.puzzle().parse_child_cats(parent, solution) or []
+    if any(int(c.coin.amount) == RUN_TAIL_AS_AMOUNT for c in cats):
+        made = [c.parse_create_coin() for c in reveal.run(solution, MAX_COST, False).value.to_list()]
+        real = {(bytes(c.puzzle_hash), int(c.amount)) for c in made if c is not None}
+        cats = [c for c in cats if (c.coin.puzzle_hash, int(c.coin.amount)) in real]
+    return cats
 
 
 @dataclass
@@ -148,10 +165,7 @@ class LpCrawl:
         """Read `coin`'s spend and record its LP children with their inner puzzle hashes."""
         spend = rpc("get_puzzle_and_solution", {"coin_id": "0x" + coin.coin_id.hex(), "height": coin.spent})["coin_solution"]
         self.calls += 1
-        puzzle = clvm.deserialize(_hex(spend["puzzle_reveal"])).puzzle()
-        solution = clvm.deserialize(_hex(spend["solution"]))
-        parent = Coin(coin.parent, coin.puzzle_hash, coin.amount)
-        children = puzzle.parse_child_cats(parent, solution) or []
+        children = cat_children(clvm, Coin(coin.parent, coin.puzzle_hash, coin.amount), spend)
         made = {}  # the LP children the spend creates: coin id -> (coin, inner puzzle hash)
         for cat in children:
             made[cat.coin.coin_id()] = (cat.coin, cat.info.p2_puzzle_hash)

@@ -258,8 +258,8 @@ class TestHeights(Base):
 
     def test_the_lp_crawl_and_nft_holders_read_the_node_alone(self):
         source = (pathlib.Path(__file__).parents[1] / "flpcr" / "service" / "main.py").read_text(encoding="utf-8")
-        self.assertIn("source_for = live_source_factory(network, node, api, cache)", source)
-        self.assertIn("ChainNftSource(NodeReader.connect(node)", source)
+        self.assertIn("source_for = live_source_factory(network, node, api, cache, ", source)
+        self.assertIn("HolderIndex(node_rpc(node), ", source)
 
 
 class TestPush(Base):

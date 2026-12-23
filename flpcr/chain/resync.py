@@ -39,7 +39,7 @@ from chia_wallet_sdk import Clvm, Coin, Constants, Program
 
 from ..clvm import sha256tree
 from ..distributor import Config
-from ..leaves import LEAVES
+from ..model import campaign_tag
 from .auth import AUTH_DELEGATE
 from .driver import FINALIZER_PINNED, FINALIZER_UPSTREAM, HIGH, LOW, MAX_COST, Distributor, Prepared, Puzzles
 from .state import ChainState
@@ -92,7 +92,8 @@ def _config_from_value(v: List[Program]) -> Config:
     raw = lambda i: to_bytes(v[i])  # noqa: E731
     return Config(raw(0), raw(1), raw(3), raw(4), raw(5), raw(6), fee_bps=ints(2), dispute_blocks=ints(7),
                   rotate_delay=ints(8), delegate_fee=ints(9), min_campaign_length=ints(10),
-                  max_campaign_length=ints(11), max_campaigns=ints(12), dispute_bond=ints(15))
+                  max_campaign_length=ints(11), max_campaigns=ints(12), dispute_bond=ints(15),
+                  reclaim_grace=ints(18) if len(v) > 18 else None)  # one field more: revision 2
 
 
 def _finalizer_kind(clvm: Clvm, spend) -> str:
@@ -153,10 +154,13 @@ def _decode(clvm: Clvm, spend) -> Tuple[Program, List[Tuple[Program, Program]]]:
     if inner is None or len(inner.args) != 3:
         raise ResyncError("the singleton's inner puzzle is not an action layer")
     state = inner.args[2]
-    inner_solution = to_list(solution)[2]
-    leaves = inner_solution.first()
-    selectors = to_list(inner_solution.rest().first())
-    solutions = to_list(inner_solution.rest().rest().first())
+    # The build is not known yet, so the spend may be anyone's: hint a launcher for this host and the
+    # reveal can hold any shape (review 2026-12-22, second pass, M-2).
+    arguments = to_list(solution)
+    parts = to_list(arguments[2]) if len(arguments) > 2 else []
+    if len(parts) < 3:
+        raise ResyncError("the spend's solution is not an action layer's")
+    leaves, selectors, solutions = parts[0], to_list(parts[1]), to_list(parts[2])
     if len(selectors) != len(solutions):
         raise ResyncError("selectors and solutions do not pair up")
     # The builder lists selectors in reverse action order (driver._action_layer_spend).
@@ -364,7 +368,7 @@ def _note(out: Resynced, leaf: str, sol: List[Program], height: int) -> None:
         excluded = [to_bytes(x) for x in to_list(params_list[3])] if len(params_list) > 3 and params_list[3].is_pair() else []
         # create.rue's id: the tree hash of this list. The nonce is any CLVM value, so the list
         # hash is built from item hashes (its own tree hash, every other item's as an atom).
-        items = ["flpcr-campaign-v1", d.launcher_id, creator, d.cfg.reward_asset, amount, start, end, kind,
+        items = [campaign_tag(d.cfg.revision), d.launcher_id, creator, d.cfg.reward_asset, amount, start, end, kind,
                  target, params.tree_hash(), nonce, d.cfg.fee_bps, window]
         cid = _list_hash([x.tree_hash() if isinstance(x, Program) else sha256tree(x) for x in items])
         d.excluded[cid] = excluded

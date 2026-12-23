@@ -17,6 +17,9 @@ Environment (the host's service variables):
                          creates only if it passes the build pin, else reads and claims only
     FLPCR_DISCOVER       1 (default): also host every distributor launched for this host (hinted
                          with the build pin's hint on chain) that passes the build pin; 0: off
+    FLPCR_RECLAIM_GRACE  blocks (138240 on mainnet: flpcr.build_pin.RECLAIM_GRACE): launch revision 2
+                         distributors, with this grace, for every new campaign; revision 1 ones stay
+                         hosted and take no new campaigns. Unset: revision 1 (flpcr.service.fleet)
     FLPCR_DISCOVER_EVERY loop passes between discovery passes (default 5)
     FLPCR_BOOT_WORKERS   distributors booted at once at a restart and by discovery (default 4; 1:
                          one after another). Each boot is a stream of node reads
@@ -116,6 +119,8 @@ import sys
 import threading
 import time
 import traceback
+import types
+import urllib.request
 
 from chia_wallet_sdk import SecretKey, standard_puzzle_hash
 
@@ -123,8 +128,11 @@ from ..build_pin import BuildPin
 from ..networks import addresses, decode
 from ..registry import pins_fingerprint
 
-from ..chain.nfts import ChainNftSource, Combined
+from ..chain.nfts import Combined
+from ..chain.node_reader import NodeTrails
+from ..holders import HolderIndex
 from ..live_source import LiveLpSource
+from ..lp_crawl import node_rpc
 from ..model import Kind
 from .chain import NodeChain
 from .core import OperatorKey
@@ -151,12 +159,29 @@ ROUTERS = {"mainnet": "https://api.forge.awizard.dev", "testnet11": "https://tes
 CRAWL_FRESH_SECONDS = 60.0
 
 
+def cat_issuance_hints(api: str):
+    """asset id -> the coin the Forge router says issued it (/api/pool-activity's supply), or None.
+    Only where to start looking: flpcr.cat_crawl proves the issuance itself."""
+    def hint(asset: bytes):
+        try:
+            req = urllib.request.Request(f"{api.rstrip('/')}/api/pool-activity", headers={"User-Agent": "flpcr-service/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                row = (json.loads(r.read()).get("supply") or {}).get(asset.hex()) or {}
+            coin = bytes.fromhex(str(row.get("issuance_coin") or "").removeprefix("0x"))
+            return coin if len(coin) == 32 else None
+        except Exception:  # noqa: BLE001 -- no hint: the crawl looks for itself
+            return None
+    return hint
+
+
 def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Path,
-                        fresh_seconds: float = CRAWL_FRESH_SECONDS):
+                        fresh_seconds: float = CRAWL_FRESH_SECONDS, root_margin: int = 32):
     """source_for(campaigns): every LP holder of the LP campaigns' pools, crawled from chain,
-    and every holder of the NFT campaigns' collections (a col1 collection's DID and metadata
-    id come from the campaign's own params, committed on chain)."""
+    and every holder of the CAT and NFT campaigns' targets (flpcr.holders; a col1 collection's DID
+    and metadata id come from the campaign's own params, committed on chain).
+    `source_for.check(campaign)` raises until a new campaign's holders can all be read."""
     cache_dir.mkdir(parents=True, exist_ok=True)
+    index = HolderIndex(node_rpc(node), cache_dir / f"holders-{network}", root_margin, cat_issuance_hints(api))
     lp = LiveLpSource.connect(api, node, cache_dir / f"lp-crawl-{network}.json")
     lock = threading.Lock()
     refreshed: dict = {}  # LP asset -> when its last crawl refresh began (time.time())
@@ -176,8 +201,10 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
                         refreshed[a] = began
             collections = {c.target: c.params.collection for c in campaigns
                            if c.kind == Kind.NFT_HOLD and c.params.collection}
-            from ..chain.node_reader import NodeReader
-            return Combined(lp, ChainNftSource(NodeReader.connect(node), collections=collections))
+            cats = [c.target for c in campaigns if c.kind == Kind.CAT_HOLD]
+            nfts = types.SimpleNamespace(nft_events=lambda target, before: index.nft_events(target, collections.get(target), before))
+            starts = {a: min(c.start for c in campaigns if c.kind == Kind.CAT_HOLD and c.target == a) for a in cats}
+            return Combined(lp, nfts, cats, lambda asset, before: index.cat_events(asset, before, starts[asset]))
 
     def source_for(campaigns):
         return source(campaigns)
@@ -187,6 +214,8 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     # mainnet distributor's hundreds of hourly roots refreshed the crawl and rewrote the cache file
     # first: about 0.6 s a root, most of a boot (2026-12-18).
     source_for.replay = lambda campaigns, since: source(campaigns, since)
+    source_for.check = index.check
+    source_for.index = index
     return source_for
 
 
@@ -283,7 +312,7 @@ def main() -> int:
     print(f"flpcr-service: node reads {f'paced at {node.rate:g}/s' if node.rate else 'unpaced'}; "
           f"settled reads on disk: {settled.counts()['states']} coins; "
           f"the router's peers {'are asked first for coin reads' if peers else 'are not asked'}", flush=True)
-    source_for = live_source_factory(network, node, api, cache)
+    source_for = live_source_factory(network, node, api, cache, root_margin=int(env.get("FLPCR_ROOT_MARGIN", "32")))
     manifests_dir = cache / "manifests"
     router_hex = env.get("FLPCR_ROUTER_SK", "").strip().removeprefix("0x")
     router_sk = ring.router if ring else (SecretKey.from_bytes(bytes.fromhex(router_hex)) if router_hex else None)
@@ -315,7 +344,8 @@ def main() -> int:
                   configured=more, discover=env.get("FLPCR_DISCOVER", "1").strip() != "0",
                   create_gate=router_create_gate(api, network, spellpower=env.get("FLPCR_CREATE_SPELLPOWER", "1").strip() != "0") if env.get("FLPCR_CREATE_GATE", "").strip() == "router" else None,
                   lease_seconds=float(env.get("FLPCR_LEASE_SECONDS", "120")),
-                  boot_workers=max(1, int(env.get("FLPCR_BOOT_WORKERS", "4") or 4)), adoptions=adoptions)
+                  boot_workers=max(1, int(env.get("FLPCR_BOOT_WORKERS", "4") or 4)), adoptions=adoptions,
+                  reclaim_grace=int(env["FLPCR_RECLAIM_GRACE"]) if env.get("FLPCR_RECLAIM_GRACE", "").strip() else None)
     discover_every = max(1, int(env.get("FLPCR_DISCOVER_EVERY", "5")))
     watcher = sink = None
     if env.get("FLPCR_WATCH", "0").strip() == "1":  # an observer: the service holds no guardian key or bond
@@ -359,7 +389,10 @@ def main() -> int:
             if fleet.watcher_factory is not None:
                 for h in list(fleet.hosted.values()):
                     if h.watcher is not None:
-                        sink(h.watcher.check())
+                        try:
+                            sink(h.watcher.check())
+                        except NodeTrails as e:  # one distributor's holders are not read yet: the others are still checked
+                            print(f"flpcr-service: not checked this pass: {e}", flush=True)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
         time.sleep(loop_seconds)

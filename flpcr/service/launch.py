@@ -151,7 +151,7 @@ class LaunchIntake:
             d.seed_reserve(seed)
         d.launcher_spend(funding)  # sets the eve coin, its lineage and (XCH) the reserve
         shim = types.SimpleNamespace(d=d, chain=fleet.chain, network=fleet.network, lease=SingletonLease(self.clock),
-                                     every=fleet.every)
+                                     every=fleet.every, source_for=fleet.source_for)
         intake = CampaignIntake(shim, fleet.pools, fleet.rules, router_sk=fleet.router_sk,
                                 lease_seconds=self.lease_seconds, cat_policies=fleet.cat_policies,
                                 create_gate=fleet.create_gate)
@@ -372,4 +372,5 @@ class LaunchIntake:
 
 _CONFIG_NAMES = ["distributor_id", "reward_asset", "fee_bps", "dev_fee_ph", "admin_ph", "guardian_ph", "router_ph",
                  "dispute_blocks", "rotate_delay", "delegate_fee", "min_campaign_length", "max_campaign_length",
-                 "max_campaigns", "slot_1st_hash", "delegation_1st_hash", "dispute_bond", "bond_ph", "bond_launcher_hash"]
+                 "max_campaigns", "slot_1st_hash", "delegation_1st_hash", "dispute_bond", "bond_ph", "bond_launcher_hash",
+                 "reclaim_grace"]  # the last one only in revision 2's Config

@@ -45,7 +45,7 @@ from chia_wallet_sdk import Clvm, Coin, CoinSpend, CoinState, Constants, Did, Nf
 
 from ..links import Link
 from ..sources import HolderEvent, Source
-from ..model import BURN_PUZZLE_HASH
+from ..model import is_burned
 
 # Enough for any DID spend; only used to read the spend's own conditions.
 MAX_COST = 11_000_000_000
@@ -302,7 +302,7 @@ class ChainNftSource:
         self._members: Dict[bytes, str] = {}  # launcher id -> collection id its metadata names ("" for none)
         self.clvm = clvm or Clvm()
         # Offer settlements hold an NFT mid-trade; the burn address ends it.
-        self.excluded = set(excluded) | {Constants.settlement_payment_hash(), BURN_PUZZLE_HASH}
+        self.excluded = set(excluded) | {Constants.settlement_payment_hash()}
 
     def members(self, target: bytes) -> List[bytes]:
         """Launcher ids of the NFTs `target` names (a DID, or a listed `col1` id)."""
@@ -326,7 +326,7 @@ class ChainNftSource:
             for i, (height, owner) in enumerate(history):
                 if height >= before or owner is None:
                     break
-                if owner not in self.excluded:
+                if owner not in self.excluded and not is_burned(owner):
                     events.append(HolderEvent(height, owner, +1))
                     if i + 1 < len(history) and history[i + 1][0] < before:
                         events.append(HolderEvent(history[i + 1][0], owner, -1))
@@ -334,15 +334,19 @@ class ChainNftSource:
 
 
 class Combined:
-    """A `Source`: everything from `base`, except NFT events, read from chain."""
+    """A `Source`: everything from `base`, except NFT events, read from chain, and the holders of the
+    CATs in `cats`, read by `cat_events(asset id, before)`."""
 
-    def __init__(self, base: Source, nfts: ChainNftSource):
+    def __init__(self, base: Source, nfts, cats: Iterable[bytes] = (), cat_events=None):
         self.base, self.nfts = base, nfts
+        self.cats, self.cat_events = frozenset(cats), cat_events
 
     def lp_asset(self, pool_launcher: bytes) -> bytes:
         return self.base.lp_asset(pool_launcher)
 
     def holder_events(self, asset_id: bytes, before: int) -> List[HolderEvent]:
+        if asset_id in self.cats:
+            return self.cat_events(asset_id, before)
         return self.base.holder_events(asset_id, before)
 
     def fee_events(self, pool_launcher: bytes, start: int, end: int):

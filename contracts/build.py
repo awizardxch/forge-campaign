@@ -1,6 +1,6 @@
 """Compile every puzzle with rue and check the pins.
 
-    python contracts/build.py           # rebuild compiled/*.hex, refuse on any pin mismatch
+    python contracts/build.py           # rebuild compiled/*.hex and compiled_v2/*.hex, refuse on any pin mismatch
     python contracts/build.py --check   # compile to memory only; exit 1 if anything differs
     python contracts/build.py --repin   # rebuild and rewrite pins.json (our leaves only)
 
@@ -9,6 +9,9 @@ under puzzles/upstream/. Their tree hashes are pinned to the values upstream
 publishes; `--repin` never touches them, so an edited upstream file always
 fails the build. Our leaves are pinned too, so a change to one is a reviewed
 diff in pins.json rather than a silent new hash.
+
+Revision 2 of the leaves (puzzles/flpcr_v2/) goes to its own folder and its own pins, so that
+compiled/, whose fingerprint names the build launched distributors run, does not change.
 """
 
 from __future__ import annotations
@@ -30,7 +33,23 @@ PINS = HERE / "pins.json"
 _spec = importlib.util.spec_from_file_location("flpcr_leaves", HERE.parent / "flpcr" / "leaves.py")
 _leaves = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_leaves)
-UPSTREAM, LEAVES, EXTRA, sources = _leaves.UPSTREAM, _leaves.LEAVES, _leaves.EXTRA, _leaves.sources
+UPSTREAM, LEAVES, LEAVES_V2, EXTRA, sources = (
+    _leaves.UPSTREAM, _leaves.LEAVES, _leaves.LEAVES_V2, _leaves.EXTRA, _leaves.sources)
+V2 = _leaves.V2
+
+
+def hex_path(name: str, out: pathlib.Path) -> pathlib.Path:
+    """Where `name` is compiled to: `out`/<leaf>.hex, or `out`_v2/<leaf>.hex for revision 2 (the
+    driver finds the second folder beside the first, FLPCR_COMPILED included)."""
+    if name.startswith(V2):
+        return out.with_name(out.name + "_v2") / f"{name[len(V2):]}.hex"
+    return out / f"{name}.hex"
+
+
+def write_hex(name: str, out: pathlib.Path, hex_program: str) -> None:
+    path = hex_path(name, out)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(hex_program + "\n")
 
 
 class CompileError(Exception):
@@ -53,10 +72,9 @@ def compile_hex(rel: str, project: pathlib.Path = HERE) -> str:
 
 
 def compile_into(project: pathlib.Path, out: pathlib.Path) -> None:
-    """Compile every puzzle of `project` into `out`/<name>.hex (scripts/mutate.py)."""
-    out.mkdir(exist_ok=True)
+    """Compile every puzzle of `project` into `out` and `out`_v2 (scripts/mutate.py)."""
     for name, rel in sources().items():
-        (out / f"{name}.hex").write_text(compile_hex(rel, project) + "\n")
+        write_hex(name, out, compile_hex(rel, project))
 
 
 def upstream_source_hashes() -> dict:
@@ -88,11 +106,11 @@ def main(argv: list[str]) -> int:
             raise SystemExit(str(e))
         th = tree_hash_of_hex(hex_program)
         built[name] = (hex_program, th)
-        group = "upstream" if name in UPSTREAM else "leaves"
-        want = pins[group].get(name)
+        group = "upstream" if name in UPSTREAM else "leaves_v2" if name.startswith(V2) else "leaves"
+        want = pins.get(group, {}).get(name.removeprefix(V2))
         if group == "upstream" and want != th:
             failures.append(f"upstream {name}: built {th}, pinned {want}")
-        if group == "leaves" and not repin and want is not None and want != th:
+        if group != "upstream" and not repin and want != th and (want is not None or check):
             failures.append(f"leaf {name}: built {th}, pinned {want} (run --repin if intended)")
         print(f"{name:28s} {th}")
 
@@ -106,17 +124,18 @@ def main(argv: list[str]) -> int:
         return 1
     if check:
         for name, (hex_program, _) in built.items():
-            path = COMPILED / f"{name}.hex"
+            path = hex_path(name, COMPILED)
             if not path.exists() or path.read_text().strip() != hex_program:
-                print(f"compiled/{name}.hex is stale", file=sys.stderr)
+                print(f"{path.relative_to(HERE).as_posix()} is stale", file=sys.stderr)
                 return 1
         return 0
 
-    COMPILED.mkdir(exist_ok=True)
     for name, (hex_program, _) in built.items():
-        (COMPILED / f"{name}.hex").write_text(hex_program + "\n")
+        write_hex(name, COMPILED, hex_program)
     if repin or not pins["leaves"]:
         pins["leaves"] = {name: built[name][1] for name in LEAVES + EXTRA}
+    if repin or not pins.get("leaves_v2"):
+        pins["leaves_v2"] = {name: built[V2 + name][1] for name in LEAVES_V2}
     if pinned_sources is None:
         pins["upstream_sources_sha256"] = upstream_source_hashes()
     PINS.write_text(json.dumps(pins, indent=2) + "\n")
