@@ -80,6 +80,20 @@ class TestJointClaims(unittest.TestCase):
         for lid, q in ((self.la, self.qa), (self.lb, self.qb)):
             self.assertEqual(self.leaf(lid, q)["claimable"], 0, "each distributor took in its own batch")
 
+    def test_as_many_distributors_as_claims(self):
+        """Owner, 2026-12-22: Claim all over nine distributors was refused at a limit of 8. Only the
+        claims bound a joint claim now, and the terms say how many distributors it takes."""
+        from flpcr.service.joint import MAX_PARTS
+        from flpcr.service.sequencer import CLAIM_COST, MAX_REQUEST_CLAIMS
+        fx = self.fx
+        self.assertEqual(fx.fleet.get(self.la).sequencer.terms()["max_joint_parts"], MAX_PARTS)
+        self.assertLessEqual(max(MAX_PARTS, MAX_REQUEST_CLAIMS) * CLAIM_COST, 5_500_000_000, "one mempool transaction")
+        part = lambda i: {"distributor": i.to_bytes(32, "big").hex(), "claims": [{}]}  # noqa: E731
+        with self.assertRaisesRegex(ValueError, "hosts no distributor"):  # past the count, refused for what it names
+            fx.fleet.joint.submit(self.body(parts=[part(i) for i in range(MAX_PARTS)]), run=False)
+        with self.assertRaisesRegex(ValueError, f"1 to {MAX_PARTS} parts"):
+            fx.fleet.joint.submit(self.body(parts=[part(i) for i in range(MAX_PARTS + 1)]), run=False)
+
     def test_a_claim_waiting_for_a_distributor_says_so(self):
         """Owner, 2026-12-18: a claim showed only "waiting for a block" for 15 minutes. One queued
         behind another transaction on its distributor now says it is waiting its turn, then lands."""

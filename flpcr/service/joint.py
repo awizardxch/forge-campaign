@@ -37,7 +37,11 @@ from chia_wallet_sdk import Clvm, CoinSpend, PublicKey, Signature
 from .chain import NodeBehind, NodeBusy, PushRefused
 from .sequencer import CLAIM_WAIT_SECONDS, MAX_REQUEST_CLAIMS, MIN_FEE_PER_COST, ClaimSequencer, _bundle
 
-MAX_PARTS = 8  # distributors in one joint claim: one per reward asset of a pair, with room
+# Distributors in one joint claim. Claim all gathers every pair's rewards, one distributor per reward
+# asset (owner, 2026-12-22: nine were refused at the old 8), so only the claims bound it: each part
+# carries at least one, and MAX_REQUEST_CLAIMS at CLAIM_COST each is 5.12B cost, under the 5.5B a
+# mempool takes in one transaction.
+MAX_PARTS = MAX_REQUEST_CLAIMS
 BUSY_RETRIES = 20  # a node not taking transactions, or a create holding a singleton: tries before refusing
 RETRY_SECONDS = 15
 
