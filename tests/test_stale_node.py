@@ -56,6 +56,55 @@ class TestSpendHeight(unittest.TestCase):
         node.records[99]["timestamp"] = int(time.time()) - 60
         self.assertEqual(self.chain(node).spend_height(), 99)
 
+    def test_a_stale_answer_is_asked_again_by_every_route(self):
+        """Owner, 2026-12-22: with its key coinset answered from a node 28 blocks behind, without it
+        from a fresh one, and 14 claims were refused after 20 tries."""
+        now, asked = int(time.time()), []
+
+        def coinset(req, timeout):
+            keyed, endpoint = req.has_header("Authorization"), req.full_url.rsplit("/", 1)[1]
+            asked.append((keyed, endpoint))
+            if endpoint == "push_tx":
+                return json.dumps({"success": True, "status": "SUCCESS"}).encode()
+            peak = {"height": 72, "timestamp": now - 600} if keyed else {"height": 100, "timestamp": now - 20}
+            return json.dumps({"success": True, "blockchain_state": {"peak": peak}}).encode()
+
+        nodes = NodeSet("https://api.coinset.org", coinset_key="cs_x", opener=coinset)
+        self.assertEqual(NodeChain(nodes).spend_height(), 100)
+        asked.clear()
+        self.assertTrue(nodes.push("push_tx", {})["success"])
+        self.assertEqual([k for k, _ in asked], [False, True], "the fresh route first, then the usual one too")
+
+    def test_the_same_url_may_answer_from_a_fresher_node(self):
+        now = int(time.time())
+        peaks = [{"height": 72, "timestamp": now - 600}] * 2 + [{"height": 100, "timestamp": now - 20}]
+        self.assertEqual(self.chain(lambda req, t: json.dumps(
+            {"success": True, "blockchain_state": {"peak": peaks.pop(0)}}).encode()).spend_height(), 100)
+
+    def test_every_route_behind_names_the_newest(self):
+        now = int(time.time())
+        nodes = NodeSet("https://api.coinset.org", coinset_key="cs_x", opener=lambda req, t: json.dumps(
+            {"success": True, "blockchain_state": {"peak": {"height": 72, "timestamp": now - 900} if req.has_header("Authorization")
+                                                   else {"height": 90, "timestamp": now - 500}}}).encode())
+        with self.assertRaisesRegex(NodeBehind, r"\(90\) is 50\d s old"):
+            NodeChain(nodes).spend_height()
+
+    def test_a_push_a_trailing_node_refuses_is_offered_to_the_next(self):
+        def node(errors):
+            sent = []
+            def answer(req, timeout):
+                host = req.full_url.split("/")[2]
+                sent.append(host)
+                return json.dumps({"success": False, "error": errors[host]} if errors.get(host) else {"success": True}).encode()
+            return NodeSet("https://a.test", ("https://b.test",), opener=answer), sent
+        nodes, sent = node({"a.test": "Failed: UNKNOWN_UNSPENT"})
+        self.assertTrue(nodes.push("push_tx", {})["success"])
+        nodes, sent = node({"a.test": "Failed: UNKNOWN_UNSPENT", "b.test": "Failed: UNKNOWN_UNSPENT"})
+        self.assertFalse(nodes.push("push_tx", {})["success"])
+        nodes, sent = node({"a.test": "Failed: DOUBLE_SPEND"})
+        self.assertIn("DOUBLE_SPEND", nodes.push("push_tx", {})["error"])
+        self.assertEqual(sent, ["a.test"], "a refusal of the bundle itself stands")
+
     def test_peak_alone_is_not_checked(self):  # status and health still read a behind node
         self.assertEqual(self.chain(Node({"height": 100, "timestamp": 1})).peak(), 100)
 

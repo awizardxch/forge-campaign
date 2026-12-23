@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import time
 import urllib.error
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from chia_wallet_sdk import Coin, CoinSpend, Signature, SpendBundle
 
 from ..chain.node_reader import NodeReader
 from ..chain.settled import SettledStore
-from ..nodes import as_nodes
+from ..nodes import NO_ANSWER, as_nodes
 
 
 def bundle_json(spends: Sequence[CoinSpend], signature: Signature) -> dict:
@@ -56,6 +56,9 @@ class NodeBehind(NodeBusy):
 # A spend's `h` is read from a node whose newest transaction block is at most this old. Ten
 # minutes of chain is the whole window; four leave room for the push and a gap between blocks.
 STALE_SECONDS = 240
+
+# How many times more the usual node is asked after a stale answer: coinset may answer from another.
+STALE_ASKS = 3
 
 
 # What a full node answers when it takes no transactions at all for now.
@@ -110,18 +113,36 @@ class NodeChain:
 
     def spend_height(self, max_age: float = STALE_SECONDS) -> int:
         """The peak to build a spend on: its transaction block, refused (NodeBehind) when that
-        block is older than `max_age` seconds, which means the node trails the chain."""
-        block = self.rpc("get_blockchain_state", {})["blockchain_state"]["peak"]
-        if block.get("timestamp") is not None:
-            h, stamp = int(block["height"]), int(block["timestamp"])
-        else:
-            h = int(block["prev_transaction_block_height"])
-            stamp = int(self.rpc("get_block_record_by_height", {"height": h})["block_record"]["timestamp"])
+        block is older than `max_age` seconds, which means the node trails the chain. A stale answer
+        is one node's: every other route is asked, then the usual one again (coinset answers from
+        several nodes), and the first fresh one is used and pushed through (NodeSet.prefer)."""
+        h, stamp = self._tx_peak(self.rpc)
         age = time.time() - stamp
+        self.nodes.prefer(None)
         if age > max_age:
+            routes = self.nodes.routes()
+            for route in [*routes[1:], *routes[:1] * STALE_ASKS]:
+                try:
+                    other, stamp = self._tx_peak(lambda endpoint, body: self.nodes.ask(route, endpoint, body))
+                except (NO_ANSWER + (KeyError, TypeError, ValueError)):
+                    continue  # this one cannot say
+                if time.time() - stamp <= max_age:
+                    self.nodes.prefer(route)
+                    return other
+                if other > h:
+                    h, age = other, time.time() - stamp
             raise NodeBehind(f"the node's newest block ({h}) is {int(age)} s old: it trails the chain, and a "
                              "spend built on it would expire before it lands; trying again shortly")
         return h
+
+    @staticmethod
+    def _tx_peak(rpc) -> Tuple[int, int]:
+        """A node's newest transaction block: (height, timestamp)."""
+        block = rpc("get_blockchain_state", {})["blockchain_state"]["peak"]
+        if block.get("timestamp") is not None:
+            return int(block["height"]), int(block["timestamp"])
+        h = int(block["prev_transaction_block_height"])
+        return h, int(rpc("get_block_record_by_height", {"height": h})["block_record"]["timestamp"])
 
     def push(self, spends: Sequence[CoinSpend], signature: Signature) -> dict:
         try:
