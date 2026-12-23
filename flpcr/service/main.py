@@ -182,6 +182,7 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     `source_for.check(campaign)` raises until a new campaign's holders can all be read."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     index = HolderIndex(node_rpc(node), cache_dir / f"holders-{network}", root_margin, cat_issuance_hints(api))
+    index.start()
     lp = LiveLpSource.connect(api, node, cache_dir / f"lp-crawl-{network}.json")
     lock = threading.Lock()
     refreshed: dict = {}  # LP asset -> when its last crawl refresh began (time.time())
@@ -215,6 +216,7 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     # first: about 0.6 s a root, most of a boot (2026-12-18).
     source_for.replay = lambda campaigns, since: source(campaigns, since)
     source_for.check = index.check
+    source_for.undecided_files = index.undecided_files
     source_for.index = index
     return source_for
 

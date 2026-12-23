@@ -7,7 +7,9 @@ cannot change a score. What it could do is use this service to reach something e
     the address that was checked (a second lookup could answer differently). A redirect opens a new
     connection, which is checked the same way. Only ports 80 and 443;
   * no proxy from the environment, no cookies, no credentials in the URL;
-  * a file is at most MAX_BYTES, and the whole download at most `seconds`, however slowly it drips.
+  * a file is at most MAX_BYTES, and the whole download at most `seconds`, redirects included, however
+    slowly it drips: when the time is up the connections are cut (`_Deadline`). Only the name lookup is
+    left to the resolver's own limit.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import socket
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -46,36 +49,75 @@ def public_address(host: str, port: int) -> str:
     return found[0]
 
 
-def _connect(address, timeout=None, source_address=None):
-    host, port = address
-    return socket.create_connection((public_address(host, port), port), timeout, source_address)
+class _Deadline:
+    """Cuts every connection of one request when its time is up. A socket's own timeout starts again
+    with each byte, so a server that drips its headers or its handshake would outlast it."""
+
+    def __init__(self, seconds: float):
+        self.until = time.monotonic() + seconds
+        self.passed = False
+        self._socks: list = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(max(0.0, seconds), self._cut)
+        self._timer.daemon = True
+
+    def __enter__(self) -> "_Deadline":
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._timer.cancel()
+        with self._lock:
+            for s in self._socks:
+                s.close()
+            self._socks.clear()
+
+    def _cut(self) -> None:
+        with self._lock:
+            self.passed = True
+            for s in self._socks:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # already gone
+
+    def connect(self, address, timeout=None, source_address=None):
+        host, port = address
+        ip = public_address(host, port)
+        left = self.until - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("out of time")
+        limit = left if not isinstance(timeout, (int, float)) else min(left, timeout)
+        sock = socket.create_connection((ip, port), limit, source_address)
+        with self._lock:
+            if self.passed:
+                sock.close()
+                raise TimeoutError("out of time")
+            self._socks.append(sock.dup())  # TLS takes the socket over; a duplicate still reaches the connection
+        return sock
 
 
-class _Http(http.client.HTTPConnection):
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self._create_connection = _connect
+def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
+    class Http(http.client.HTTPConnection):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._create_connection = deadline.connect
 
+    class Https(http.client.HTTPSConnection):  # the certificate is still checked against the name
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._create_connection = deadline.connect
 
-class _Https(http.client.HTTPSConnection):  # the certificate is still checked against the name
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self._create_connection = _connect
+    class HttpHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(Http, req)
 
+    class HttpsHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(Https, req)
 
-class _HttpHandler(urllib.request.HTTPHandler):
-    def http_open(self, req):
-        return self.do_open(_Http, req)
-
-
-class _HttpsHandler(urllib.request.HTTPSHandler):
-    def https_open(self, req):
-        return self.do_open(_Https, req)
-
-
-def _opener() -> urllib.request.OpenerDirector:
     o = urllib.request.OpenerDirector()
-    for h in (_HttpHandler(), _HttpsHandler(), urllib.request.HTTPRedirectHandler(),
+    for h in (HttpHandler(), HttpsHandler(), urllib.request.HTTPRedirectHandler(),
               urllib.request.HTTPErrorProcessor(), urllib.request.HTTPDefaultErrorHandler()):
         o.add_handler(h)
     return o
@@ -93,16 +135,17 @@ def fetch_public(uri: str, seconds: float = FETCH_SECONDS, opener=None) -> Optio
         parts = urllib.parse.urlsplit(uri)
         if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
             return None
-        until = time.monotonic() + seconds
         req = urllib.request.Request(urllib.parse.quote(uri, safe="%/:=&?~#+!$,;'@()*[]"), headers={"User-Agent": "flpcr-engine/1.0"})
-        with (opener or _opener()).open(req, timeout=min(seconds, 10.0)) as r:
+        with _Deadline(seconds) as deadline, (opener or _opener(deadline)).open(req, timeout=min(seconds, 10.0)) as r:
             body = b""
             while True:
                 chunk = r.read1(65536)
+                if deadline.passed or time.monotonic() > deadline.until:
+                    return None  # also when the cut connection looks like the end of the file
                 if not chunk:
                     return body
                 body += chunk
-                if len(body) > MAX_BYTES or time.monotonic() > until:
+                if len(body) > MAX_BYTES:
                     return None
     except Exception:  # noqa: BLE001 -- a file that cannot be had, whatever the reason
         return None

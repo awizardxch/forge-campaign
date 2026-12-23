@@ -548,7 +548,8 @@ arithmetic is exact rational; the only rounding is a floor of a holder's cumulat
   answers the same three calls (`coin_state`, `children`, `coin_spend`) from a full node or coinset.org,
   with caching. `Combined` joins it to an LP source. The hosted service reads the same evidence with
   `flpcr/nft_crawl.py` `CollectionCrawl`, which keeps its place on disk and reads only what is new. An
-  NFT whose metadata file cannot be fetched is **undecided**: it is asked for again, holds up no root,
+  NFT whose metadata file cannot be fetched is **undecided**: it is asked for again, also before the
+  campaign starts, holds up no root,
   and counts from the block after the last one read once its file is verified, so no earlier root
   changes.
 - **CAT holdings** for `CAT_HOLD` (`flpcr/cat_crawl.py`, `Source.cat_events`): only a CAT **issued

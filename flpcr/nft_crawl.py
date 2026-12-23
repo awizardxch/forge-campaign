@@ -22,13 +22,16 @@ import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from chia_wallet_sdk import Clvm, CoinState, Constants
 
-from .chain.nfts import (_announced_at_mint, _child_nft, _eve, _is_intermediate_launcher, _is_launcher, _parse,
+from .cat_crawl import TooMany
+from .chain.nfts import (MAX_COST, _announced_at_mint, _child_nft, _eve, _is_intermediate_launcher, _is_launcher, _parse,
                          _puzzle_announcements)
+from .chain.node_reader import NodeTrails
 from .fetch import fetch_public
 from .model import is_burned
 from .sources import HolderEvent
@@ -36,8 +39,10 @@ from .sources import HolderEvent
 CACHE_VERSION = 1
 MAX_URIS = 8  # per NFT: a minter can list any number
 DID_BATCH = 32  # DID spends whose mints are read together
-RETRY_SECONDS = 600.0  # between tries of an undecided file, once the collection is ready
 READY_TRIES = 3  # how often each file is asked for before a collection counts as looked through
+TRY_PAUSE = 60.0  # between those tries: asked back to back, all three would fall in one short outage
+RETRY_SECONDS = 600.0  # between tries of an undecided file once the collection is ready, doubling with each
+RETRY_MAX = 3600.0  # up to this
 NOT_HOLDERS = frozenset({Constants.settlement_payment_hash()})  # and the burned: model.is_burned
 
 Fetch = Callable[[str], Optional[bytes]]
@@ -89,6 +94,7 @@ class CollectionCrawl:
     watching: Dict[bytes, List[bytes]] = field(default_factory=dict)
     files_wanted: bool = False  # a campaign names one of the DID's collections
     files_ready: bool = False
+    asked_at: float = 0.0  # when a campaign or a quote last needed it: files are asked for again only for a while
 
     # --- reading ----------------------------------------------------------------------------
 
@@ -101,6 +107,7 @@ class CollectionCrawl:
             return
         for t in self.nfts.values():
             t.new = t.history[0][0] > self.through  # also one found by an update that was cut short
+        reader = _Whole(reader)
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             ahead = _Ahead(reader, pool if hasattr(reader, "coin_states") else None)
             self._update(reader, limit, max_nfts, progress, ahead)
@@ -125,6 +132,8 @@ class CollectionCrawl:
                 if self.nfts[tips[coin_id]].tip is not None:
                     left[self.nfts[tips[coin_id]].tip] = tips[coin_id]
             tips = left
+            if progress is not None and tips:
+                progress(self)
 
     def _follow_did(self, reader, limit: int, max_nfts, progress, ahead: "_Ahead") -> None:
         if self.did_tip is None:
@@ -150,7 +159,7 @@ class CollectionCrawl:
                 self._mints(reader, Clvm(), did_coin, limit, nxt)  # an allocator keeps everything it ever parsed
             self.did_tip, self.did_ended = tip, ended
             if max_nfts is not None and len(self.nfts) > max_nfts:
-                raise ValueError(f"this DID has minted more than {max_nfts:,} NFTs, too many to follow")
+                raise TooMany(f"this DID has minted more than {max_nfts:,} NFTs, too many to follow")
             if progress is not None:
                 progress(self)
 
@@ -257,21 +266,25 @@ class CollectionCrawl:
     # --- metadata files -----------------------------------------------------------------------
 
     def read_files(self, fetch: Fetch = fetch_public, seconds: float = 20.0, workers: int = 8,
-                   now: Callable[[], float] = time.time) -> None:
-        """Ask for the files still undecided, for at most about `seconds`."""
-        self.files_wanted = True
-        due = [t for t in self.nfts.values() if t.collection is None
-               and (t.new or not self.files_ready or now() - t.tried_at >= RETRY_SECONDS)]
+                   now: Callable[[], float] = time.time, lock=None) -> None:
+        """Ask for the files still undecided that are due, for at most about `seconds`. `lock`: held only
+        while the crawl is touched, for a caller that lets others read it while the files are awaited."""
+        lock = lock if lock is not None else nullcontext()
+        with lock:
+            self.files_wanted = True
+            due = [t for t in self.nfts.values() if self._file_wait(t, now()) <= 0]
         due.sort(key=lambda t: t.tries)
+        until = time.monotonic() + seconds
 
         def look(t: NftTrack) -> Optional[str]:
             for uri in t.uris:
+                if time.monotonic() > until:
+                    return None
                 body = fetch(uri)
                 if body is not None and hashlib.sha256(body).digest() == t.file_hash:
                     return named_collection(body)
             return None
 
-        until = time.monotonic() + seconds
         pool = ThreadPoolExecutor(max_workers=max(1, workers))
         try:
             for i in range(0, len(due), workers * 4):
@@ -280,21 +293,38 @@ class CollectionCrawl:
                     break
                 jobs = {pool.submit(look, t): t for t in due[i:i + workers * 4]}
                 done, late = wait(jobs, timeout=left)
-                for job in late:  # a server that never finishes answering is a try too
-                    if job.running():
-                        jobs[job].tries, jobs[job].tried_at = jobs[job].tries + 1, now()
-                for job in done:
-                    t, got = jobs[job], job.result()
-                    t.tries, t.tried_at = t.tries + 1, now()
-                    if got is not None:
-                        t.collection = got
-                        # Roots up to `through` were scored without it: count it from there, so none of
-                        # them changes. Before the first root there is nothing to keep.
-                        t.counts_from = self.through + 1 if self.files_ready and not t.new else 0
+                with lock:
+                    for job in late:  # a server that never finishes answering is a try too
+                        if job.running():
+                            jobs[job].tries, jobs[job].tried_at = jobs[job].tries + 1, now()
+                    for job in done:
+                        t, got = jobs[job], job.result()
+                        t.tries, t.tried_at = t.tries + 1, now()
+                        if got is not None:
+                            t.collection = got
+                            # Roots up to `through` were scored without it: count it from there, so none of
+                            # them changes. Before the first root there is nothing to keep.
+                            t.counts_from = self.through + 1 if self.files_ready and not t.new else 0
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-        if not self.files_ready and all(t.collection is not None or t.tries >= READY_TRIES for t in self.nfts.values()):
-            self.files_ready = True
+        with lock:
+            for t in self.nfts.values():
+                t.new = False  # from here on an answer may have been given without the ones still undecided
+            if not self.files_ready and all(t.collection is not None or t.tries >= READY_TRIES for t in self.nfts.values()):
+                self.files_ready = True
+
+    def _file_wait(self, t: NftTrack, now: float) -> float:
+        """Seconds until the NFT's file may be asked for (again); infinite when it is decided."""
+        if t.collection is not None:
+            return float("inf")
+        if t.tries == 0:
+            return 0.0
+        pause = TRY_PAUSE if not self.files_ready else min(RETRY_MAX, RETRY_SECONDS * 2 ** min(10, max(0, t.tries - READY_TRIES)))
+        return max(0.0, t.tried_at + pause - now)
+
+    def file_wait(self, now: float) -> float:
+        """Seconds until some file may be asked for; infinite when none is undecided."""
+        return min((self._file_wait(t, now) for t in self.nfts.values()), default=float("inf"))
 
     @property
     def undecided(self) -> int:
@@ -325,7 +355,7 @@ class CollectionCrawl:
                 "did_tip": self.did_tip and self.did_tip.hex(), "did_ended": self.did_ended,
                 "nfts": {k.hex(): t.to_json() for k, t in self.nfts.items()},
                 "watching": {k.hex(): [x.hex() for x in v] for k, v in self.watching.items()},
-                "files_wanted": self.files_wanted, "files_ready": self.files_ready}
+                "files_wanted": self.files_wanted, "files_ready": self.files_ready, "asked_at": self.asked_at}
 
     @classmethod
     def from_json(cls, data: dict) -> "CollectionCrawl":
@@ -333,7 +363,7 @@ class CollectionCrawl:
                    bytes.fromhex(data["did_tip"]) if data["did_tip"] else None, bool(data["did_ended"]),
                    {bytes.fromhex(k): NftTrack.from_json(v) for k, v in data["nfts"].items()},
                    {bytes.fromhex(k): [bytes.fromhex(x) for x in v] for k, v in data["watching"].items()},
-                   bool(data["files_wanted"]), bool(data["files_ready"]))
+                   bool(data["files_wanted"]), bool(data["files_ready"]), float(data.get("asked_at") or 0.0))
 
 
 def _file_of(nft) -> Tuple[Optional[bytes], List[str]]:
@@ -344,6 +374,33 @@ def _file_of(nft) -> Tuple[Optional[bytes], List[str]]:
     if meta is None or not meta.metadata_hash:
         return None, []
     return bytes(meta.metadata_hash), [str(u) for u in meta.metadata_uris][:MAX_URIS]
+
+
+class _Whole:
+    """A reader whose empty child lists are checked. A node that has not seen a spend yet answers that it
+    made nothing, and a DID or a mint would be taken to have ended there for good."""
+
+    def __init__(self, reader):
+        self._reader = reader
+
+    def __getattr__(self, name):
+        return getattr(self._reader, name)
+
+    def children(self, coin_id: bytes) -> List[CoinState]:
+        kids = self._reader.children(coin_id)
+        if not kids:
+            spend = self._reader.coin_spend(coin_id)
+            if spend is not None and _creates(spend):
+                raise NodeTrails(f"coin {coin_id.hex()[:12]}… is spent, and the node does not show what it created yet; "
+                                 "trying again shortly")
+        return kids
+
+
+def _creates(spend) -> bool:
+    """Whether a spend creates any coin (a melted singleton's may not)."""
+    clvm = Clvm()
+    out = clvm.deserialize(spend.puzzle_reveal).run(clvm.deserialize(spend.solution), MAX_COST, False)
+    return any(c.parse_create_coin() is not None for c in out.value.to_list())
 
 
 class _Ahead:

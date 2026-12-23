@@ -1,11 +1,16 @@
 """Who holds what a CAT_HOLD or NFT_HOLD campaign rewards: the two crawls (flpcr.cat_crawl,
-flpcr.nft_crawl), kept on disk, brought up to date when an answer needs it, and first read in the
-background, since a collection or a CAT with years of history takes minutes to hours.
+flpcr.nft_crawl), kept on disk, brought up to date when an answer needs it, and read by one thread of
+their own when that takes long: a collection or a CAT with years of history takes minutes to hours.
 
   * `check(campaign)` is asked at quote time. It starts the first read and refuses the campaign, saying
     how far it is, until every holder is known. So no campaign is created that cannot be scored;
-  * `events` answers only up to the height read. An answer that would need more than the node can show
-    raises `NotReady`, and the caller tries again on its next pass: a root is late, never wrong.
+  * `events` is asked for a campaign that exists. It answers only up to the height read. An answer that
+    would need more than the node can show, or a long read, raises `NotReady` at once, and the caller
+    tries again on its next pass: a root is late, never wrong, and nobody else's waits for it.
+
+A quote is only somebody asking. The limits on size and on how many may wait are for quotes, and a
+refused quote drops nothing but its own unfinished read: what a campaign is scored from is never
+limited, refused or deleted, also when its files were lost and it is read again.
 """
 
 from __future__ import annotations
@@ -16,14 +21,17 @@ import pathlib
 import sys
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .cat_crawl import CatCrawl, Incomplete, NotSingleIssuance, find_issuance
+from .cat_crawl import CatCrawl, Incomplete, NotSingleIssuance, TooMany, find_issuance
+from .chain.nfts import _is_launcher
 from .chain.node_reader import NodeReader, NodeTrails
 from .fetch import fetch_public
 from .lp_crawl import Rpc
 from .model import Campaign, Kind
-from .nft_crawl import CollectionCrawl
+from .nft_crawl import CollectionCrawl, _Whole
 from .sources import HolderEvent
 
 # One file a CAT, <asset id>.json: `CatCrawl.to_list`, written by scripts/holder_list.py. A first read
@@ -31,28 +39,53 @@ from .sources import HolderEvent
 LISTS = pathlib.Path(__file__).resolve().parents[1] / "registry" / "holder_lists"
 MAX_NFTS = 10_000  # a new campaign's DID may have minted
 MAX_CAT_COINS = 100_000  # a new campaign's CAT may ever have had
+MAX_WAITING = 8  # targets of quotes being read or waiting for it
+INLINE_BLOCKS = 384  # about two hours: the most the caller's own thread catches up on
+LOCK_SECONDS = 5.0  # how long an answer waits for a read of its target under way
 SAVE_EVERY = 30.0
 KEEP_REFUSAL = 600.0
+SWEEP_EVERY = 60.0  # looks for files due to be asked for again
+KEEP_ASKING = 45 * 86400.0  # after the last quote or campaign that needed them (a campaign starts at most 30 days ahead)
 
 
 class NotReady(NodeTrails):
     """The holders are not known up to the height asked for yet: ask again."""
 
 
+class _GiveWay(Exception):
+    """A quote's read stops where it is: a campaign's is waiting."""
+
+
+@dataclass
+class _Job:
+    files: bool
+    live: bool  # a campaign needs it, not only a quote
+    order: int
+    due: float = 0.0  # not before this (time.monotonic)
+    failures: int = 0
+
+
 class HolderIndex:
     def __init__(self, rpc: Rpc, cache_dir: pathlib.Path, margin: int = 32, hints: Optional[Callable[[bytes], Optional[bytes]]] = None,
                  fetch=fetch_public, background: bool = True, workers: int = 4, lists: pathlib.Path = LISTS):
         """`margin`: blocks behind the node's tip that are read (roots end at least as far back).
-        `hints`: asset id -> a coin to look for its issuance from; it need not be right."""
+        `hints`: asset id -> a coin to look for its issuance from; it need not be right.
+        `background`: False reads everything on the caller's thread, however long it takes."""
         self.rpc, self.dir, self.margin, self.hints = rpc, pathlib.Path(cache_dir), max(0, margin), hints
         self.fetch, self.background, self.workers = fetch, background, workers
+        self.clock, self.sleep = time.time, time.sleep
         self.lists, self._whole = pathlib.Path(lists), set()  # `_whole`: CATs whose whole history is wanted
         self.dir.mkdir(parents=True, exist_ok=True)
         self._crawls: Dict[Tuple[str, bytes], object] = {}
+        # A target's lock is held while its crawl is read or changed. `_guard` is for the maps here, is
+        # held briefly, and is only ever taken after a target's lock, never before one.
         self._locks: Dict[Tuple[str, bytes], threading.RLock] = {}
-        self._guard = threading.Lock()
-        self._first_reads = threading.Semaphore(1)  # one long read at a time: the node serves claims too
-        self._running: Dict[Tuple[str, bytes], bool] = {}
+        self._guard = threading.RLock()
+        self._wake = threading.Condition(self._guard)
+        self._live: Set[Tuple[str, bytes]] = set()  # targets a campaign has asked for
+        self._jobs: Dict[Tuple[str, bytes], _Job] = {}
+        self._orders = 0
+        self._started = False
         self._refused: Dict[Tuple[str, bytes], Tuple[str, float]] = {}
         self._saved: Dict[Tuple[str, bytes], float] = {}
 
@@ -65,15 +98,28 @@ class HolderIndex:
         with self._guard:
             return self._locks.setdefault(key, threading.RLock())
 
+    @contextmanager
+    def _held(self, key):
+        """The target's lock, for an answer: not waited for long, since a read may hold it."""
+        lock = self._lock(key)
+        if not lock.acquire(timeout=LOCK_SECONDS):
+            raise NotReady(self._progress(key))
+        try:
+            yield
+        finally:
+            lock.release()
+
     def _load(self, key):
-        if key not in self._crawls and self._path(key).exists():
-            try:
-                data = json.loads(self._path(key).read_text())
-                self._crawls[key] = (CatCrawl if key[0] == "cat" else CollectionCrawl).from_json(data)
-            except (ValueError, KeyError, TypeError, IndexError) as e:
-                print(f"flpcr: {self._path(key).name} cannot be read ({type(e).__name__}); reading the chain again",
-                      file=sys.stderr, flush=True)
-        return self._crawls.get(key)
+        with self._guard:
+            if key not in self._crawls and self._path(key).exists():
+                try:
+                    data = json.loads(self._path(key).read_text())
+                    self._crawls[key] = (CatCrawl if key[0] == "cat" else CollectionCrawl).from_json(data)
+                except (ValueError, KeyError, TypeError, IndexError) as e:
+                    print(f"flpcr: {self._path(key).name} cannot be read ({type(e).__name__}); reading the chain again",
+                          file=sys.stderr, flush=True)
+                    self._path(key).unlink(missing_ok=True)
+            return self._crawls.get(key)
 
     def _save(self, key, every: float = 0.0) -> None:
         if every and time.monotonic() - self._saved.get(key, 0.0) < every:
@@ -83,28 +129,41 @@ class HolderIndex:
         os.replace(tmp, self._path(key))
         self._saved[key] = time.monotonic()
 
+    def _drop(self, key) -> None:
+        """Forget a target's crawl and its file. The caller holds its lock."""
+        with self._guard:
+            self._crawls.pop(key, None)
+            self._path(key).unlink(missing_ok=True)
+
     # --- reading ----------------------------------------------------------------------------
 
     def settled(self) -> int:
         return int(self.rpc("get_blockchain_state", {})["blockchain_state"]["peak"]["height"]) - self.margin
 
-    def _read(self, key, limit: int, files: bool, first: bool) -> None:
+    def _read(self, key, limit: int, files: bool, limited: bool, seconds: float) -> None:
+        """Every spend up to `limit`, and the files due, for about `seconds`. The caller holds its lock."""
         kind, target = key
         crawl = self._load(key)
-        progress = lambda _c: self._save(key, SAVE_EVERY)  # noqa: E731
+
+        def progress(_c) -> None:
+            self._save(key, SAVE_EVERY)
+            if self._must_give_way(key):
+                raise _GiveWay()
+
         if kind == "cat":
             if crawl is None:
                 crawl = self._from_list(key, limit)
             if crawl is None:
                 hint = self.hints(target) if self.hints else None
                 crawl = self._crawls[key] = CatCrawl(target, find_issuance(self.rpc, target, hint))
-            crawl.update(self.rpc, limit, self.workers, MAX_CAT_COINS if first else None, progress)
+            crawl.update(self.rpc, limit, self.workers, MAX_CAT_COINS if limited else None, progress)
         else:
             if crawl is None:
                 crawl = self._crawls[key] = CollectionCrawl(target)
-            crawl.update(NodeReader(self.rpc), limit, MAX_NFTS if first else None, progress, self.workers)
+            crawl.asked_at = self.clock()
+            crawl.update(NodeReader(self.rpc), limit, MAX_NFTS if limited else None, progress, self.workers)
             if files or crawl.files_wanted:
-                crawl.read_files(self.fetch, seconds=60.0 if first else 15.0)
+                crawl.read_files(self.fetch, seconds, now=self.clock)
         self._save(key)
 
     def _from_list(self, key, limit: int) -> Optional[CatCrawl]:
@@ -128,56 +187,146 @@ class HolderIndex:
     def _ready(crawl, files: bool) -> bool:
         return crawl is not None and crawl.through >= 0 and (not files or crawl.files_ready)
 
-    def _first_read(self, key, files: bool) -> None:
-        """The first read of a target, however long it takes, in passes that can be cut short."""
-        try:
-            with self._first_reads:
-                failures = 0
-                while not self._ready(self._crawls.get(key), files):
-                    try:
-                        with self._lock(key):
-                            self._read(key, self.settled(), files, first=True)
-                        failures = 0
-                    except ValueError as e:  # NotSingleIssuance, too many: asking again changes nothing
-                        self._refused[key] = (str(e), time.monotonic())
-                        self._crawls.pop(key, None)
-                        self._path(key).unlink(missing_ok=True)
-                        return
-                    except Exception as e:  # noqa: BLE001 -- the node; what was read is kept
-                        if not self.background:
-                            raise
-                        failures += 1
-                        print(f"flpcr: holders of {key[0]} {key[1].hex()[:12]}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-                        if failures >= 10:
-                            return  # the next ask starts it again
-                        time.sleep(min(60, 5 * failures))
-        finally:
-            self._running.pop(key, None)
+    # --- long reads, one at a time: the node serves claims too -----------------------------------
 
-    def _want(self, key, files: bool):
-        """The crawl, once its first read is done. Raises until then."""
+    def start(self) -> None:
+        """The two threads: long reads, and files to ask for again. Started by the first long read, or by
+        the service, so files are asked for after a restart too, before the campaign's first root."""
         with self._guard:
+            if self._started or not self.background:
+                return
+            self._started = True
+        for loop in (self._work, self._sweep):
+            threading.Thread(target=loop, name=f"holders{loop.__name__}", daemon=True).start()
+
+    def _ask(self, key, files: bool, live: bool) -> None:
+        """Have the target read up to now: queued, or here and now without `background`."""
+        if not self.background:
+            self._read_here(key, files, live)
+            return
+        with self._guard:
+            job = self._jobs.get(key)
+            if job is None:
+                if not live and sum(not j.live for j in self._jobs.values()) >= MAX_WAITING:
+                    raise NotReady("too many collections and CATs are being read for the first time; try again in a while")
+                self._orders += 1
+                job = self._jobs[key] = _Job(files, live, self._orders)
+            job.files, job.live = job.files or files, job.live or live
+            self._wake.notify_all()
+        self.start()
+
+    def _pass(self, key, files: bool) -> Optional[float]:
+        """One pass over a target. None when all of it is read, else the seconds to wait before the next."""
+        with self._lock(key):
             crawl = self._load(key)
-            if self._ready(crawl, files):
-                return crawl
-            why, at = self._refused.get(key, ("", 0.0))
-            if why:
-                if time.monotonic() - at < KEEP_REFUSAL:
-                    raise ValueError(why)
-                self._refused.pop(key, None)
-            start = key not in self._running
-            if start:
-                self._running[key] = True
-        if start:
-            if self.background:
-                threading.Thread(target=self._first_read, args=(key, files), daemon=True).start()
+            limited = key not in self._live and (crawl is None or crawl.through < 0)
+            self._read(key, self.settled(), files, limited, 60.0)
+            crawl = self._crawls[key]
+            return None if self._ready(crawl, files) else crawl.file_wait(self.clock())
+
+    def _refuse(self, key, why: str) -> None:
+        """A quote's target cannot be used. Only a first read that never finished goes."""
+        with self._lock(key):
+            crawl = self._load(key)
+            if crawl is None or crawl.through < 0:
+                self._drop(key)
+        with self._guard:
+            now = time.monotonic()
+            self._refused = {k: v for k, v in self._refused.items() if now - v[1] < KEEP_REFUSAL}
+            self._refused[key] = (why, now)
+
+    def _read_here(self, key, files: bool, live: bool) -> None:
+        while True:
+            try:
+                wait = self._pass(key, files)
+            except NotSingleIssuance as e:
+                if live:
+                    raise NotReady(f"this CAT's holders cannot be read now: {e}") from e
+                self._refuse(key, str(e))
+                raise
+            if wait is None:
+                return
+            self.sleep(wait)
+
+    def _next(self) -> Optional[Tuple[str, bytes]]:
+        now = time.monotonic()
+        due = [(not j.live, j.order, k) for k, j in self._jobs.items() if j.due <= now]
+        return min(due)[2] if due else None
+
+    def _must_give_way(self, key) -> bool:
+        with self._guard:
+            now = time.monotonic()
+            return key not in self._live and any(j.live and j.due <= now for j in self._jobs.values())
+
+    def _work(self) -> None:
+        while True:
+            with self._guard:
+                key = self._next()
+                if key is None:
+                    now = time.monotonic()
+                    self._wake.wait(min((max(0.05, j.due - now) for j in self._jobs.values()), default=None))
+                    continue
+            self._turn(key)
+
+    def _turn(self, key) -> None:
+        """One pass of a queued read, and what becomes of it."""
+        job = self._jobs[key]
+        wait: Optional[float] = 0.0
+        try:
+            wait = self._pass(key, job.files)
+            job.failures = 0
+            if wait is None and not self._ready(self._crawls.get(key), job.files):
+                wait = 0.0  # its files were asked for meanwhile
+        except _GiveWay:
+            pass
+        except Exception as e:  # noqa: BLE001 -- the node, mostly; what was read is kept
+            with self._guard:
+                live = key in self._live
+            if isinstance(e, NotSingleIssuance) and not live:  # asking again changes nothing
+                self._refuse(key, str(e))
+                wait = None
+            elif not isinstance(e, TooMany):  # a limit met just as a campaign asked: read on without it
+                job.failures += 1
+                print(f"flpcr: holders of {key[0]} {key[1].hex()[:12]}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                wait = min(60.0, 5.0 * job.failures) if live or job.failures < 10 else None  # a quote's next ask starts it again
+        with self._guard:
+            if wait is None:
+                self._jobs.pop(key, None)
             else:
-                self._first_read(key, files)
-                if self._ready(self._crawls.get(key), files):
-                    return self._crawls[key]
-                if key in self._refused:
-                    raise ValueError(self._refused[key][0])
-        raise NotReady(self._progress(key))
+                job.due = time.monotonic() + wait
+
+    def _sweep(self) -> None:
+        for path in self.dir.glob("nft-*.json"):
+            try:
+                self._load(("nft", bytes.fromhex(path.stem[4:])))
+            except (ValueError, OSError):
+                continue
+        while True:
+            try:
+                self.retry_files()
+            except Exception as e:  # noqa: BLE001 -- the next sweep tries again
+                print(f"flpcr: metadata files: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            time.sleep(SWEEP_EVERY)
+
+    def retry_files(self) -> None:
+        """Ask again for the files nobody served yet, also while no root needs the collection. One found
+        before a campaign starts costs its holder nothing. Answers are not held up meanwhile."""
+        with self._guard:
+            crawls = [(k, c) for k, c in self._crawls.items() if k[0] == "nft"]
+        for key, crawl in crawls:
+            now = self.clock()
+            lock = self._lock(key)
+            if not lock.acquire(timeout=LOCK_SECONDS):
+                continue  # being read: the files are asked for there
+            try:
+                due = crawl.files_wanted and crawl.files_ready and now - crawl.asked_at < KEEP_ASKING and crawl.file_wait(now) <= 0
+            finally:
+                lock.release()
+            if due:
+                crawl.read_files(self.fetch, 30.0, now=self.clock, lock=lock)
+                with lock:
+                    if self._crawls.get(key) is crawl:
+                        self._save(key)
 
     def _progress(self, key) -> str:
         crawl = self._crawls.get(key)
@@ -188,56 +337,122 @@ class HolderIndex:
         return (f"still reading this collection ({n:,} NFTs found so far"
                 + (f", {left:,} metadata files to check" if left and crawl.files_wanted else "") + "); try again in a few minutes")
 
-    def _at(self, key, files: bool, before: int):
-        """The crawl with every spend below `before` read."""
-        crawl = self._want(key, files)
-        if crawl.through < before - 1:
-            with self._lock(key):
-                if crawl.through < before - 1:
-                    limit = self.settled()
-                    if limit < before - 1:
-                        raise NotReady(f"the node shows blocks up to {limit + self.margin}, and the holders are needed up to {before - 1}")
-                    self._read(key, limit, files, first=False)
-        return crawl
-
     # --- what campaigns ask -------------------------------------------------------------------
+
+    def _at(self, key, files: bool, before: int):
+        """A campaign's crawl with every spend below `before` read. Raises NotReady, never waits long."""
+        with self._guard:
+            self._live.add(key)
+            crawl = self._load(key)
+        if not self._ready(crawl, files):
+            self._ask(key, files, True)
+            crawl = self._crawls.get(key)
+            if not self._ready(crawl, files) or self.background:
+                raise NotReady(self._progress(key))
+        if crawl.through < before - 1:
+            limit = self.settled()
+            if limit < before - 1:
+                raise NotReady(f"the node shows blocks up to {limit + self.margin}, and the holders are needed up to {before - 1}")
+            if self.background and limit - crawl.through > INLINE_BLOCKS:
+                self._ask(key, files, True)
+                raise NotReady(f"the holders are read up to block {crawl.through:,} and needed up to {before - 1:,}; catching up")
+            with self._held(key):
+                if crawl.through < before - 1:
+                    self._read(key, limit, files, False, 15.0)
+        return crawl
 
     def cat_events(self, asset_id: bytes, before: int, since: int = 0) -> List[HolderEvent]:
         """`since`: the first block the answer is for. A crawl that began from a list later than it is
         dropped for one of the CAT's whole history."""
         key = ("cat", asset_id)
-        with self._lock(key):
-            crawl = self._load(key)
-            if crawl is not None and crawl.base > since:
-                self._whole.add(key)
-                self._crawls.pop(key)
-                self._path(key).unlink(missing_ok=True)
+        crawl = self._load(key)
+        if self._ready(crawl, False) and crawl.base > since:
+            with self._held(key):
+                if self._crawls.get(key) is crawl:
+                    self._whole.add(key)
+                    self._drop(key)
         crawl = self._at(key, False, before)
-        with self._lock(key):
+        with self._held(key):
             return crawl.events(before)
 
     def nft_events(self, target: bytes, collection: Optional[Tuple[bytes, str]], before: int) -> List[HolderEvent]:
         did, named = collection if collection else (target, None)
         key = ("nft", did)
         crawl = self._at(key, named is not None, before)
-        with self._lock(key):
+        with self._held(key):
             return crawl.events(named, before)
+
+    # --- what quotes ask ------------------------------------------------------------------------
+
+    def _for_quote(self, key, files: bool):
+        """The target's crawl, read close to the tip. Raises until then, or a ValueError if it cannot be used."""
+        crawl = self._load(key)
+        if not self._ready(crawl, files):
+            why, at = self._refused.get(key, ("", 0.0))
+            if why and time.monotonic() - at < KEEP_REFUSAL:
+                raise ValueError(why)
+            if key[0] == "nft":
+                if crawl is None:
+                    self._must_be_did(key[1])
+                elif crawl.through >= 0 and len(crawl.nfts) > MAX_NFTS:
+                    raise TooMany(f"this DID has minted more than {MAX_NFTS:,} NFTs, too many to check the files of")
+            self._ask(key, files, False)
+            crawl = self._crawls.get(key)
+            if not self._ready(crawl, files) or self.background:
+                raise NotReady(self._progress(key))
+        if self.settled() - crawl.through > INLINE_BLOCKS:
+            self._ask(key, files, False)
+            if self.background:
+                raise NotReady(f"the holders were last read at block {crawl.through:,}; catching up, try again in a few minutes")
+        return crawl
+
+    def _must_be_did(self, did: bytes) -> None:
+        """Refuse what is not a DID before it takes a place in the queue: a few reads."""
+        reader = _Whole(NodeReader(self.rpc))
+        state = reader.coin_states([did])[did]
+        if state is None or not _is_launcher(state.coin) or state.spent_height is None:
+            raise ValueError("no DID with this id is on chain: check the minting DID")
+        eve = next((c for c in reader.children(did) if c.coin.amount % 2 == 1), None)
+        if eve is None:
+            raise NotReady("the node does not show this DID's first coin yet; try again shortly")
+        if eve.spent_height is None or CollectionCrawl(did)._next_did(reader, eve) is None:
+            raise ValueError("this id is not a DID that has minted an NFT: check the minting DID")
 
     def check(self, campaign: Campaign) -> None:
         """Raises unless every holder of the campaign's target can be read, and there is one."""
-        if campaign.kind == Kind.CAT_HOLD:
-            crawl = self._want(("cat", campaign.target), False)
-            with self._lock(("cat", campaign.target)):
-                held = crawl.balances()
-            if not held:
-                raise ValueError("nobody holds this CAT")
-        elif campaign.kind == Kind.NFT_HOLD:
-            did, named = campaign.params.collection or (campaign.target, None)
-            crawl = self._want(("nft", did), named is not None)
-            with self._lock(("nft", did)):
-                found = crawl.members(named)
-            if not found:
-                raise ValueError("no NFT of this collection was found: check the minting DID and the collection id")
+        if campaign.kind == Kind.LP_HOLD:
+            return
+        try:
+            if campaign.kind == Kind.CAT_HOLD:
+                key = ("cat", campaign.target)
+                crawl = self._for_quote(key, False)
+                with self._held(key):
+                    held = crawl.balances()
+                if not held:
+                    raise ValueError("nobody holds this CAT")
+            else:
+                did, named = campaign.params.collection or (campaign.target, None)
+                key = ("nft", did)
+                crawl = self._for_quote(key, named is not None)
+                with self._held(key):
+                    crawl.asked_at = self.clock()
+                    found = crawl.members(named)
+                if not found:
+                    raise ValueError("no NFT of this collection was found: check the minting DID and the collection id")
+        except (NodeTrails, ValueError):
+            raise
+        except Exception as e:  # noqa: BLE001 -- the node: nothing is wrong with the campaign
+            if not self.background:
+                raise
+            raise NotReady(f"the node did not answer ({type(e).__name__}); try again shortly") from e
+
+    def undecided_files(self, campaign: Campaign) -> int:
+        """How many of the DID's NFTs have a metadata file nobody serves: whether they are of the campaign's
+        collection is not known, and they earn nothing until it is."""
+        if campaign.kind != Kind.NFT_HOLD or not campaign.params.collection:
+            return 0
+        crawl = self._crawls.get(("nft", campaign.params.collection[0]))
+        return crawl.undecided if crawl is not None else 0
 
 
 __all__ = ["HolderIndex", "NotReady", "NotSingleIssuance"]
