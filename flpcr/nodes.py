@@ -22,6 +22,11 @@ at once ("are we calling to many thins from coinset and need to stagger api call
   * a read asked again waits longer each round, with jitter, so threads that failed together do
     not all come back in the same second.
 
+Owner, 2026-12-22: coinset answers from several nodes at different heights. The service was served
+one 28 blocks behind for minutes while the same RPC without the key answered from a fresher one, and
+every claim was refused as "not pushed after 20 tries". So a caller that needs a fresh node asks each
+way there is to one (`routes`), and names the one that was (`prefer`): a push goes there first.
+
 Nodes come from the environment only (FLPCR_NODE_URL, FLPCR_NODE_FAILOVER_URLS), never from a
 request. A fallback that is not a plain https URL is ignored: no credentials, no query string.
 """
@@ -43,6 +48,16 @@ Rpc = Callable[[str, dict], dict]
 
 # Reads a second a NodeSet from the environment allows, when FLPCR_NODE_RPS is not set.
 DEFAULT_RATE = 15.0
+
+# How long a route found fresh is pushed through first.
+PREFER_SECONDS = 60.0
+
+# A push refused so may only mean the node trails the chain: it has not seen the coin's block yet, or
+# the height the spend names. Another node may take it.
+BEHIND_REFUSALS = ("UNKNOWN_UNSPENT", "ASSERT_HEIGHT_ABSOLUTE_FAILED")
+
+# One way to a node: its URL, and whether coinset's key goes along.
+Route = Tuple[str, bool]
 
 # What "did not answer" means: the request never got an answer worth reading.
 NO_ANSWER = (urllib.error.URLError, TimeoutError, ConnectionError, OSError)
@@ -87,6 +102,7 @@ class NodeSet:
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)  # tests: record, don't wait
     _pace_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     _next_read: float = field(default=0.0, repr=False, compare=False)
+    _preferred: Optional[Tuple[Route, float]] = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_env(cls, env, primary: str, **kw) -> "NodeSet":
@@ -121,8 +137,31 @@ class NodeSet:
         return (f"{hosts[0]}" + (f" (+ fallback {', '.join(hosts[1:])})" if hosts[1:] else "")
                 + (", coinset key set" if self.coinset_key else ""))
 
+    def _keyed(self, url: str) -> bool:
+        return bool(self.coinset_key and is_coinset(url) and not self.key_refused)
+
+    def routes(self) -> List[Route]:
+        """Every way to a node, the usual one first: each URL, and coinset also without the key, which
+        reaches other nodes than the key does."""
+        out: List[Route] = []
+        for url in self.urls:
+            out.append((url, self._keyed(url)))
+            if self._keyed(url):
+                out.append((url, False))
+        return out
+
+    def ask(self, route: Route, endpoint: str, body: dict) -> dict:
+        """One read by one route, no fallback."""
+        self._pace()
+        url, keyed = route
+        return self._send(url, endpoint, body) if keyed else self._send_once(url, endpoint, body, False)
+
+    def prefer(self, route: Optional[Route]) -> None:
+        """The route a caller just found fresh: pushes go there first for the next minute."""
+        self._preferred = None if route is None else (route, time.monotonic())
+
     def _send(self, url: str, endpoint: str, body: dict) -> dict:
-        keyed = bool(self.coinset_key and is_coinset(url) and not self.key_refused)
+        keyed = self._keyed(url)
         try:
             return self._send_once(url, endpoint, body, keyed)
         except urllib.error.HTTPError as e:
@@ -163,19 +202,33 @@ class NodeSet:
         """A push: the first node that answers gives the verdict; once one has taken the bundle, the
         other nodes are sent it too (their answers, or silence, change nothing)."""
         last: Optional[BaseException] = None
-        for i, url in enumerate(self.urls):
+        refused: Optional[dict] = None
+        routes: List[Route] = [(url, self._keyed(url)) for url in self.urls]
+        preferred = self._preferred
+        if preferred is not None and time.monotonic() - preferred[1] <= PREFER_SECONDS:
+            routes = [preferred[0], *(r for r in routes if r != preferred[0])]
+
+        def send(route: Route) -> dict:
+            return self._send(route[0], endpoint, body) if route[1] else self._send_once(route[0], endpoint, body, False)
+
+        for i, route in enumerate(routes):
             try:
-                verdict = self._send(url, endpoint, body)
+                verdict = send(route)
             except NO_ANSWER as e:
                 last = e
                 continue
             if verdict.get("success"):
-                for other in self.urls[i + 1:]:
+                for other in routes[i + 1:]:
                     try:
-                        self._send(other, endpoint, body)
+                        send(other)
                     except Exception:  # noqa: BLE001 -- a spare copy; the verdict is already in
                         pass
-            return verdict
+                return verdict
+            if not any(code in str(verdict.get("error")) for code in BEHIND_REFUSALS):
+                return verdict
+            refused = refused or verdict
+        if refused is not None:
+            return refused
         assert last is not None
         raise last
 
