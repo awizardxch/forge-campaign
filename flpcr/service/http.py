@@ -62,6 +62,8 @@ from typing import Optional
 
 from chia_wallet_sdk import Address
 
+from ..chain.node_reader import NodeTrails
+
 
 def puzzle_hash_of(text: str) -> bytes:
     text = text.strip()
@@ -332,6 +334,8 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                 if type(e).__name__ == "LeaseBusy":
                     return self.send_json(503, {"success": False, "error": str(e), "retry_after": e.retry_after})
                 return self.send_json(400, {"success": False, "error": str(e)})
+            except NodeTrails as e:  # nothing is wrong with the request: the node has a block to catch up with
+                return self.send_json(503, {"success": False, "error": str(e), "retry_after": 20})
             except Exception as e:  # noqa: BLE001
                 traceback.print_exc()
                 return self.send_json(500, {"success": False, "error": f"{type(e).__name__}"})

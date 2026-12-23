@@ -63,7 +63,8 @@ from ..manifest import manifest_hash, publish_manifest, root_to_json
 from ..merkle import claim_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
 from .adopt import AdoptionRefused, Adoptions, adopt
-from .chain import NodeBehind, NodeBusy, PushRefused
+from ..chain.node_reader import NodeTrails
+from .chain import NodeBusy, PushRefused
 from .lease import SingletonLease
 
 # A pushed bundle the node no longer holds is pushed again (FlpcrService._wait_pushed): once this many
@@ -241,8 +242,8 @@ class CampaignService:
         self.operator = operator or (held[0] if held else None)
         self.every = every
         # Roots on demand (owner, 2026-11-28: "build roots on demand as a user who clicks claim is
-        # actually claiming old confirmed rewards after the dispute window"; "we still want
-        # nothing deposited just like merkl does it"). A root goes up when someone asks for one
+        # actually claiming old confirmed rewards after the dispute window"; and holders
+        # deposit nothing). A root goes up when someone asks for one
         # (request_root: a holder's Claim), at most one per `every` blocks, and when a campaign
         # ends (its final root), not on a clock. One root may span any stretch (post_root asks
         # only that it start where the last ended and end by now), so nothing is lost by waiting.
@@ -962,10 +963,10 @@ class CampaignService:
         with self.write_lock:
             if self.lease.busy():  # a quoted create holds the singleton's next generation
                 return None
-            self.follow()  # someone else may have spent it: a dispute, a veto, a rotation
             try:
-                h = self.chain.spend_height()
-            except NodeBehind as e:  # a root built on it would expire before it lands: next pass
+                self.follow()  # someone else may have spent it: a dispute, a veto, a rotation
+                h = self.chain.root_height()
+            except NodeTrails as e:  # a root built on it would expire before it lands: next pass
                 print(f"{self.launcher_id.hex()[:12]}…: root not posted: {e}", flush=True)
                 return None
             end = self.due(h)
@@ -1078,6 +1079,7 @@ class CampaignService:
         double_spend: Optional[PushRefused] = None  # the re-push's DOUBLE_SPEND refusal, once seen
         double_spend_at = 0.0
         in_mempool = getattr(self.chain, "in_mempool", None)
+        landed = getattr(self.chain, "landed", None)
 
         def inputs_spent() -> bool:
             try:
@@ -1095,6 +1097,13 @@ class CampaignService:
             if time.time() > deadline:
                 more = f" (the node's last answer: {last_error})" if last_error is not None else ""
                 raise RuntimeError(f"not confirmed within {wait:.0f} s{more}")
+            if landed is not None and landed(coin_id):
+                # In a block, by two peers' word: nothing to push again and nobody else's spend. The
+                # node taking the next push must show it before anything is built on it.
+                if note is not None:
+                    note("in a block; waiting for the node to show it")
+                time.sleep(poll)
+                continue
             if double_spend is not None:
                 # Nothing more to push: the node holds a coin of it spent. Its own block, or another's.
                 if inputs_spent():

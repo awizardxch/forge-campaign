@@ -4,7 +4,7 @@ Pure and deterministic. Every quantity is an exact rational until a holder's
 cumulative accrual is floored, so two implementations that follow SPEC.md §6
 produce the same root, and anyone can replay a posted root and dispute it.
 
-Claims work like Merkl's: each root lists, per (campaign, holder), everything
+Claims are cumulative: each root lists, per (campaign, holder), everything
 the holder has earned since the campaign started. The distributor pays
 `cumulative - claimed` whenever the holder chooses to claim, so a holder can
 claim after every root, once at the end, or anything between. Because each
@@ -389,7 +389,7 @@ def preview_accrued(
 ) -> Dict[bytes, Dict[bytes, Fraction]]:
     """What every holder has accrued through `end`, counted as `run_epoch` counts it, with no
     root built and `state` untouched: the page's live view between roots (owner, 2026-11-28:
-    "on merkl i was always able to go see my rewards"). Campaign id -> holder -> amount."""
+    a holder can always see their rewards). Campaign id -> holder -> amount."""
     campaigns = [c for c in campaigns if c.distributor_id == state.distributor_id]
     accrued = {cid: dict(v) for cid, v in state.accrued.items()}
     if campaigns:

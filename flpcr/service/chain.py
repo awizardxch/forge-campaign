@@ -9,21 +9,33 @@ aggregated in.
 peak (a spend naming a non-transaction height stays pending, see Forge's
 "spend height is the last tx block").
 
+`NodeChain` reads coins from the Forge router's full-node peers first when it is given them
+(flpcr.peer_reads), and from its node whenever they do not answer. Every push goes to the node, so
+the node has the last word on what a spend may build on:
+
+  * an unspent coin the peers show is used only once the node is well past the block that made it
+    (NODE_HAS_DEPTH); until then the node itself is asked. That a coin is spent is believed at once;
+  * a bundle in a block by the peers' word (`landed`) is waited for, not acted on, until the node
+    shows it too: the next spend builds on its coins;
+  * `spend_height` is the node's own unless the node trails the chain.
+
 `spent(coin_id)` is the service's cheap check that nobody else has moved the
 singleton: one coin-record lookup, never cached for an unspent coin.
 """
 
 from __future__ import annotations
 
+import threading
 import time
 import urllib.error
 from typing import List, Optional, Sequence, Tuple
 
 from chia_wallet_sdk import Coin, CoinSpend, Signature, SpendBundle
 
-from ..chain.node_reader import NodeReader
+from ..chain.node_reader import NodeReader, NodeTrails
 from ..chain.settled import SettledStore
-from ..nodes import NO_ANSWER, as_nodes
+from ..nodes import BEHIND_REFUSALS, NO_ANSWER, as_nodes
+from ..peer_reads import PeerReads, newest_unspent
 
 
 def bundle_json(spends: Sequence[CoinSpend], signature: Signature) -> dict:
@@ -46,7 +58,7 @@ class NodeBusy(PushRefused):
     Nothing about the spends is wrong, so nothing is marked suspect or refused: push again later."""
 
 
-class NodeBehind(NodeBusy):
+class NodeBehind(NodeBusy, NodeTrails):
     """The node's newest block is too old to build a spend on: a spend asserts it lands before
     `h + HEIGHT_WINDOW`, so `h` read from a node that trails the chain by that much is refused
     on push (ASSERT_BEFORE_HEIGHT_ABSOLUTE_FAILED). Owner, 2026-12-18: coinset served the
@@ -59,6 +71,17 @@ STALE_SECONDS = 240
 
 # How many times more the usual node is asked after a stale answer: coinset may answer from another.
 STALE_ASKS = 3
+
+
+# A coin made this many blocks below the node's newest block is one the node has: coinset is several
+# servers, not all at one height.
+NODE_HAS_DEPTH = 4
+
+# How far below the peers' newest block a claim's height is set when the node trails. A peer announces
+# every block, and a spend may name only a height the last TRANSACTION block has reached. Over the
+# 20,000 mainnet blocks to 9,751,439 that block was at most 8 behind the newest. 12 leaves room for
+# the node taking the push to be a few blocks behind the peers, and 20 of the 32-block window to land in.
+PEER_PEAK_MARGIN = 12
 
 
 # What a full node answers when it takes no transactions at all for now.
@@ -78,15 +101,18 @@ def push_refusal(error: str) -> PushRefused:
 
 
 class NodeChain:
-    def __init__(self, node, settled: Optional[SettledStore] = None):
+    def __init__(self, node, settled: Optional[SettledStore] = None, peers: Optional[PeerReads] = None):
         """`node`: a node URL, or a flpcr.nodes.NodeSet (fallback nodes and coinset's key).
         `settled`: where reads that can no longer change are kept across restarts (main passes
-        <FLPCR_CACHE_DIR>/settled-<network>.sqlite)."""
+        <FLPCR_CACHE_DIR>/settled-<network>.sqlite).
+        `peers`: the router's full-node peers, asked before the node for coin reads."""
         self.nodes = as_nodes(node)
         self.url = self.nodes.primary
         self._peak_seen: Optional[int] = None
         self._peak_at = 0.0
-        self.reader = NodeReader(self.rpc, settled, self.settled_height)
+        self.peers = peers
+        self._past_node = threading.local()  # .named: this thread's spend height is past the node's own
+        self.reader = NodeReader(self.read, settled, self.settled_height, two_sources=peers is not None)
 
     def _saw_peak(self, h: int) -> None:
         self._peak_seen, self._peak_at = h, time.monotonic()
@@ -97,9 +123,33 @@ class NodeChain:
             self.peak()
         return None if self._peak_seen is None else self._peak_seen - SETTLE_DEPTH
 
+    def read(self, endpoint: str, body: dict) -> dict:
+        """A coin read: the peers' answer where they give one the node is known to have caught up
+        with, else the node's."""
+        out = self.peers.read(endpoint, body) if self.peers is not None else None
+        if out is not None:
+            newest = newest_unspent(out)
+            if newest == 0 or self._node_has(newest):
+                return out
+        return self.rpc(endpoint, body)
+
+    def _node_has(self, height: int) -> bool:
+        """Whether the node is far enough past `height` to have a coin made there (its height is read
+        at most once a minute)."""
+        if self._peak_seen is None or time.monotonic() - self._peak_at > SETTLE_PEAK_SECONDS:
+            try:
+                self.peak()
+            except Exception:  # noqa: BLE001 -- no height: the read itself goes to the node
+                return False
+        return self._peak_seen is not None and height + NODE_HAS_DEPTH <= self._peak_seen
+
+    def landed(self, coin_id: bytes) -> bool:
+        """Whether two peers show the coin on chain, whatever the node says. Never a reason to build on it."""
+        return self.peers is not None and self.peers.read("get_coin_record_by_name", {"name": "0x" + coin_id.hex()}) is not None
+
     def rpc(self, endpoint: str, body: dict, attempts: int = 3) -> dict:
         if endpoint == "push_tx":  # once, through every node (flpcr.nodes.NodeSet.push)
-            return self.nodes.push(endpoint, body)
+            return self.nodes.push(endpoint, body, every_route=getattr(self._past_node, "named", False))
         return self.nodes.rpc(attempts)(endpoint, body)
 
     def peak(self) -> int:
@@ -112,11 +162,45 @@ class NodeChain:
         return h
 
     def spend_height(self, max_age: float = STALE_SECONDS) -> int:
+        """The height a claim names. The node's own newest transaction block while the node keeps up:
+        it is exact, and the node taking the push has reached it. When its block is old, the peers
+        say which it is: a quiet chain (they are no more than PEER_PEAK_MARGIN further), and the
+        node's height stands; or a node that trails, and the height is the peers' newest block less
+        PEER_PEAK_MARGIN. `push` then tries every route to a node and takes "not that far yet" for the
+        node's state. Without peers, or with peers behind the node: NodeBehind.
+
+        Never for a root (`root_height`)."""
+        self._past_node.named = False
+        try:
+            return self._node_spend_height(max_age)
+        except NO_ANSWER + (NodeBehind,):
+            top = self.peers.peak() if self.peers is not None else None
+            seen = self._peak_seen or 0
+            if top is None or top < seen:
+                raise
+            if top - PEER_PEAK_MARGIN <= seen:
+                return seen
+            self._past_node.named = True
+            return top - PEER_PEAK_MARGIN
+
+    def root_height(self, max_age: float = STALE_SECONDS) -> int:
+        """The height a root post is built at: the usual node's own, refused (NodeBehind) when it is
+        stale. A root pays for every block up to 32 below it (FLPCR_ROOT_MARGIN), from an LP crawl read through this same
+        route; a height from anywhere fresher could close a root over blocks the crawl has not seen."""
+        self._past_node.named = False
+        h, stamp = self._tx_peak(self.rpc)
+        self._saw_peak(h)
+        if time.time() - stamp > max_age:
+            raise NodeBehind(f"the node's newest block ({h}) is {int(time.time() - stamp)} s old: it trails the chain")
+        return h
+
+    def _node_spend_height(self, max_age: float) -> int:
         """The peak to build a spend on: its transaction block, refused (NodeBehind) when that
         block is older than `max_age` seconds, which means the node trails the chain. A stale answer
         is one node's: every other route is asked, then the usual one again (coinset answers from
         several nodes), and the first fresh one is used and pushed through (NodeSet.prefer)."""
         h, stamp = self._tx_peak(self.rpc)
+        self._saw_peak(h)
         age = time.time() - stamp
         self.nodes.prefer(None)
         if age > max_age:
@@ -152,6 +236,9 @@ class NodeChain:
             raise NodeBusy(f"the node did not answer the push ({e}); nothing is known to be spent, "
                            "try again shortly") from e
         if not verdict.get("success"):
+            if getattr(self._past_node, "named", False) and any(code in str(verdict.get("error")) for code in BEHIND_REFUSALS):
+                raise NodeBehind(f"every node this service pushes through trails the chain ({verdict.get('error')}); "
+                                 "trying again shortly")
             raise push_refusal(str(verdict.get("error") or verdict))
         return verdict
 
@@ -179,8 +266,8 @@ class NodeChain:
         return state is not None and state.spent_height is not None
 
     def unspent_at(self, puzzle_hashes: Sequence[bytes]) -> List[Coin]:
-        out = self.rpc("get_coin_records_by_puzzle_hashes",
-                       {"puzzle_hashes": ["0x" + ph.hex() for ph in puzzle_hashes], "include_spent_coins": False})
+        out = self.read("get_coin_records_by_puzzle_hashes",
+                        {"puzzle_hashes": ["0x" + ph.hex() for ph in puzzle_hashes], "include_spent_coins": False})
         coins = []
         for r in out.get("coin_records") or []:
             c = r["coin"]
@@ -190,7 +277,7 @@ class NodeChain:
     def hinted(self, hint: bytes) -> List[Coin]:
         """Every coin, spent or not, created with `hint` as its first memo (the fleet's discovery of
         launches made for this host, flpcr.build_pin.BuildPin.hint)."""
-        out = self.rpc("get_coin_records_by_hint", {"hint": "0x" + hint.hex(), "include_spent_coins": True})
+        out = self.read("get_coin_records_by_hint", {"hint": "0x" + hint.hex(), "include_spent_coins": True})
         coins = []
         for r in out.get("coin_records") or []:
             c = r["coin"]
@@ -211,6 +298,9 @@ class SimChain:
 
     def spend_height(self, max_age: float = STALE_SECONDS) -> int:
         return self.peak()  # the simulator is the chain: never behind
+
+    def root_height(self, max_age: float = STALE_SECONDS) -> int:
+        return self.peak()
 
     def push(self, spends: Sequence[CoinSpend], signature: Signature) -> dict:
         try:

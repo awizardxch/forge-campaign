@@ -1,4 +1,4 @@
-"""When the operator posts a root (owner, 2026-11-28). Mainnet follows Merkl: a root on a schedule
+"""When the operator posts a root (owner, 2026-11-28). On mainnet: a root on a schedule
 (FLPCR_EVERY, 8 hours there) and each campaign's final root. On-demand roots are an option
 (FLPCR_ROOTS=on-demand): a root only when a holder asks (Claim) or a campaign ends, at most one
 per `every` blocks however often anyone asks."""

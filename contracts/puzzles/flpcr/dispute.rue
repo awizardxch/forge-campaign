@@ -1,6 +1,6 @@
 // dispute.rue: anyone contests the pending root by locking a bond.
 //
-// What Merkl does with a dispute token, on Chia coins. The disputer's bundle
+// The stake is a coin. The disputer's bundle
 // spends a coin that creates a bond launcher (bond_launcher.rue) holding
 // exactly `dispute_bond` mojos, curried with this distributor's bond puzzle
 // hash, its id, `disputer_ph` and the pending Merkle root; the launcher creates the bond coin at

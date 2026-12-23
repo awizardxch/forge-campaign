@@ -23,7 +23,7 @@ Proof = Tuple[int, List[bytes]]
 def claim_leaf(distributor_id: bytes, campaign_id: bytes, puzzle_hash: bytes, cumulative: int) -> bytes:
     """The value the puzzle tree-hashes before checking the proof.
 
-    Cumulative, as in Merkl: the same holder appears in every later root with a
+    Cumulative: the same holder appears in every later root with a
     larger number, and the distributor pays the difference from what its claim
     slot records. `distributor_id` keeps a leaf from verifying anywhere else;
     `campaign_id` is there because claims are tracked per campaign, which is

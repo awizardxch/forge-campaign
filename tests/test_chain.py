@@ -1420,7 +1420,7 @@ class TestMalformedHolder(ChainTest):
 
 
 class TestDisputes(ChainTest):
-    """Merkl's dispute, on coins: anyone locks a bond against a pending root;
+    """Bonded disputes: anyone locks a bond against a pending root;
     the guardian or admin settles it. Upheld: the root is revoked and the bond
     refunded. Rejected: the bond is forfeited to the dev multisig and the
     window restarts. A disputed root never activates on its own."""

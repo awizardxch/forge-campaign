@@ -12,7 +12,7 @@ from .clvm import sha256tree
 
 CAMPAIGN_TAG = "flpcr-campaign-v1"
 BPS = 10_000
-# Creation fee, taken out of the deposit as Merkl does: a creator who deposits
+# Creation fee, taken out of the deposit: a creator who deposits
 # 1,000 funds a 970 budget. The distributor curries the same number.
 DEFAULT_FEE_BPS = 300
 BLOCKS_PER_DAY = 4608  # 18.75 s per block
@@ -113,7 +113,7 @@ class Params:
     gates: Tuple[Requirement, ...] = ()
     # Weight multipliers while a requirement is met, stacking up to the cap.
     boosts: Tuple[Boost, ...] = ()
-    boost_cap_bps: int = 25_000  # 2.5x, Merkl's usual ceiling
+    boost_cap_bps: int = 25_000  # 2.5x
     # Fee weighting (SPEC section 6.3): the length, in blocks, of both the
     # campaign-relative buckets the fee budget is split in and the lookback
     # over which an LP's share is averaged when a swap pays a fee. A one-block

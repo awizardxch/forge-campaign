@@ -12,7 +12,9 @@ from unittest import mock
 from flpcr.nodes import NodeSet
 
 try:
+    from flpcr.chain.node_reader import NodeTrails
     from flpcr.service.chain import NodeBehind, NodeChain, SimChain
+    from flpcr.service.core import CampaignService
 
     HAVE = True
 except (ImportError, FileNotFoundError):  # pragma: no cover
@@ -131,6 +133,20 @@ class TestAJointClaimWaitsForTheNode(test_joint.TestJointClaims):
         self.assertEqual(len(calls), 3)
         self.assertEqual(fx.w.sim.height(), height + 1, "pushed once, after the node caught up")
 
+    def test_it_waits_for_a_node_that_lacks_a_spend_the_peers_show(self):
+        fx = self.fx
+        p = fx.fleet.joint.queue[fx.fleet.joint.submit(self.body(), run=False)["request"]]
+        fx.fleet.joint.retry_seconds = 0
+        real, calls = CampaignService.follow, []
+
+        def trails_once(svc):
+            calls.append(1)
+            if len(calls) == 1:
+                raise NodeTrails("the node does not show what it created yet")
+            return real(svc)
+        with mock.patch.object(CampaignService, "follow", trails_once):
+            self.assertTrue(fx.fleet.joint.run(p)["pushed"])
+
     def test_a_node_that_stays_behind_pushes_nothing(self):
         fx = self.fx
         out = fx.fleet.joint.submit(self.body(), run=False)
@@ -145,7 +161,8 @@ class TestAJointClaimWaitsForTheNode(test_joint.TestJointClaims):
 
 
 for name in [n for n in dir(TestAJointClaimWaitsForTheNode) if n.startswith("test_") and
-             n not in ("test_it_waits_while_the_node_is_behind_then_pays", "test_a_node_that_stays_behind_pushes_nothing")]:
+             n not in ("test_it_waits_for_a_node_that_lacks_a_spend_the_peers_show",
+                       "test_it_waits_while_the_node_is_behind_then_pays", "test_a_node_that_stays_behind_pushes_nothing")]:
     setattr(TestAJointClaimWaitsForTheNode, name, None)  # the inherited joint tests run in test_joint
 
 if __name__ == "__main__":

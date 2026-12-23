@@ -1,7 +1,7 @@
 """The published form of a root and of the engine's state.
 
 A root manifest is what the operator pins (IPFS or object storage) and names by
-hash in the `post_root` spend, like Merkl's `ipfsHash`. It holds every claim
+hash in the `post_root` spend. It holds every claim
 with its proof, so a claim can be built from the manifest alone. Fractions are
 written as [numerator, denominator] so a replay in another language is exact.
 

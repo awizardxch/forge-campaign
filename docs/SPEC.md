@@ -5,8 +5,7 @@
 > they like. Once the claim window the creator chose has passed, the creator may take back
 > everything holders left unclaimed; until they actually do, holders can still claim.
 > **FLPCR is the working name.** It appears in identifiers (`flpcr`, `flpcr-*-v1` tags), so a
-> rename is a find-and-replace until something is deployed. Merkl is the reference design, not a
-> dependency; nothing here uses Merkl's name, contracts or API.
+> rename is a find-and-replace until something is deployed.
 > Status: **v0.4, 2026-10-19.** Engine, reference model **and the distributor puzzles** are built,
 > with the on-chain fixes from the pre-testnet review (`reviews/2026-10-19/FINDINGS.md`) applied in one
 > re-pin. The puzzles run on the in-process simulator (chia-wallet-sdk 0.38.0) for XCH and CAT rewards,
@@ -18,8 +17,8 @@
 
 | | |
 |---|---|
-| Dev fee | **3%**, taken out of the deposit, as Merkl does: a 1,000 deposit funds a 970 budget. It is **paid at creation**, in the create spend itself, straight to the dev fee address (the Speechless dev multisig). Nothing accumulates in the distributor and there is nothing to collect |
-| Claims | **Pull, cumulative, at any time**, as Merkl does. Each root lists what a holder has earned so far; a claim pays the difference from what they already claimed. **Only the holder can claim**, by their address's key signing the claim or a coin at their address sending it, **or a delegate the holder granted**, the same way at the delegate's address (a hot wallet claiming for a cold wallet; rewards still go to the cold wallet). No authorization names a generation of the distributor, so a sequencer packs many holders' claims into one bundle (§5.4) |
+| Dev fee | **3%**, taken out of the deposit: a 1,000 deposit funds a 970 budget. It is **paid at creation**, in the create spend itself, straight to the dev fee address (the Speechless dev multisig). Nothing accumulates in the distributor and there is nothing to collect |
+| Claims | **Pull, cumulative, at any time**. Each root lists what a holder has earned so far; a claim pays the difference from what they already claimed. **Only the holder can claim**, by their address's key signing the claim or a coin at their address sending it, **or a delegate the holder granted**, the same way at the delegate's address (a hot wallet claiming for a cold wallet; rewards still go to the cold wallet). No authorization names a generation of the distributor, so a sequencer packs many holders' claims into one bundle (§5.4) |
 | Claim window | **Set by the creator at creation** and committed in the campaign id, so the terms are complete up front. It opens reclaiming; it does not close claiming |
 | Leftovers | From `end + claim_window`, the **creator may reclaim** everything not claimed: budget nobody earned plus earnings nobody claimed. The creator's delegate, or the **admin** (the dev multisig), may submit the reclaim instead; **the payment always goes to the creator**. **Holders can claim until the reclaim lands**: a 24 h window with no reclaim after 48 h still pays a late claimer |
 | Campaign length | Per distributor. **Testnet: from ~5 min** (16 blocks, 8-block disputes). **Production: likely from 24 min** (77 blocks, 38-block ≈ 12 min disputes). Maximum **365 days**. Any of these can change for a future distributor |
@@ -28,7 +27,7 @@
 | Gates and boosts | A campaign can **require** holdings to earn at all (at least N NFTs of a collection, e.g. the Wizards, or at least X of a CAT) and **boost** holders who meet further requirements (+N% weight per tier, up to a cap the creator sets). Engine-side rules, committed in the campaign id; no puzzle change (§6.8) |
 | Who runs it | The puzzle is on chain and permissionless to read. **Creation needs the distributor's router key and the creator's own coin spend**: our router now, so we only score and monitor campaigns our router created. Later, anyone can launch their own distributor with their own router, engine and front end |
 | Admin | The **dev multisig** (`admin_ph`, normally the same address as `dev_fee_ph`). It may reclaim a campaign for its creator once the claim window has passed (paid to the creator), cancel a pending operator rotation, and resolve a dispute. It cannot move funds anywhere else |
-| Disputes | **Open to anyone with a bond**, as Merkl's are: a disputer locks `dispute_bond` of XCH (production 5 XCH, testnet 0.1 TXCH) against a pending root, which then cannot activate. The guardian or the admin resolves: upheld, the root is revoked and the bond refunded; rejected, the bond is forfeited to the dev multisig and the window restarts (§5.2, §7) |
+| Disputes | **Open to anyone with a bond**: a disputer locks `dispute_bond` of XCH (production 5 XCH, testnet 0.1 TXCH) against a pending root, which then cannot activate. The guardian or the admin resolves: upheld, the root is revoked and the bond refunded; rejected, the bond is forfeited to the dev multisig and the window restarts (§5.2, §7) |
 | Operator rotation | **Delayed and cancellable.** The guardian proposes a new operator key; it takes effect `rotate_delay` blocks later (production 4,608 ≈ one day, testnet 24), and the admin can cancel it until then (§5.2) |
 | Delegate fee | Every delegate grant or revoke leaves `delegate_fee` as network fee (production 50,000,000 mojos, testnet 1,000,000), so spending the singleton to invalidate other people's prebuilt bundles is not free |
 | Excluded addresses | (2026-10-20) **The burn address never earns** (`0x…dead`, where Forge pools burn their locked LP floor), and a creator may **exclude up to 16 addresses** of their own (the params' `blacklist`). Both are puzzle-enforced at claim (§5.4); the excluded hold no share, so everyone else splits the emission |
@@ -37,38 +36,35 @@
 
 ---
 
-## 1. What Merkl does, and what we keep
+## 1. The design at a glance
 
-Merkl ([docs](https://docs.merkl.xyz/merkl-mechanisms/incentive-mechanisms),
-[developers](https://developers.merkl.xyz), contracts `AngleProtocol/merkl-contracts`) is
-the incentive layer most EVM DEXs use.
+Holders keep their assets, an off-chain engine scores them, and a singleton pays cumulative claims
+from posted Merkle roots.
 
-| Merkl | How it works there | FLPCR |
-|---|---|---|
-| `DistributionCreator.createCampaign(CampaignParameters)` | `{creator, rewardToken, amount, campaignType, startTimestamp, duration, campaignData}`; fee deducted from `amount` (3%); min amount per hour per token | `create` leaf on a **distributor singleton**; the campaign struct is hashed into a campaign id; **3% of the deposit** is paid to the dev multisig in the create spend; campaigns are scheduled by block height |
-| Off-chain engine | Every few hours, scores positions (time-weighted liquidity; for CLAMMs, fees/token0/token1 weights, in-range only, boosts, blacklists, forwarders for ALMs) and builds a tree of **cumulative** `(user, token, amount)` | Same model, deterministic and exact (§6). The tree is **cumulative per (campaign, holder)**. It scores LP and CAT holders from chain data, using the Forge replay that already exists |
-| `Distributor.updateTree(root)` + dispute | An updater posts a root; it becomes claimable after a dispute period; anyone can freeze it by staking the dispute token (100 EURA); a multisig resolves or revokes | `post_root` leaf, then a **dispute window in blocks** before it becomes active; a guardian can `veto`, and **anyone can `dispute`** with a bond coin of `dispute_bond` XCH, which the guardian or admin `resolve`s (refund if upheld, forfeit to the dev multisig if rejected). The same leaf enforces each campaign's **emission ceiling** on chain (§5.3), which Merkl does not have |
-| `Distributor.claim(users, tokens, amounts, proofs)` | Leaf `keccak(user, token, cumulative)`; pays `cumulative − claimed[user][token]`; operators may claim for users | `claim` leaf. Leaf `(campaign, holder, cumulative)`; pays `cumulative − claimed`, with `claimed` kept in a **slot** per (campaign, holder). **Only the holder can claim** (their address's key signs, or a coin at their address sends the claim), or a delegate the holder chose; there is no protocol-wide operator claiming on a holder's behalf |
-| Unclaimed rewards | Stay claimable forever; governance can reallocate | Claimable until the leftovers are reclaimed, which is possible from `end + claim_window` (`reclaim` leaf; always paid to the creator) |
-| API `api.merkl.xyz/v4` (`/opportunities`, `/campaigns`, `/users/{addr}/rewards`) | Read side for apps and wallets | `/v1/...` with the same three resources (§8) |
+| Part | What it does |
+|---|---|
+| Creating a campaign | `create` leaf on a **distributor singleton**; the campaign struct is hashed into a campaign id; **3% of the deposit** is paid to the dev multisig in the create spend; campaigns are scheduled by block height |
+| Off-chain engine | Deterministic and exact (§6). It scores LP, CAT and NFT holders from chain data and builds a tree that is **cumulative per (campaign, holder)** |
+| Posting a root, and disputes | `post_root` leaf, then a **dispute window in blocks** before it becomes active; a guardian can `veto`, and **anyone can `dispute`** with a bond coin of `dispute_bond` XCH, which the guardian or admin `resolve`s (refund if upheld, forfeit to the dev multisig if rejected). The same leaf enforces each campaign's **emission ceiling** on chain (§5.3) |
+| Claiming | `claim` leaf. Leaf `(campaign, holder, cumulative)`; pays `cumulative − claimed`, with `claimed` kept in a **slot** per (campaign, holder). **Only the holder can claim** (their address's key signs, or a coin at their address sends the claim), or a delegate the holder chose; there is no protocol-wide operator claiming on a holder's behalf |
+| Unclaimed rewards | Claimable until the leftovers are reclaimed, which is possible from `end + claim_window` (`reclaim` leaf; always paid to the creator) |
+| API | `/v1/...` with three read resources: opportunities, campaigns and a user's rewards (§8) |
 
-Merkl's incentive models carried over:
+Incentive models:
 
 - **Variable rate (default).** A fixed budget per unit of time, split by time-weighted share; APR
   falls as liquidity grows. This is the only model in v1.
 - **Fixed rate / capped APR.** Phase 2, because it needs a price (§6.6).
-- **ERC20 holding campaigns.** These map to `CAT_HOLD`.
-- **Concentrated liquidity (fees / token0 / token1 / in-range).** Only partly applies. A Forge pool is
-  a weighted CFMM with **fungible** LP: every LP has the same range and the same per-reserve mix, so
-  token0/token1 weights and in-range filters have nothing to act on. The **fee weight** still
-  matters: it rewards liquidity that was present when the pool was used (§6.3).
-- **Forwarders (ALMs, wrappers).** LP held by a Forge vault pool's nested LP reserve is passed through
+- **CAT holding campaigns.** `CAT_HOLD`.
+- **Fee weight.** A Forge pool is a weighted CFMM with **fungible** LP: every LP has the same range and
+  the same per-reserve mix, so weights by token or by price range have nothing to act on. The fee
+  weight still matters: it rewards liquidity that was present when the pool was used (§6.3).
+- **Forwarders (wrappers).** LP held by a Forge vault pool's nested LP reserve is passed through
   to that vault's LP holders (§6.4).
-- **Blacklist / whitelist / minimum balance.** Kept, and committed into the campaign id.
+- **Blacklist / whitelist / minimum balance.** Committed into the campaign id.
 
-What we drop: Merkl's per-campaign overrides (editable live campaigns), its signed terms gate, and
-governance reallocation. A campaign cannot be edited once created, which is the same rule as a
-Forge pool's leaf set.
+A campaign cannot be edited once created, which is the same rule as a Forge pool's leaf set, and no
+party can reallocate its rewards.
 
 ### Why not CHIP-0051 (Reward Distributor)
 
@@ -111,7 +107,8 @@ owns, time-weighted per block like any other balance, and nothing is staked. `cr
 and 3, and its `(kind == 1) | (fees_bps == 0)` rule already keeps fee weighting to LP. Our router can
 restrict which collections it accepts (`RouterRules.nft_collections`; empty means any).
 
-Phase 2 candidates, each a new `Kind` with its own scoring function and none needing a puzzle change:
+Phase 2 candidates, each a new `Kind` with its own scoring function. `create` accepts only kinds 1 to 3, so
+a new kind needs a new `create` leaf and therefore new distributors; the other leaves do not change:
 `SWAP_VOLUME` (pay traders by routed volume, from the same replay) and `VAULT_DEPOSIT`. Gating and
 boosting by NFT or CAT holdings is not a kind: it applies to every kind (§6.8).
 
@@ -131,7 +128,7 @@ fee    = amount * fee_bps / 10000      (floor; fee_bps = 300)
 budget = amount − fee                  (what holders can earn)
 ```
 
-`amount` is the deposit, fee included, as in Merkl's `CampaignParameters.amount`. The rules, checked
+`amount` is the deposit, fee included. The rules, checked
 by both the reference model (`model.py`, `distributor.py`) and the `create` leaf unless noted, are:
 - `creator_ph` is 32 bytes;
 - `amount > 0` and `budget > 0`;
@@ -277,7 +274,7 @@ to `active` once `h >= activates_at` and no dispute is open, and adopts a pendin
 `h >= effective_at`. A disputed root waits for `resolve`, however long that takes; an unresolved
 dispute therefore freezes posting (`post_root` needs no pending root) but never claims against the
 previous active root. A new
-root cannot be posted while one is still in its dispute window, which is Merkl's `updateTree` rule.
+root cannot be posted while one is still in its dispute window.
 Because promotion waits for a spend, a root is active only once a spend has promoted it: if nobody
 spends the singleton in between, the guardian's veto can still land up to 31 blocks after
 `activates_at` (its `h` may trail the tip).
@@ -305,7 +302,7 @@ engine's job, made checkable by determinism (§6) and enforceable by the dispute
 
 ### 5.4 Claims: cumulative, at any time
 
-As in Merkl, a holder claims whenever they like: every root, once at the end, or anything in between.
+A holder claims whenever they like: every root, once at the end, or anything in between.
 Each root carries the full cumulative, so a holder who skips ten roots claims once and gets all ten.
 Claiming from an older root after a newer one is active is refused, because only the active root
 verifies; the newer one includes everything the older one did.
@@ -365,8 +362,8 @@ on-chain transaction. The owner confirmed this on 2026-10-20.
 
 **A delegate the owner chose.** A holder can let one specific other address claim for them: a cold
 wallet whose hot wallet (or a cloud wallet we run for them) approves claims, or a vault whose signer
-does. A creator can do the same for reclaims. This is Merkl's operator role, except the holder picks
-the operator, and there is no protocol-wide one.
+does. A creator can do the same for reclaims. The holder picks the
+delegate, and there is no protocol-wide one.
 
 1. **Grant, once.** The owner authorizes `delegate` with grant 1, by signature or by message from its
    own address (§5.2), and the bundle leaves `delegate_fee` as network fee. A vault or multisig grants
@@ -582,8 +579,7 @@ budget(s,t) = (E(t) − E(s)) · time_bps / 10000
 credit_u   += budget(s,t) · B_u / Σ B
 ```
 
-Each block's emission is split by share of eligible supply, the same as Merkl's variable rate and
-MasterChef. `E` is linear per block, so every day of a campaign releases the same amount:
+Each block's emission is split by share of eligible supply, a variable rate. `E` is linear per block, so every day of a campaign releases the same amount:
 `model.daily_emission(c) = budget · 4608 / length`, which is the deposit less the 3% fee over the
 length in days. A day's release in whole mojos is that value floored or ceiled, and the days sum to
 the budget exactly. A segment with no eligible holder credits no one, and its budget comes back to the creator
@@ -607,7 +603,7 @@ credit_u   += budget(k) · Σ_e w_e · share_u(h_e)  /  Σ_e w_e   over events e
 `B` is the eligible weight of §6.2 (gates, boosts, links, lists and minimum applied), and each event `e`
 counts only if its `share` is non-empty. A bucket with **no** such event spends its fee share on time
 weighting over that bucket (§6.2 with `fees_bps` in place of `time_bps`), so a quiet pool doesn't
-strand the budget. This is the fungible-LP form of Merkl's `propFees`: an LP's fee share in a block *is*
+strand the budget. LP here is fungible: an LP's fee share in a block *is*
 their LP share, so weighting by fees moves rewards toward the days when the liquidity was used.
 
 - **A bucket is credited once it has closed:** a root `[a, b)` adds the fee share of every bucket whose
@@ -705,7 +701,7 @@ both. Each **requirement** is "hold at least `min_count` of `asset`":
 - **Boosts.** While a holder meets a boost's requirement, their weight rises by its `bps`. Boosts stack,
   so tiers are boosts on the same collection at rising counts: `(NFT, wizards, 1, +2000)`,
   `(NFT, wizards, 3, +3000)` and `(NFT, wizards, 10, +20000)` give 1.2x, 1.5x and the cap. The total
-  multiplier is capped at `boost_cap_bps` (default 25,000 = 2.5x, Merkl's usual ceiling; at most 10x).
+  multiplier is capped at `boost_cap_bps` (default 25,000 = 2.5x; at most 10x).
 - **A boost reshares, it never adds.** Every block's emission is fixed by the schedule; boosted holders
   take a larger share of it and everyone else a smaller one. The emission ceiling (§5.3) is untouched.
 - **Checked block by block**, like balances: requirement changes cut segments the same way balance
@@ -846,8 +842,7 @@ chain data. A root is claimable no sooner than `dispute_blocks` after the block 
 (production 38 blocks ≈ 12 min, testnet 8):
 
 - **The guardian's bot vetoes.** The operator then posts the corrected root under the same id.
-- **Anyone disputes with a bond.** This is Merkl's dispute mechanism with the stake as a coin: there
-  anyone freezes a tree by staking 100 EURA and a multisig resolves; here anyone spends a coin of their
+- **Anyone disputes with a bond.** The stake is a coin: anyone spends a coin of their
   own that creates a bond launcher holding exactly `dispute_bond` of XCH (production 5 XCH, testnet
   0.1 TXCH), curried with the bond's address and the disputer's refund address; the `dispute` leaf
   derives the launcher from them and sends it a message, and only then does the launcher create the
@@ -863,7 +858,7 @@ chain data. A root is claimable no sooner than `dispute_blocks` after the block 
 
 ---
 
-## 8. HTTP API (read side mirrors Merkl v4)
+## 8. HTTP API
 
 See [`API.md`](API.md). Resources: `GET /v1/opportunities`, `GET /v1/campaigns[/{id}]`,
 `GET /v1/users/{address}/rewards` and `GET /v1/roots/{distributor}/{root_id}`. The write side is
@@ -928,8 +923,8 @@ Decided so far: reward assets (any CAT in a Forge registry pool), campaign lengt
 production likely from 24 min, max 365 days), claims at any interval at the holder's discretion, who operates (our router key now, others' later), puzzle
 location (this repo, `contracts/`; `forge-puzzles` stays specific to the n-asset AMM).
 
-1. **Minimum reward rate.** Merkl refuses dust campaigns with a per-token minimum per hour. Do we
-   want one (checked by our router at quote time, so it needs no puzzle change)?
+1. **Minimum reward rate.** Do we want to refuse dust campaigns with a minimum per hour for each token
+   (checked by our router at quote time, so it needs no puzzle change)?
 2. **Registry admission for distributors.** Our router already refuses unpriced assets. Should the
    FLPCR registry *also* refuse to register a distributor whose reward asset is not in a Forge pool,
    which would mean proving a Forge registry slot on chain? Proposal: no. The router check is enough

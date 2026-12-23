@@ -257,6 +257,22 @@ class TestXchCreate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not hold the router key"):
             x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})
 
+    def test_a_root_is_posted_at_the_nodes_own_height(self):
+        """Never spend_height, which may be the router's peers' (flpcr.peer_reads): the LP crawl behind
+        a root is read from the node, and a fresher height would close it over blocks not read."""
+        from unittest import mock
+
+        from flpcr.chain.node_reader import NodeTrails
+        from flpcr.service.chain import SimChain
+        x = self.x
+        q = x.intake.quote(x.request())
+        x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})
+        x.w.advance_to(q["fields"]["start"] + 12)
+        with mock.patch.object(SimChain, "spend_height", side_effect=AssertionError("a claim's height")):
+            with mock.patch.object(SimChain, "root_height", side_effect=NodeTrails("behind")):
+                self.assertIsNone(x.svc.operator_step(wait=5, poll=0))
+            self.assertEqual(x.svc.operator_step(wait=5, poll=0)["root_id"], 1)
+
     def test_the_lease_keeps_other_writers_off(self):
         x = self.x
         q = x.intake.quote(x.request())

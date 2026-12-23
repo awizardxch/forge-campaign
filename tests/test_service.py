@@ -204,8 +204,8 @@ class TestService(unittest.TestCase):
         self.assertEqual(svc.claimable(b"\x77" * 32), {"root_id": 1, "claims": [], "pending": [], "accrued": []})
 
     def test_the_live_view_between_roots(self):
-        """Owner, 2026-11-28: "on merkl i was always able to go see my rewards but the next claim
-        time estimate would show". Before any root, a holder's accrual through the settled tip and
+        """Owner, 2026-11-28: holders can always see their rewards and an
+        estimate of the next claim time. Before any root, a holder's accrual through the settled tip and
         the next root's time are read; the preview is what a root through that height would hold."""
         w = self.w
         svc = self.service(every=20, root_margin=2)

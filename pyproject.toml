@@ -3,6 +3,7 @@ name = "flpcr"
 version = "0.1.0"
 description = "Forge Liquidity Pool Campaign Rewards: incentive campaigns for Forge liquidity and Chia CATs"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]

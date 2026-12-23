@@ -279,7 +279,7 @@ authorization, which is mode 16 (sender puzzle hash, receiver uncommitted).
 
 ### `dispute` `[h, root_id, disputer_ph, bond_grandparent]`
 Anyone; no authorization. The bond is the authorization, and `disputer_ph` is only where a refund goes
-(the disputer's own choice, fixed by the launcher it funded). Merkl's dispute, on coins.
+(the disputer's own choice, fixed by the launcher it funded).
 1. After the prologue's promotion: `pending` is not nil and `pending.root_id == root_id` (a root past its
    window is already active and can no longer be disputed); `dispute` is nil (one open dispute at a
    time); `disputer_ph` is 32 bytes; `bond_grandparent != 0x00..`.
