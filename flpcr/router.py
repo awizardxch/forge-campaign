@@ -133,6 +133,10 @@ class RouterRules:
     # The kinds the router signs for. LP_HOLD only until the live sources score the others
     # (CAT_HOLD credits nobody today; NFT_HOLD reads metadata from URLs its minter chose).
     kinds: FrozenSet[Kind] = frozenset({Kind.LP_HOLD})
+    # Of those, the kinds only the Forge's own wallets may create: the router's admin (an approved
+    # address) or dev (fee exempt) role, asked per creator (owner, 2026-12-23: "for mainnet only make
+    # the deployment of nft and cat campaign available for the admin or dev for now").
+    restricted_kinds: FrozenSet[Kind] = frozenset()
     # The claim window the router signs for (owner, 2026-11-27: "unclaimed rewards after a
     # campaign ends should have about 48hrs then the deployer can claim it back ... leave no
     # longer than 30 days"). A campaign holds one of its distributor's slots until it is
@@ -159,6 +163,8 @@ class RouterRules:
     def __post_init__(self) -> None:
         if self.min_fee_window < MIN_FEE_WINDOW:
             raise ValueError(f"min_fee_window cannot be under the protocol floor of {MIN_FEE_WINDOW} blocks")
+        if not self.restricted_kinds <= self.kinds:
+            raise ValueError("restricted_kinds names a kind this router does not sign for")
 
     @classmethod
     def permissive(cls, **kw) -> "RouterRules":
