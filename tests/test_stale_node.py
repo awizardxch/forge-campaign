@@ -165,5 +165,27 @@ for name in [n for n in dir(TestAJointClaimWaitsForTheNode) if n.startswith("tes
                        "test_it_waits_while_the_node_is_behind_then_pays", "test_a_node_that_stays_behind_pushes_nothing")]:
     setattr(TestAJointClaimWaitsForTheNode, name, None)  # the inherited joint tests run in test_joint
 
+class TestRefreshForgetsEmptyChildLists(unittest.TestCase):
+    def test_a_spent_coin_with_no_children_is_asked_again(self):
+        """A node that had not seen a spend answers no children; kept, that would fail every replay."""
+        from flpcr.chain.node_reader import NodeReader
+
+        kid = {"coin": {"parent_coin_info": "0x" + "aa" * 32, "puzzle_hash": "0x" + "bb" * 32, "amount": 1},
+               "confirmed_block_index": 5, "spent": True, "spent_block_index": 6}
+        answers, asked = [[], [kid]], []
+
+        def rpc(endpoint, body):
+            asked.append(endpoint)
+            return {"coin_records": answers.pop(0)}
+
+        reader = NodeReader(rpc)
+        self.assertEqual(reader.children(b"\xaa" * 32), [])
+        reader.refresh()
+        self.assertEqual(len(reader.children(b"\xaa" * 32)), 1)
+        reader.refresh()
+        self.assertEqual(len(reader.children(b"\xaa" * 32)), 1)
+        self.assertEqual(len(asked), 2, "a list that is not empty is kept")
+
+
 if __name__ == "__main__":
     unittest.main()

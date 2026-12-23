@@ -5,11 +5,11 @@ working on chain. The deploy record stops being the only copy."""
 import unittest
 
 try:
-    from chia_wallet_sdk import Clvm
+    from chia_wallet_sdk import Clvm, CoinState
 
     from flpcr.chain.auth import BySignature
     from flpcr.chain.driver import HEIGHT_WINDOW, ClaimRequest, Puzzles
-    from flpcr.chain.resync import ResyncError, resync
+    from flpcr.chain.resync import ReadsDisagree, ResyncError, resync
     from flpcr.chain.sim import SimWorld
 
     HAVE_CHAIN = True
@@ -121,6 +121,47 @@ class TestResync(unittest.TestCase):
         w.d = resync(w.sim, Puzzles(Clvm()), w.launcher_id).distributor
         self.assertGreater(w.claim(r1, self.c1.id, "bob"), 0)   # a first claim: needs the right neighbours
         self.assertEqual(w.claim(r1, self.c2.id, "alice"), r1.claim_for(self.c2.id, self.alice).cumulative)
+
+    def test_a_stale_tip_and_a_fresh_reserve_is_a_read_to_repeat(self):
+        """2026-12-23: a node behind by one spend gave the tip, a node at the peak gave the reserve.
+        The replay refuses it, as something to read again: the next read of the same chain passes."""
+        sim, tips = self.w.sim, []
+        coin = self.w.d.coin.coin_id()  # the current singleton; its parent is the last one spent
+        tips.append(sim.coin_state(coin).coin.parent_coin_info)
+        test = self
+
+        class Trailing:
+            def coin_state(self, cid):
+                s = sim.coin_state(cid)
+                return CoinState(s.coin, None, s.created_height) if cid in tips else s
+
+            def coin_spend(self, cid):
+                return None if cid in tips else sim.coin_spend(cid)
+
+            def children(self, cid):
+                return [] if cid in tips else sim.children(cid)
+
+        with test.assertRaisesRegex(ReadsDisagree, "unspent reserve"):
+            resync(Trailing(), Puzzles(Clvm()), self.w.launcher_id)
+        tips.clear()
+        self.assertEqual(resync(Trailing(), Puzzles(Clvm()), self.w.launcher_id).distributor.coin.coin_id(), coin)
+
+    def test_a_spend_whose_children_the_node_does_not_show_is_a_read_to_repeat(self):
+        sim, last = self.w.sim, self.w.sim.coin_state(self.w.d.coin.coin_id()).coin.parent_coin_info
+
+        class NoChildren:
+            hide = last
+            coin_state, coin_spend = staticmethod(sim.coin_state), staticmethod(sim.coin_spend)
+
+            def children(self, cid):
+                return [] if cid == self.hide else sim.children(cid)
+
+        reader = NoChildren()
+        with self.assertRaisesRegex(ReadsDisagree, "does not show what it created"):
+            resync(reader, Puzzles(Clvm()), self.w.launcher_id)
+        reader.hide = self.w.launcher_id
+        with self.assertRaisesRegex(ReadsDisagree, "the launcher was spent"):
+            resync(reader, Puzzles(Clvm()), self.w.launcher_id)
 
     def test_an_unknown_launcher(self):
         with self.assertRaises(ResyncError):

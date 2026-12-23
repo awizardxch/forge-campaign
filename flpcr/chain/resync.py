@@ -50,6 +50,14 @@ class ResyncError(ValueError):
     """The chain does not replay to what these leaves produce."""
 
 
+class ReadsDisagree(ResyncError):
+    """The replay ran, but a coin it needs is missing or already spent: what a node that trails the
+    chain, or two nodes at different heights behind one address, answers for a sound distributor
+    (2026-12-23: a stale tip and then a fresh reserve kept a sound mainnet distributor out until a
+    restart). Nothing is hosted on such reads, but reading again can settle it; any other
+    ResyncError is about what the chain revealed, and stays."""
+
+
 @dataclass
 class ReplayedAction:
     height: int  # the block the spend confirmed in
@@ -124,7 +132,7 @@ def _reserve_at(reader, clvm: Clvm, d: Distributor, parent_id: bytes, amount: in
     parent = reader.coin_state(parent_id)
     parent_spend = reader.coin_spend(parent_id)
     if parent is None or parent_spend is None:
-        raise ResyncError("the CAT reserve's parent is not on chain")
+        raise ReadsDisagree("the CAT reserve's parent is not on chain")
     puzzle, solution = clvm.deserialize(parent_spend.puzzle_reveal).puzzle(), clvm.deserialize(parent_spend.solution)
     cats = puzzle.parse_child_cats(parent.coin, solution) or []
     match = [c for c in cats if c.coin.coin_id() == reserve.coin_id()]
@@ -232,10 +240,13 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
     clvm = puzzles.clvm
     launcher = reader.coin_state(launcher_id)
     if launcher is None:
-        raise ResyncError(f"launcher {launcher_id.hex()} is not on chain")
+        raise ReadsDisagree(f"launcher {launcher_id.hex()} is not on chain")
     funding = launcher.coin.parent_coin_info
-    eves = [c for c in reader.children(launcher_id) if c.coin.amount % 2 == 1]
+    born = reader.children(launcher_id)
+    eves = [c for c in born if c.coin.amount % 2 == 1]
     if not eves:
+        if not born and launcher.spent_height is not None:
+            raise ReadsDisagree("the launcher was spent, and the node does not show what it created")
         raise ResyncError("the launcher has no singleton child")
     coin = eves[0].coin
     first = reader.coin_spend(coin.coin_id())
@@ -319,6 +330,9 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
         new_state = truth.rest()
         nxt = Coin(d.coin.coin_id(), d.successor_puzzle_hash(new_state), 1)
         children = {c.coin.coin_id() for c in reader.children(d.coin.coin_id())}
+        if not children:
+            raise ReadsDisagree(f"generation {out.generations}: the singleton was spent, and the node does not show "
+                                "what it created")
         if nxt.coin_id() not in children:
             raise ResyncError(f"generation {out.generations}: the replay does not create the next singleton coin")
         d.apply(Prepared(spends=[], new_state=new_state, per_action=[], messages=[], signatures=[], fee=0,
@@ -328,7 +342,7 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
     _check_slots(reader, d)
     reserve = reader.coin_state(d.reserve_coin.coin_id())
     if reserve is None or reserve.spent_height is not None:
-        raise ResyncError("the replayed reserve coin is not the unspent reserve on chain")
+        raise ReadsDisagree("the replayed reserve coin is not the unspent reserve on chain")
     return out
 
 
@@ -376,4 +390,4 @@ def _check_slots(reader, d: Distributor) -> None:
             slot = Coin(creator.coin_id(), puzzle_of(key, rec).tree_hash(), 0)
             state = reader.coin_state(slot.coin_id())
             if state is None or state.spent_height is not None:
-                raise ResyncError(f"{kind} slot {key.hex()[:12]} is not an unspent coin on chain")
+                raise ReadsDisagree(f"{kind} slot {key.hex()[:12]} is not an unspent coin on chain")
