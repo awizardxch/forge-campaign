@@ -182,8 +182,7 @@ Joins two of a holder's addresses for gates and boosts.
 ### `flpcr.dispute`
 
 Contests a pending root with a bond. **Anyone** may call it; the puzzle asks for no authorization, the
-bond is the authorization. This is Merkl's dispute (anyone stakes the dispute token, a multisig resolves)
-with the stake as a coin.
+bond is the authorization. The stake is a coin, and the guardian or the admin resolves.
 
 - **In:** `distributor`, `root_id` (the pending root), `disputer` (the address a refund goes to; the
   disputer's own choice), and the disputer's coin that will fund the bond (at least `dispute_bond` plus

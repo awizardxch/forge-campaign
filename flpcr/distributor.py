@@ -5,7 +5,7 @@ pays; `docs/PUZZLES.md` is the leaf-by-leaf text and this is the same rules as
 running code. `tests/test_differential.py` holds the two to it. Every method
 that refuses raises `Refused` and leaves the state untouched.
 
-Claims follow Merkl: the active root lists each holder's cumulative earnings
+Claims are cumulative: the active root lists each holder's cumulative earnings
 per campaign; `claim` pays `cumulative - claimed` and records the new claimed
 total (on chain: one slot per (campaign, holder) in a sorted slot list, the
 Forge registry's pattern). Each campaign carries its own claim window, set by
@@ -28,7 +28,7 @@ HEIGHT_WINDOW = 32
 # Mojos every delegate grant or revoke must leave as network fee (FLPCR-12).
 DEFAULT_DELEGATE_FEE = 50_000_000
 # Mojos of XCH a disputer locks to contest a pending root; refunded if upheld,
-# forfeited to the dev multisig if not. What Merkl does with its dispute token.
+# forfeited to the dev multisig if not.
 DEFAULT_DISPUTE_BOND = 5_000_000_000_000
 
 

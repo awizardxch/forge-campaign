@@ -1,7 +1,7 @@
 # FLPCR — HTTP API (draft)
 
-The read side is modeled on Merkl's v4 (`/opportunities`, `/campaigns`, `/users/{address}/rewards`),
-so integrators who know Merkl find their way.
+The read side has three resources: `/opportunities`, `/campaigns` and `/users/{address}/rewards`.
+
 - Base URL: `https://<host>/api/flpcr/v1`.
 - Amounts are strings of mojos, the Forge snapshot convention, so they survive `JSON.parse`.
 - Addresses accept `xch1…`/`txch1…` or a 64-hex puzzle hash, and responses carry both.
@@ -218,7 +218,7 @@ chain.
 ### `POST /disputes/build`
 
 Body: `{ distributor, root_id, disputer, coin }`. Anyone may dispute a pending root; the puzzle asks for
-no authorization, the bond is the authorization (Merkl's dispute with the stake as a coin). `disputer` is
+no authorization, the bond is the authorization. `disputer` is
 the address a refund goes to, the disputer's own choice; `coin` is one of the disputer's XCH coins
 holding at least `dispute_bond` plus the network fee. Refused if the root is not pending (a root past
 its window is promoted by the next spend) or a dispute is already open (one at a time). Returns the
@@ -253,5 +253,5 @@ builds against the previous active root, and `pending` in `GET /users/{address}/
 
 ## Rate limits and keys
 
-Anonymous requests are limited to 10 req/s (Merkl's number); an `X-API-Key` header lifts the limit. The
+Anonymous requests are limited to 10 req/s; an `X-API-Key` header lifts the limit. The
 read side is a cache of chain data plus manifests, so anything it serves can be recomputed from chain.

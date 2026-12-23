@@ -12,18 +12,18 @@ and the claim window the creator chose has passed, everything left unclaimed can
 the creator, the creator's delegate, or the dev multisig acting as admin, and always paid to the
 creator. Holders can keep claiming until that reclaim actually lands. The puzzle caps every
 campaign at its emission schedule. Every posted root waits out a dispute window, in which the guardian
-can veto it and **anyone can dispute it with a bond** (Merkl's dispute, as a coin: 5 XCH in production,
+can veto it and **anyone can dispute it with a bond** (110 XCH on mainnet,
 0.1 TXCH on testnet); the guardian or the dev multisig resolves, refunding the bond if the dispute was
 right and forfeiting it to the dev multisig if it was not.
 
-The reference design is Merkl's EVM incentive layer, rebuilt for Chia's coin set model on the
-CHIP-0050 action layer that Forge V16 runs on (the same pinned upstream puzzles). This repository is the public part, for the CHIP and the audit review: the puzzles, the code that
+The design pays cumulative claims from posted Merkle roots, a pattern established on other chains,
+built here for Chia's coin set model on the CHIP-0050 action layer that Forge V16 runs on (the same pinned upstream puzzles). This repository is the public part, for the CHIP and the audit review: the puzzles, the code that
 drives them, the tests, the spec documents and the review record. Operations notes, testnet
-records and owner decisions are kept privately. **Simulator-tested and running on testnet11 (eight distributors so far, three on the current pins), with the service hosted beside the Forge's testnet router and the forge.awizard.dev 🪎 tab reading it. Not audited; not on mainnet.**
+records and owner decisions are kept privately. **Live on mainnet since November 2026 (nine distributors holding 14 campaigns on 2026-12-22, all on the current pins) and running on testnet11, with the service hosted beside the Forge's routers and the forge.awizard.dev 🪎 tab reading it. No independent external audit yet.**
 
 | | |
 |---|---|
-| [`docs/SPEC.md`](docs/SPEC.md) | The whole design: the Merkl mapping, campaign kinds, distributor, scoring, trust model, phases, and what the tests prove (§12) |
+| [`docs/SPEC.md`](docs/SPEC.md) | The whole design: the design at a glance, campaign kinds, distributor, scoring, trust model, phases, and what the tests prove (§12) |
 | [`docs/PUZZLES.md`](docs/PUZZLES.md) | The distributor puzzles as built: types, every leaf's rules, driver conventions |
 | [`docs/API.md`](docs/API.md) | HTTP API, read and write |
 | [`docs/AGENT_TOOLS.md`](docs/AGENT_TOOLS.md) | The `flpcr.*` agent tools: inputs, outputs, who signs, checks, and the code behind each |
@@ -46,7 +46,7 @@ records and owner decisions are kept privately. **Simulator-tested and running o
 cargo install rue-cli --version 0.8.4 --locked
 python -m pip install chia-wallet-sdk==0.38.0 pytest clvm
 python contracts/build.py      # compile and check pins
-python -m pytest tests -q      # 492 tests (Windows: .venv/Scripts/python.exe)
+python -m pytest tests -q      # the whole suite (Windows: .venv/Scripts/python.exe)
 python scripts/mutate.py       # optional, ~3 min
 
 python -m flpcr fixtures/demo.json --end 2000 --state /tmp/flpcr-state.json   # engine: root 1
@@ -55,6 +55,11 @@ python -m flpcr fixtures/demo.json --end 3000 --state /tmp/flpcr-state.json   # 
 
 The engine on its own needs only the standard library (Python 3.10+). The chain tests skip if
 `chia-wallet-sdk` is not installed.
+
+## License
+
+[MIT](LICENSE). The upstream puzzles are yakuhito's, also under MIT: see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Status
 
@@ -87,7 +92,7 @@ The engine on its own needs only the standard library (Python 3.10+). The chain 
     `flpcr-testnet` container, served at the testnet router's domain under `/flpcr/`. Its keys are set
     on the server only.
   - The 🪎 tab on forge.awizard.dev (Forge PR 355): pair rows, a page per pair at `/rewards/<lp name>`,
-    Claim, Participate and Create. For now it is shown to admin and dev wallets only.
-- **Mainnet: hosting built, not started.** The service runs in template mode (no host-paid launch:
-  the first creator's campaign launches the distributor), guarded by a multisig. It starts when the
-  owner makes its keys and switches it on. No mainnet step runs without the owner.
+    Claim, Participate and Create. It is shown to every visitor since 2026-11-25.
+- **Mainnet ✅ (live since November 2026).** The service runs in template mode (no host-paid launch:
+  the first creator's campaign for a reward asset launches its distributor), guarded by a multisig.
+  Mainnet's dispute window is 192 blocks (about an hour) and its dispute bond is 110 XCH.

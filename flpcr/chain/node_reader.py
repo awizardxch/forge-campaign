@@ -33,10 +33,19 @@ def _state(rec: dict) -> CoinState:
     return CoinState(coin, spent or None, int(rec.get("confirmed_block_index") or 0))
 
 
+class NodeTrails(RuntimeError):
+    """The node has not reached a block the service already knows of: ask again shortly."""
+
+
 class NodeReader:
     def __init__(self, rpc: Rpc, settled: Optional[SettledStore] = None,
-                 settled_height: Optional[Callable[[], Optional[int]]] = None):
+                 settled_height: Optional[Callable[[], Optional[int]]] = None, two_sources: bool = False):
+        """`two_sources`: `rpc` answers a coin's record from full-node peers but its children from the
+        node (flpcr.service.chain), which may trail them. Then a spent coin with no children is a
+        node that has not seen the spend yet (NodeTrails), and a child the node calls unspent is
+        read again by name."""
         self.rpc = rpc
+        self.two_sources = two_sources
         self.calls = 0
         self.settled = settled
         self.settled_height = settled_height
@@ -100,8 +109,14 @@ class NodeReader:
             out = self._call("get_coin_records_by_parent_ids",
                              {"parent_ids": ["0x" + coin_id.hex()], "include_spent_coins": True})
             kids = [_state(r) for r in out.get("coin_records") or []]
+            if self.two_sources and not kids:
+                state = self.coin_state(coin_id)
+                if state is not None and state.spent_height is not None:
+                    raise NodeTrails(f"coin {coin_id.hex()[:12]}… was spent at block {state.spent_height}, and the node "
+                                     "does not show what it created yet; trying again shortly")
             for k in kids:
-                self._states.setdefault(k.coin.coin_id(), k)
+                if k.spent_height is not None or not self.two_sources:
+                    self._states.setdefault(k.coin.coin_id(), k)
             self._children[coin_id] = kids
             if parent_settled:
                 self.settled.put_children(coin_id, kids)
