@@ -27,6 +27,7 @@ Quote request (JSON):
      "kind": "LP_HOLD" | "NFT_HOLD" | "CAT_HOLD",
      "target": pool launcher id | DID ("did:chia:1..." or hex) | "col1..." | CAT asset id,
      "collection": {"did": "did:chia:1..." | hex, "id": metadata collection id}, (NFT_HOLD by col1)
+     "traits": {trait: [value, ...]}, (with a collection: only its NFTs with them; flpcr.nft_traits)
      "claim_window": blocks (optional; default the router's RouterRules.min_claim_window, 48 h;
                      at most RouterRules.max_claim_window, 30 days),
      "excluded": [address, ...] (at most 16),
@@ -58,6 +59,7 @@ from chia_wallet_sdk import Address, CatSpend, Clvm, Coin, CoinSpend, PublicKey,
 
 from ..chain.driver import HEIGHT_WINDOW
 from ..chain.nfts import collection_id
+from ..nft_traits import canonical, to_json as traits_json
 from ..chain.node_reader import NodeTrails
 from ..chain.signer import ADDITIONAL_DATA, AGG_SIG_ME, AGG_SIG_UNSAFE, MAX_COST, KeySigner
 from ..chain.values import to_bytes, to_int, to_list, to_program
@@ -326,11 +328,14 @@ class CampaignIntake:
             if str(body["target"]).startswith("col1"):
                 raise ValueError("a col1 target needs collection {did, id}, so anyone can check membership")
             target = _id_of(body["target"])
+        traits = canonical(body["traits"]) if body.get("traits") else ()
+        if traits and collection is None:
+            raise ValueError("traits narrow a collection given as collection {did, id}")
         nonce = _int(body, "nonce", 0)
         campaign = None
         for n in range(nonce, nonce + 64):  # the next nonce whose id is free
             campaign = Campaign(d.launcher_id, creator, cfg.reward_asset, amount, start, start + length, kind, target,
-                                params=Params(blacklist=blacklist, collection=collection), nonce=n,
+                                params=Params(blacklist=blacklist, collection=collection, traits=traits), nonce=n,
                                 fee_bps=cfg.fee_bps, claim_window=window, revision=cfg.revision)
             if campaign.id not in {x.id for x in d.chain_state.campaigns}:
                 break
@@ -425,6 +430,7 @@ class CampaignIntake:
                # `kinds` is what any admitted creator may create; `restricted_kinds` needs a Forge role.
                "kinds": sorted(k.name for k in self.rules.kinds - self.rules.restricted_kinds),
                "restricted_kinds": sorted(k.name for k in self.rules.restricted_kinds),
+               "nft_traits": True,  # a create may name traits (flpcr.nft_traits)
                "min_claim_window": self.rules.min_claim_window, "max_claim_window": self.rules.max_claim_window,
                "short_claim_divisor": self.rules.short_claim_divisor,  # 0: min_claim_window for every length
                "max_start_lead": self.rules.max_start_lead,
@@ -538,6 +544,7 @@ class CampaignIntake:
                        "amount": c.amount, "start": c.start, "end": c.end, "kind": c.kind.name, "target": c.target.hex(),
                        "params_hash": c.params.hash().hex(), "excluded": sorted(x.hex() for x in c.params.blacklist),
                        "collection": c.params.collection and {"did": c.params.collection[0].hex(), "id": c.params.collection[1]},
+                       "traits": traits_json(c.params.traits) if c.params.traits else None,
                        "nonce": c.nonce, "fee_bps": c.fee_bps, "claim_window": c.claim_window},
             "fee": c.fee, "network_fee": q.network_fee, "operator_fee": q.operator_fee, "budget": c.budget,
             "length": c.length,

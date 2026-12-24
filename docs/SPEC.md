@@ -772,6 +772,16 @@ the DID's owner can mint into it. So an NFT target (a gate's `asset`, or an `NFT
   with the right hash is accepted. `ChainNftSource(collections={col1: (did, uuid)})` takes the pairs and
   checks each one hashes to its `col1`; `.members(target)` lists the NFTs a target names.
 
+**Some of a collection, by traits.** An `NFT_HOLD` campaign for a `col1` collection may also name traits,
+`((trait, (value, ...)), ...)`: an NFT earns only if, for every trait named, the `attributes` of the same
+verified file give it one of the values named (`flpcr/nft_traits.py`). They are the last field of the
+params, present only when set, so a campaign without them keeps its id, and no puzzle reads them. Text is
+compared exactly, a whole number as its digits; at most 8 traits and 64 values. The target stays the
+collection's `col1` id. A root's record of the NFTs it counted (`nft_files`) is kept under `holders_key`,
+which for such a campaign is `sha256(tag + target + tree hash of the traits)`, so campaigns for different
+traits of one collection keep separate records. A service or watcher older than this cannot rebuild such a
+campaign's id, so once one is on a distributor, nothing older may run it.
+
 *Built: `flpcr/chain/nfts.py`, tested on the simulator (`tests/test_nfts.py`).* A collection is found by
 walking **the DID's own spends**. Nothing but the DID's owner can make a DID coin spend, so an NFT counts
 only on evidence from one:

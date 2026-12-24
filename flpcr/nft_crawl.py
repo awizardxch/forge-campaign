@@ -34,9 +34,10 @@ from .chain.nfts import (MAX_COST, _announced_at_mint, _child_nft, _eve, _is_int
 from .chain.node_reader import NodeTrails
 from .fetch import fetch_public
 from .model import is_burned
+from .nft_traits import Pairs, Traits, matches, pairs_of
 from .sources import HolderEvent
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # 2: each NFT's traits. A crawl of version 1 is read again: its files' traits were not kept
 MAX_URIS = 8  # per NFT: a minter can list any number
 DID_BATCH = 32  # DID spends whose mints are read together
 READY_TRIES = 3  # how often each file is asked for before a collection counts as looked through
@@ -48,17 +49,17 @@ NOT_HOLDERS = frozenset({Constants.settlement_payment_hash()})  # and the burned
 Fetch = Callable[[str], Optional[bytes]]
 
 
-def named_collection(body: bytes) -> str:
-    """The collection id a metadata file names, "" when it names none."""
+def read_file(body: bytes) -> Tuple[str, Pairs]:
+    """What a metadata file says: the collection id it names, "" when it names none, and its NFT's traits."""
     try:
         doc = json.loads(body)
     except (ValueError, RecursionError):
-        return ""
+        return "", ()
     if not isinstance(doc, dict):
-        return ""
+        return "", ()
     coll = doc.get("collection")
     cid = (coll.get("id") if isinstance(coll, dict) else None) or doc.get("collection_id")
-    return cid if isinstance(cid, str) else ""
+    return (cid, pairs_of(doc)) if isinstance(cid, str) else ("", ())
 
 
 @dataclass
@@ -72,15 +73,18 @@ class NftTrack:
     tries: int = 0
     tried_at: float = 0.0
     new: bool = True  # found in the current update: no root has been scored without it
+    traits: Pairs = ()  # what its file says, once `collection` is decided
 
     def to_json(self) -> list:
         return [self.tip and self.tip.hex(), [[h, o and o.hex()] for h, o in self.history],
-                self.file_hash and self.file_hash.hex(), self.uris, self.collection, self.counts_from, self.tries, self.new]
+                self.file_hash and self.file_hash.hex(), self.uris, self.collection, self.counts_from, self.tries, self.new,
+                [list(p) for p in self.traits]]
 
     @classmethod
     def from_json(cls, x: list) -> "NftTrack":
         un = lambda v: bytes.fromhex(v) if v else None  # noqa: E731
-        return cls(un(x[0]), [(int(h), un(o)) for h, o in x[1]], un(x[2]), list(x[3]), x[4], int(x[5]), int(x[6]), new=bool(x[7]))
+        return cls(un(x[0]), [(int(h), un(o)) for h, o in x[1]], un(x[2]), list(x[3]), x[4], int(x[5]), int(x[6]), new=bool(x[7]),
+                   traits=tuple((str(a), str(b)) for a, b in x[8]))
 
 
 @dataclass
@@ -276,13 +280,13 @@ class CollectionCrawl:
         due.sort(key=lambda t: t.tries)
         until = time.monotonic() + seconds
 
-        def look(t: NftTrack) -> Optional[str]:
+        def look(t: NftTrack) -> Optional[Tuple[str, Pairs]]:
             for uri in t.uris:
                 if time.monotonic() > until:
                     return None
                 body = fetch(uri)
                 if body is not None and hashlib.sha256(body).digest() == t.file_hash:
-                    return named_collection(body)
+                    return read_file(body)
             return None
 
         pool = ThreadPoolExecutor(max_workers=max(1, workers))
@@ -301,7 +305,7 @@ class CollectionCrawl:
                         t, got = jobs[job], job.result()
                         t.tries, t.tried_at = t.tries + 1, now()
                         if got is not None:
-                            t.collection = got
+                            t.collection, t.traits = got
                             # Roots up to `through` were scored without it: count it from there, so none of
                             # them changes. Before the first root there is nothing to keep.
                             t.counts_from = self.through + 1 if self.files_ready and not t.new else 0
@@ -332,16 +336,18 @@ class CollectionCrawl:
 
     # --- what it says -------------------------------------------------------------------------
 
-    def members(self, named: Optional[str] = None) -> List[NftTrack]:
-        """The DID's NFTs, or those whose file names the collection `named`."""
-        return [t for t in self.nfts.values() if named is None or t.collection == named]
+    def members(self, named: Optional[str] = None, traits: Traits = ()) -> List[NftTrack]:
+        """The DID's NFTs, or those whose file names the collection `named` and gives them `traits`."""
+        return [t for t in self.nfts.values() if named is None or (t.collection == named and matches(traits, t.traits))]
 
-    def files(self) -> List[Tuple[bytes, int, Optional[str], int]]:
-        """What flpcr.nft_files decides from: (launcher id, height minted, collection, height verified if late)."""
-        return [(k, t.history[0][0], t.collection, t.counts_from) for k, t in self.nfts.items()]
+    def files(self, traits: Traits = ()) -> List[Tuple[bytes, int, Optional[str], int]]:
+        """What flpcr.nft_files decides from: (launcher id, height minted, collection, height verified if late).
+        An NFT whose file is read and lacks `traits` is of no collection here."""
+        return [(k, t.history[0][0], t.collection if not t.collection or matches(traits, t.traits) else "", t.counts_from)
+                for k, t in self.nfts.items()]
 
     def events(self, named: Optional[str], before: int, excluded: Iterable[bytes] = (),
-               counted: Optional[Dict[bytes, int]] = None) -> List[HolderEvent]:
+               counted: Optional[Dict[bytes, int]] = None, traits: Traits = ()) -> List[HolderEvent]:
         """`counted`: the NFTs of a root's record and the heights they count from (flpcr.nft_files), in place
         of what the files say here."""
         out: List[HolderEvent] = []
@@ -349,7 +355,7 @@ class CollectionCrawl:
         if counted is not None:
             tracks = [(self.nfts[k], since) for k, since in counted.items()]
         else:
-            tracks = [(t, t.counts_from if named is not None else 0) for t in self.members(named)]
+            tracks = [(t, t.counts_from if named is not None else 0) for t in self.members(named, traits)]
         for t, since in tracks:
             for i, (height, owner) in enumerate(t.history):
                 start = max(height, since)
@@ -370,6 +376,8 @@ class CollectionCrawl:
 
     @classmethod
     def from_json(cls, data: dict) -> "CollectionCrawl":
+        if data["version"] != CACHE_VERSION:
+            raise ValueError("written by another version")
         return cls(bytes.fromhex(data["did"]), int(data["through"]),
                    bytes.fromhex(data["did_tip"]) if data["did_tip"] else None, bool(data["did_ended"]),
                    {bytes.fromhex(k): NftTrack.from_json(v) for k, v in data["nfts"].items()},

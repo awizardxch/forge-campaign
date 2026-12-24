@@ -62,6 +62,7 @@ from ..engine import EngineState, Root, needs_files, preview_accrued, run_epoch
 from ..manifest import committed_files, manifest_hash, publish_manifest, root_to_json
 from ..merkle import claim_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
+from ..nft_traits import canonical, to_json as traits_json
 from .adopt import AdoptionRefused, Adoptions, adopt
 from ..chain.node_reader import NodeTrails
 from .chain import NodeBusy, PushRefused
@@ -103,9 +104,13 @@ def params_from_program(clvm: Clvm, hex_value: str) -> Params:
     if len(v) > 10 and v[10].is_pair():
         pair = to_list(v[10])
         collection = (to_bytes(pair[0]), to_bytes(pair[1]).decode())
+    traits = ()
+    if len(v) > 11 and v[11].is_pair():
+        named = [to_list(x) for x in to_list(v[11])]
+        traits = canonical([(to_bytes(x[0]).decode(), [to_bytes(y).decode() for y in to_list(x[1])]) for x in named])
     return Params(time_bps=ints(v[0]), fees_bps=ints(v[1]), min_balance=ints(v[2]),
                   blacklist=frozenset(blist(v[3])), whitelist=frozenset(blist(v[4])), forward=bool(ints(v[5])),
-                  boost_cap_bps=ints(v[8]), fee_window=ints(v[9]), collection=collection)
+                  boost_cap_bps=ints(v[8]), fee_window=ints(v[9]), collection=collection, traits=traits)
 
 
 def campaigns_from(got: Resynced, clvm: Clvm) -> Dict[bytes, Campaign]:
@@ -778,6 +783,7 @@ class CampaignService:
                     "excluded": [x.hex() for x in d.excluded.get(c.id, [])],
                     **({"collection": {"did": full.params.collection[0].hex(), "id": full.params.collection[1]}}
                        if full and full.params.collection else {}),
+                    **({"traits": traits_json(full.params.traits)} if full and full.params.traits else {}),
                     "phase": ("scheduled" if h < c.start else "running" if h < c.end
                               else "claim window" if opens is None or h < opens else "reclaimable"),
                     **({"reclaim_from": shown, "final_root": final} if d.cfg.revision == 2 else {}),
