@@ -23,7 +23,7 @@ import test_sequencer
 from test_sequencer import HAVE_CHAIN
 
 if HAVE_CHAIN:
-    from chia_wallet_sdk import Coin, CoinSpend, Signature, SpendBundle
+    from chia_wallet_sdk import Clvm, Coin, CoinSpend, Signature, SpendBundle
 
     from flpcr.chain.node_reader import NodeTrails
     from flpcr.nodes import NodeSet
@@ -34,6 +34,13 @@ if HAVE_CHAIN:
 
 def b(value):
     return bytes.fromhex(value.removeprefix("0x"))
+
+
+def named_height(spend):
+    """The highest ASSERT_HEIGHT_ABSOLUTE (83) of a coin spend; 0 when it names none."""
+    clvm = Clvm()
+    out = clvm.deserialize(spend.puzzle_reveal).run(clvm.deserialize(spend.solution), 11_000_000_000, False).value
+    return max((c[1].to_int() for c in (x.to_list() for x in out.to_list()) if c[0].to_int() == 83), default=0)
 
 
 class World:
@@ -67,7 +74,7 @@ class World:
             kids = [self.rec(k, upto) for p in body["parent_ids"] for k in sim.children(b(p))]
             return {"coin_records": [k for k in kids if k]}
         if route == "get_coin_records_by_puzzle_hashes":
-            ids = [i for ph in body["puzzle_hashes"] for i in sim.lookup_puzzle_hashes([b(ph)], False)]
+            ids = [x.coin.coin_id() for x in sim.lookup_puzzle_hashes([b(ph) for ph in body["puzzle_hashes"]], False)]
             recs = [self.rec(sim.coin_state(i), upto) for i in ids]
             return {"coin_records": [r for r in recs if r and (body.get("include_spent_coins") or not r["spent"])]}
         if route == "get_puzzle_and_solution":
@@ -104,6 +111,8 @@ class World:
                 rec = self.rec(self.sim.coin_state(s.coin.coin_id()), self.frozen)
                 if rec is None and s.coin.parent_coin_info not in made:
                     return {"success": False, "error": "Failed to include transaction: UNKNOWN_UNSPENT"}
+            if max(map(named_height, spends)) > self.frozen:  # held for a block it has not seen, as a full node does
+                return {"status": "PENDING"}
         try:
             self.sim.new_transaction(SpendBundle(spends, Signature.from_bytes(b(bundle["aggregated_signature"]))))
         except ValueError as e:

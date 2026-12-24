@@ -56,13 +56,14 @@ class JointRoots:
             first = plans[0][0]
             try:
                 spends, signature, fee = first.fund_posts([p for _, p in plans])
-                first.chain.push(spends, signature)
+                through = {"peers": True} if any(p.peers for _, p in plans) else {}
+                first.chain.push(spends, signature, **through)
                 for i, (svc, plan) in enumerate(plans):
                     successor = svc.d.successor_coin(plan.prepared).coin_id()
                     if i == 0:  # one bundle: this keeps it in the mempool, the others land in the same block
-                        first._wait_pushed(spends, signature, successor, wait, poll)
+                        first._wait_pushed(spends, signature, successor, wait, poll, **through)
                     else:
-                        svc._wait(successor, max(poll * 4, 60) if poll else 5, poll)
+                        svc._wait(successor, max(poll * 4, 60) if poll else 5, poll, **through)
             except Exception as e:  # noqa: BLE001 -- refused, dropped or beaten to a coin: each posts alone
                 self.off_until = time.time() + COOL_OFF_SECONDS
                 log(f"joint root post of {len(plans)} did not land ({type(e).__name__}: {e}); posting separately")

@@ -17,9 +17,9 @@ Owner, 2026-12-24: coinset answered the mainnet service from a node 36 blocks be
 at the tip, and a claim could be sent through coinset alone. `send` gives a signed bundle to several
 peers and says how many took it. A peer's word is all that is, so the caller asks for more than one.
 
-Who uses it: flpcr.service.chain.NodeChain, for its coin reads, for sending a claim and, when the node trails, for a
-claim's height. Never the LP crawl, the NFT holders or a root's height: what a root pays is computed
-from the service's own node only.
+Who uses it: flpcr.service.chain.NodeChain, for its coin reads, for sending a claim and, when the node trails, for the
+height a claim or a root's spend names and for sending that root. Never the LP crawl, the NFT holders or
+the block a root ends at: what a root pays is computed from the service's own node only.
 
 Environment: FLPCR_PEER_READS_URL (the router's address on the private compose network) and
 FLPCR_PEER_READS_TOKEN_FILE (the token the router writes at each start; read again on every request,
