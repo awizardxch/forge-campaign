@@ -44,6 +44,10 @@ def rec(c, created, spent=0):
     return {"coin": coin_json(c), "confirmed_block_index": created, "spent": spent > 0, "spent_block_index": spent}
 
 
+def peers_at(height, **more):
+    return Source(get_peer_peak={"height": height}, **more)
+
+
 def http_error(code):
     return urllib.error.HTTPError("http://peers", code, "", {}, io.BytesIO(b""))
 
@@ -157,7 +161,7 @@ class TestClient(Base):
 class TestReads(Base):
     def test_peers_answer_first_and_the_node_is_not_asked_for_the_coin(self):
         node = node_at(1000)
-        chain = self.chain(node, Source(**{BY_NAME: {"coin_record": rec(self.coin, 900)}, BY_PH: {"coin_records": [rec(self.coin, 900)]},
+        chain = self.chain(node, peers_at(1001, **{BY_NAME: {"coin_record": rec(self.coin, 900)}, BY_PH: {"coin_records": [rec(self.coin, 900)]},
                                            BY_HINT: {"coin_records": [rec(self.coin, 900, 950)]}}))
         self.assertFalse(chain.spent(self.coin.coin_id()))
         self.assertEqual([c.coin_id() for c in chain.unspent_at([self.coin.puzzle_hash])], [self.coin.coin_id()])
@@ -179,19 +183,19 @@ class TestReads(Base):
         """Peers run blocks ahead: a spend of a coin only they have would be refused."""
         for created, from_peers in ((996, True), (997, False), (1020, False)):
             node = node_at(1000, **{BY_PH: {"coin_records": []}})
-            chain = self.chain(node, Source(**{BY_PH: {"coin_records": [rec(self.coin, created)]}}))
+            chain = self.chain(node, peers_at(1020, **{BY_PH: {"coin_records": [rec(self.coin, created)]}}))
             self.assertEqual(len(chain.unspent_at([self.coin.puzzle_hash])), int(from_peers), created)
             self.assertEqual(BY_PH in node.calls, not from_peers)
 
     def test_a_node_that_does_not_say_its_height_shows_the_coin_itself(self):
         node = Source(**{BY_PH: {"coin_records": []}})
         chain = NodeChain(NodeSet("https://api.coinset.org", opener=node, sleep=lambda s: None),
-                          peers=self.peers(Source(**{BY_PH: {"coin_records": [rec(self.coin, 5)]}})))
+                          peers=self.peers(peers_at(1000, **{BY_PH: {"coin_records": [rec(self.coin, 5)]}})))
         self.assertEqual(chain.unspent_at([self.coin.puzzle_hash]), [])
 
     def test_a_spend_the_node_has_not_seen_is_waited_for_never_an_empty_list(self):
         node = node_at(1000, **{KIDS: {"coin_records": []}})
-        chain = self.chain(node, Source(**{BY_NAME: {"coin_record": rec(self.coin, 900, 1010)}}))
+        chain = self.chain(node, peers_at(1010, **{BY_NAME: {"coin_record": rec(self.coin, 900, 1010)}}))
         with self.assertRaises(NodeTrails):
             chain.reader.children(self.coin.coin_id())
         kid = Coin(self.coin.coin_id(), b"\x04" * 32, 1)
@@ -202,11 +206,51 @@ class TestReads(Base):
                          "one source: as before")
 
 
+class TestPeersThatTrail(Base):
+    """Testnet11, 2026-12-23: the peers agreed with each other 48,000 blocks behind. Launchers are spent, so
+    nothing in their answer looked new, and a distributor launched since was never found."""
+
+    def world(self, peers_height, node_height=1000):
+        old, new = rec(self.coin, 100, 100), rec(self.other, 990, 990)
+        node = node_at(node_height, **{BY_HINT: {"coin_records": [old, new]}, BY_PH: {"coin_records": [rec(self.coin, 995)]},
+                                       BY_NAME: {"coin_record": rec(self.coin, 100, 990)}})
+        height = {} if peers_height is None else {"get_peer_peak": {"height": peers_height}}
+        peers = Source(**height, **{BY_HINT: {"coin_records": [old]}, BY_PH: {"coin_records": []}, BY_NAME: {"coin_record": rec(self.coin, 100)}})
+        return node, peers, self.chain(node, peers)
+
+    def test_what_they_have_not_seen_is_the_nodes_to_show(self):
+        for height in (500, 987, None):  # far behind, one block past the limit, not saying
+            node, peers, chain = self.world(height)
+            self.assertEqual(len(chain.hinted(b"\x05" * 32)), 2, height)
+            self.assertEqual(len(chain.unspent_at([self.coin.puzzle_hash])), 1, "no coins, said the peers")
+            self.assertTrue(chain.spent(self.coin.coin_id()), "unspent, said the peers")
+            self.assertEqual(set(peers.calls), {"get_peer_peak"}, "asked nothing else")
+
+    def test_a_few_blocks_are_the_time_between_two_reads(self):
+        node, peers, chain = self.world(988)
+        self.assertEqual(len(chain.hinted(b"\x05" * 32)), 1)
+        self.assertNotIn(BY_HINT, node.calls)
+
+    def test_their_height_is_asked_for_once_a_minute(self):
+        node, peers, chain = self.world(1000)
+        with unittest.mock.patch.object(chain_module.time, "monotonic", side_effect=lambda: self.now):
+            for self.now in (1000.0, 1030.0, 1059.0):
+                chain.hinted(b"\x05" * 32)
+            self.assertEqual(peers.calls.count("get_peer_peak"), 1)
+            peers.answers["get_peer_peak"], self.now = {"height": 500}, 1061.0
+            self.assertEqual(len(chain.hinted(b"\x05" * 32)), 2, "they fell behind since")
+
+    def test_a_node_that_does_not_answer_leaves_the_peers(self):
+        peers = peers_at(500, **{BY_HINT: {"coin_records": [rec(self.coin, 100, 100)]}})
+        chain = NodeChain(NodeSet("https://api.coinset.org", opener=Source(), sleep=lambda s: None), peers=self.peers(peers))
+        self.assertEqual(len(chain.hinted(b"\x05" * 32)), 1)
+
+
 class TestNodeAlone(Base):
     def test_it_never_asks_the_peers_and_shows_the_nodes_own_view(self):
         """What a service with no state boots on while the node trails (CampaignService.boot)."""
         node = node_at(1000, **{BY_NAME: {"coin_record": rec(self.coin, 900)}, KIDS: {"coin_records": []}})
-        peers = Source(**{BY_NAME: {"coin_record": rec(self.coin, 900, 1010)}})
+        peers = peers_at(1010, **{BY_NAME: {"coin_record": rec(self.coin, 900, 1010)}})
         chain = self.chain(node, peers)
         self.assertTrue(chain.spent(self.coin.coin_id()), "the peers know of the spend")
         asked = len(peers.calls)

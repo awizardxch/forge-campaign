@@ -130,6 +130,10 @@ class RouterRules:
     min_amount: Dict[bytes, int] = field(default_factory=lambda: {XCH: DEFAULT_MIN_XCH})
     min_per_day: Dict[bytes, int] = field(default_factory=dict)
     max_live_per_creator: int = 4
+    # The same for the Forge's own wallets (the router's admin and dev roles), 0: no limit (owner,
+    # 2026-12-23: testnet has none, mainnet's is his to adjust). None: as everyone's. The distributor's
+    # own table (Config.max_campaigns, 32) holds for them too.
+    max_live_for_forge: Optional[int] = None
     # The kinds the router signs for. LP_HOLD only until the live sources score the others
     # (CAT_HOLD credits nobody today; NFT_HOLD reads metadata from URLs its minter chose).
     kinds: FrozenSet[Kind] = frozenset({Kind.LP_HOLD})
@@ -143,6 +147,10 @@ class RouterRules:
     # reclaimed, so a short window also frees slots.
     min_claim_window: int = 7 * BLOCKS_PER_DAY  # 2 days until 2026-12-22 (docs/DECISIONS.md)
     max_claim_window: int = 30 * BLOCKS_PER_DAY
+    # A campaign shorter than `min_claim_window` may have a window of its length over this instead (0: no,
+    # `min_claim_window` holds for every length). Testnet only (owner, 2026-12-23: "a 3 hr campaign on
+    # testnet then we need to claim back in 30 min"). The puzzle's own floor (Config.min_claim_window) stands.
+    short_claim_divisor: int = 0
     # The furthest ahead a campaign may start: an idle row holds one of the table's slots.
     max_start_lead: int = 30 * BLOCKS_PER_DAY
     # NFT_HOLD targets the operator will sign for (minting DID launcher ids);
@@ -165,6 +173,16 @@ class RouterRules:
             raise ValueError(f"min_fee_window cannot be under the protocol floor of {MIN_FEE_WINDOW} blocks")
         if not self.restricted_kinds <= self.kinds:
             raise ValueError("restricted_kinds names a kind this router does not sign for")
+        if self.max_live_for_forge is not None and self.max_live_for_forge < 0:
+            raise ValueError("max_live_for_forge cannot be negative (0: no limit)")
+        if self.short_claim_divisor < 0:
+            raise ValueError("short_claim_divisor cannot be negative (0: off)")
+
+    def claim_window_for(self, length: int) -> int:
+        """The shortest claim window this router signs for on a campaign of `length` blocks."""
+        if self.short_claim_divisor and length < self.min_claim_window:
+            return length // self.short_claim_divisor
+        return self.min_claim_window
 
     @classmethod
     def permissive(cls, **kw) -> "RouterRules":
@@ -178,9 +196,10 @@ class RouterRules:
 
 def check_campaign(campaign: Campaign, registry: ForgeRegistry, rules: RouterRules = RouterRules(),
                    live_for_creator: int = 0, height: Optional[int] = None,
-                   cat_policy: Optional[CatPolicy] = None) -> None:
+                   cat_policy: Optional[CatPolicy] = None, forge_wallet: bool = False) -> None:
     """`live_for_creator`: how many campaigns this creator already has live
-    in the distributor (the caller reads it from chain state). `height`: the chain's
+    in the distributor (the caller reads it from chain state). `forge_wallet`: the creator holds the
+    router's admin or dev role, so `max_live_for_forge` is its limit where the rules set one. `height`: the chain's
     height now, for the start bound (skipped when the caller has none). `cat_policy`:
     the Forge router's word on a CAT reward (ignored for XCH)."""
     asset = campaign.reward_asset
@@ -197,8 +216,9 @@ def check_campaign(campaign: Campaign, registry: ForgeRegistry, rules: RouterRul
             raise NotRoutable(f"amount is below this CAT's floor of {floor:,} mojos ({why})")
     if campaign.kind not in rules.kinds:
         raise NotRoutable(f"this router does not sign for {campaign.kind.name} campaigns")
-    if campaign.claim_window < rules.min_claim_window:
-        raise NotRoutable(f"claim window is under the {rules.min_claim_window} blocks this router signs for")
+    shortest = rules.claim_window_for(campaign.length)
+    if campaign.claim_window < shortest:
+        raise NotRoutable(f"claim window is under the {shortest} blocks this router signs for")
     if campaign.claim_window > rules.max_claim_window:
         raise NotRoutable(f"claim window is over the {rules.max_claim_window} blocks this router signs for")
     if height is not None and campaign.start > height + rules.max_start_lead:
@@ -209,7 +229,10 @@ def check_campaign(campaign: Campaign, registry: ForgeRegistry, rules: RouterRul
         raise NotRoutable("rate is below the minimum per day for this reward asset")
     if campaign.params.fee_window < rules.min_fee_window:
         raise NotRoutable(f"fee window is under the {rules.min_fee_window} blocks this router signs for")
-    if live_for_creator >= rules.max_live_per_creator:
+    most: Optional[int] = rules.max_live_per_creator
+    if forge_wallet and rules.max_live_for_forge is not None:
+        most = rules.max_live_for_forge or None  # 0: no limit
+    if most is not None and live_for_creator >= most:
         raise NotRoutable("this creator already has the most live campaigns allowed")
     if not registry.is_priced(campaign.reward_asset):
         raise NotRoutable("reward asset is not in any Forge registry pool")
