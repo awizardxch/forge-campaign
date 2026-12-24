@@ -141,6 +141,7 @@ class TestRootBehindNode(unittest.TestCase):
         heights = self.chain.root_heights
         source = mock.Mock(side_effect=lambda live: order.append("cached") or read(live))
         source.replay = lambda live, since: order.append(since) or read(live)
+        source.proven = lambda live: None
         with mock.patch.object(self.svc, "source_for", source), \
                 mock.patch.object(self.chain, "root_heights", side_effect=lambda: order.append(chain_module.time.time()) or heights()):
             self.assertIsNotNone(self.svc.plan_post())
@@ -148,6 +149,22 @@ class TestRootBehindNode(unittest.TestCase):
         height_read, since = order
         self.assertLessEqual(since, height_read)
         self.assertGreater(since, height_read - 5, "only a read begun with this post will do")
+
+    def test_holders_not_known_to_reach_the_roots_end_stop_it(self):
+        """The node's coin records trail its own height (flpcr.proven_reads)."""
+        self.trail()
+        end = self.world.frozen - MARGIN
+        read = self.svc.source_for
+        for through, posts in ((None, True), (end - 1, True), (end - 2, False), (-1, False)):
+            source = mock.Mock(side_effect=read, spec=["proven"])
+            source.proven = lambda live, through=through: through
+            with mock.patch.object(self.svc, "source_for", source):
+                if posts:
+                    self.assertEqual(self.svc.plan_post().root.end, end)
+                else:
+                    with self.assertRaisesRegex(NodeTrails, "coin records"):
+                        self.svc.plan_post()
+                    self.refused()
 
     def test_a_node_that_goes_back_below_the_roots_end_stops_it(self):
         self.trail()
