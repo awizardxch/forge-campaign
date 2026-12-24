@@ -2,11 +2,17 @@
 service's Source, says MATCH, MISMATCH (with the diff) or UNVERIFIABLE, and
 prepares (never signs) the dispute, veto or resolve its role may send."""
 
+import contextlib
+import dataclasses
+import http.server
+import io
 import json
 import tempfile
 import pathlib
+import threading
 import types
 import unittest
+from unittest import mock
 
 try:
     from chia_wallet_sdk import SecretKey
@@ -16,6 +22,7 @@ try:
     from flpcr.manifest import manifest_hash
     from flpcr.service.chain import SimChain
     from flpcr.service.core import CampaignService, OperatorKey
+    from flpcr.service import watcher as watcher_module
     from flpcr.service.watcher import (MATCH, MISMATCH, NO_PENDING, UNVERIFIABLE, AlertSink, Watcher,
                                        manifest_lookup, publish_manifest)
 
@@ -224,6 +231,110 @@ class TestRemedies(WatcherTest):
         watcher = self.watcher()
         self.assertTrue(sink(watcher.check()))
         self.assertFalse(sink(watcher.check()))
+
+
+@unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
+class TestDelivery(WatcherTest):
+    """Alerts as a webhook gets them, over real HTTP. Discord takes only its own message format."""
+
+    def setUp(self):
+        super().setUp()
+        self.got, self.status = [], 204
+        case = self
+
+        class Hook(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                case.got.append(body)
+                self.send_response(case.status)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Hook)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/api/webhooks/1/secret-token"
+        self.lines = []
+        self.out = types.SimpleNamespace(write=self.lines.append, flush=lambda: None)
+
+    def discord(self):
+        return mock.patch.object(watcher_module, "DISCORD_HOSTS", ("127.0.0.1",))
+
+    def test_a_wrong_root_reaches_discord_as_a_message(self):
+        self.post(self.inflated)
+        report = self.watcher().check()
+        with self.discord():
+            self.assertTrue(AlertSink(self.url, out=self.out)(report))
+        [body] = self.got
+        self.assertEqual(set(body), {"content", "allowed_mentions"})
+        self.assertEqual(body["allowed_mentions"], {"parse": []})
+        text = body["content"]
+        for part in ("WRONG", report.launcher_id, f"({report.blocks_remaining} blocks)", "Reward guardian tab", "propose a veto"):
+            self.assertIn(part, text)
+        self.assertLessEqual(len(text), 2000)
+
+    def test_a_window_that_closed_is_not_said_to_be_open(self):
+        self.post(self.inflated)
+        self.w.advance_to(self.w.state().pending.activates_at + 1)
+        text = watcher_module.discord_message(self.watcher().check().alert())["content"]
+        self.assertIn("can no longer be vetoed", text)
+        self.assertNotIn("propose a veto", text)
+
+    def test_a_long_alert_is_cut_to_what_discord_takes(self):
+        text = watcher_module.discord_message({"status": UNVERIFIABLE, "text": "x", "reasons": ["y" * 5000]})["content"]
+        self.assertEqual(len(text), 2000)
+
+    def test_other_webhooks_get_the_whole_report(self):
+        self.post(self.inflated)
+        report = self.watcher().check()
+        AlertSink(self.url, out=self.out)(report)
+        self.assertEqual(self.got, [json.loads(json.dumps(report.alert()))])
+        self.assertTrue(watcher_module.is_discord("https://discord.com/api/webhooks/1/t"))
+        for other in ("https://discord.com/api/webhooks/1/t/slack", "https://discord.com.evil.example/api/webhooks/1/t"):
+            self.assertFalse(watcher_module.is_discord(other), other)
+
+    def test_a_refused_alert_is_sent_again_and_never_prints_the_address(self):
+        self.post(self.inflated)
+        report = self.watcher().check()
+        sink = AlertSink(self.url, out=self.out)
+        self.status = 500
+        sink(report)
+        self.status = 204
+        self.assertTrue(sink(report))
+        self.assertEqual(len(self.got), 2)
+        AlertSink("secret-token", out=self.out)(report)  # not an address: the error quotes it
+        self.assertIn("HTTP 500", "".join(self.lines))
+        self.assertNotIn("secret-token", "".join(self.lines))
+
+    def test_the_same_trouble_on_two_distributors_is_two_alerts(self):
+        one = watcher_module.Report(UNVERIFIABLE, "mainnet", "aa" * 32, 1, "observer", root_id=3)
+        sink = AlertSink(out=self.out)
+        self.assertTrue(sink(one))
+        self.assertTrue(sink(dataclasses.replace(one, launcher_id="bb" * 32)))
+
+    def test_the_test_alert(self):
+        with self.discord(), contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(watcher_module.main(["--test-alert", "--webhook", self.url]), 0)
+            self.status = 404
+            self.assertEqual(watcher_module.main(["--test-alert", "--webhook", self.url]), 2)
+        self.assertIn("Nothing is wrong", self.got[0]["content"])
+        self.assertNotIn("secret-token", printed.getvalue())
+
+    def test_one_that_cannot_be_checked_does_not_hide_the_others(self):
+        from flpcr.chain.node_reader import NodeTrails
+        from flpcr.service.main import watch_all
+
+        def host(check):
+            return types.SimpleNamespace(launcher_id=bytes(32), watcher=types.SimpleNamespace(check=check))
+        seen = []
+        hosted = [host(mock.Mock(side_effect=KeyError("pool"))), host(mock.Mock(side_effect=NodeTrails("behind"))),
+                  types.SimpleNamespace(launcher_id=bytes(32), watcher=None), host(lambda: "wrong root")]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            watch_all(hosted, seen.append)
+        self.assertEqual(seen, ["wrong root"])
 
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
