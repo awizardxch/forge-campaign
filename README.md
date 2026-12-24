@@ -75,16 +75,20 @@ The engine on its own needs only the standard library (Python 3.10+). The chain 
   `python -m flpcr.registry`). Claims cost about 38.7M each, about 125 per bundle.
 - **Excluded addresses and NFT campaigns ✅ (2026-10-20):** the burn address and up to 16 creator-excluded
   addresses are refused at claim; `NFT_HOLD` pays one share per NFT, by minter DID or `col1` collection.
-- **Phase 1 (in progress):** live LP holders and fee events of every Forge V16 pool are built
-  (`LiveLpSource`, `flpcr/v16_fees.py`; older pools are refused), and NFT holders are read from a node.
+- **Phase 1 (in progress):** live LP holders of Forge V16, V17, V18 and V20 pools are read from
+  the chain (`LiveLpSource`; other revisions are refused), and so are NFT and CAT holders.
   Fee-weighted campaigns are not yet run on live testnet data (SAGE_CHECKS B3).
 - **Phase 3 (testnet, 2026-11-10):**
   - Distributors: the hosted service lists every one it serves at `/flpcr/api/v1/fleet`. Since December 2026
     new XCH campaigns go to `14a81b5f…` (revision 2). The November test distributors are retired.
-  - The launch checklist as it stood on 2026-11-10 (kept with the operations notes, outside this repository): A3 to A5, B1, C2, C6 and C7 are done with on-chain
-    evidence. The service posted roots and paid a claim on chain. Open on that date: A1 (address links) and A2
-    (claims signed over WalletConnect from the tab), B2 (lock claim), B3 (fee-weighted), C3 (several
-    claimants in one batch), C4 (watcher alert), C5 (create intake, waiting on a router key).
+  - The launch checklist (kept with the operations notes, outside this repository), rechecked 2026-12-24:
+    - **Done, with on-chain evidence:** reclaim, delegate, create and dispute signed by a wallet (A3 to A5), CAT
+      rewards (B1), rotating the operator to the service (C2), following spends made elsewhere (C6), the registry (C7).
+    - **Run live, with part of the check not recorded:** the service booting from the chain and paying claims (C1);
+      two addresses paid in one batch (C3), without a bad request in it; campaigns created through the hosted
+      service (C5), without a lapsed quote; claims from the 🪎 tab (A2), without a record of which wallet connection.
+    - **Not run live:** address links (A1; built and tested, and not served by the hosted service), a claim by a
+      multisig lock (B2), a fee-weighted campaign (B3), the watcher catching a deliberately wrong root (C4).
   - The service answers reads while an operator post waits to confirm, takes one request for every
     address of a wallet (`POST /api/v1/claimable`), and accepts one combined signature over the claim
     leaves and the fee spend, which is what one wallet prompt returns.
