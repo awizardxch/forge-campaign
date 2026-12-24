@@ -68,7 +68,8 @@ counts from, and those whose metadata file nobody served (SPEC 6.5).
 
 ### `GET /links?address=`, `GET /links/log?distributor=` and `POST /links`
 
-Address links (SPEC §6.8), one log per distributor.
+Address links (SPEC §6.8), one log per distributor. **Not served yet** (checked 2026-12-24): the hosted
+service answers 404. The signatures and the log are built and tested in `flpcr/links.py`.
 - `POST` body: `{ distributor, primary, member, seq, unlink, member_pk, member_sig, primary_pk, primary_sig }`.
   A link carries both `signMessageByAddress` results over
   `flpcr-link-v2:<distributor_id>:<primary>:<member>:<seq>`; an unlink carries one, from either address,
