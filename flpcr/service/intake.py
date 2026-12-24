@@ -429,7 +429,9 @@ class CampaignIntake:
                "root_every": int(getattr(self.service, "every", None) or self.every_default),
                "create_gate": {"gated": self.create_gate is not None,
                                # a 🪄⚡️ Spellpower NFT holder may create (router_create_gate)
-                               "spellpower": self.create_gate is not None and bool(getattr(self.create_gate, "spellpower", False))}}
+                               "spellpower": self.create_gate is not None and bool(getattr(self.create_gate, "spellpower", False)),
+                               # beside such an NFT, only the Forge's admin and dev wallets may create
+                               "roles_only": self.create_gate is not None and bool(getattr(self.create_gate, "roles_only", False))}}
         static = self.rules.min_amount.get(asset, 0)
         if asset == XCH:
             return {**out, "enabled": True, "min_amount": static, "source": "rules"}
@@ -789,7 +791,7 @@ def gate_proof_of(body: dict) -> Optional[dict]:
 
 
 def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, post=None,
-                       spellpower: bool = True) -> Callable[..., Tuple[bool, str]]:
+                       spellpower: bool = True, roles_only: bool = False) -> Callable[..., Tuple[bool, str]]:
     """The Forge router's creation gate as a campaign gate (owner, 2026-11-25): the creator passes
     when the router's GET /api/forge-create?probe=gate&address=<creator> answers `allowed`, the
     same list and NFT collections its Operator tab sets for pool deployment ("open", "list" or
@@ -801,7 +803,12 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, po
     wallet's connect-time proof and the router's POST /api/spellpower {action: "campaign-gate"}
     answers `allowed`: the proof verifies, the creator address is one it signs for, and a proven
     address holds a 🌱🧙‍♂️ NFT on chain at that moment. That answer is never kept: the quote and
-    the create each ask, so an NFT moved away in between is refused at create."""
+    the create each ask, so an NFT moved away in between is refused at create.
+
+    With `roles_only` (owner, 2026-12-23: LP reward campaigns on mainnet are for "wizard nft, admin and
+    dev"), the list's place is taken by the Forge role the same answer names: an admin or a dev wallet
+    passes, and what else opens pool deployment (a lock's signers, a collection's holders, an open
+    mode) does not. Without `spellpower` too, only those wallets create."""
     import time as _time
     import urllib.parse
 
@@ -833,6 +840,11 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, po
                 return e.code, {}
 
     def why_not(probe: dict) -> str:
+        if roles_only:
+            own = "the Forge's admin and dev wallets"
+            return (f"creating LP reward campaigns needs a 🪄⚡️ Spellpower wizard NFT, or one of {own}; connect "
+                    "the wallet that holds the NFT and sign its connect proof") if spellpower else \
+                f"creating reward campaigns is limited to {own}, and this creator address is not one"
         if spellpower:
             return ("creating LP reward campaigns needs a 🪄⚡️ Spellpower wizard NFT (or one of the wallets "
                     "the Forge approved); connect the wallet that holds the NFT and sign its connect proof")
@@ -873,9 +885,10 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, po
             probe = read(f"{api.rstrip('/')}/api/forge-create?probe=gate&address={urllib.parse.quote(address)}")
         except Exception:  # noqa: BLE001 -- fail closed, and do not remember it
             return (False, "the Forge's creation gate could not be read; try again shortly"), None
-        verdict = (bool(probe.get("allowed")), why_not(probe)) if probe.get("success") else \
-            (False, "the Forge's creation gate could not be read; try again shortly")
         held = probe.get("role") if probe.get("success") and probe.get("role") in FORGE_ROLES else None
+        admitted = held is not None if roles_only else bool(probe.get("allowed"))
+        verdict = (admitted, why_not(probe)) if probe.get("success") else \
+            (False, "the Forge's creation gate could not be read; try again shortly")
         with lock:
             seen[creator] = (now, verdict, held)
         return verdict, held
@@ -891,4 +904,5 @@ def router_create_gate(api: str, network: str, ttl: float = 60.0, fetch=None, po
 
     gate.role = role  # type: ignore[attr-defined] -- check_creator asks it for a restricted kind
     gate.spellpower = spellpower  # type: ignore[attr-defined] -- terms() says so to the page
+    gate.roles_only = roles_only  # type: ignore[attr-defined] -- as spellpower
     return gate

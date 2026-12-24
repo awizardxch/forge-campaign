@@ -277,8 +277,7 @@ class ClaimSequencer:
         for cid in ids:
             if cid in taken:  # one coin, one request: two would be a double spend in their batch
                 raise ValueError(f"coin {cid.hex()[:12]}… already pays for another queued request")
-            state = svc.chain.reader.coin_state(cid)
-            if state is None or state.spent_height is not None:
+            if not svc.chain.unspent(cid):
                 raise ValueError(f"coin {cid.hex()[:12]}… is not an unspent coin on chain")
         if any(c[0] == 51 and c[2] < 0 for c in conds):
             raise ValueError("a spend creates a coin with a negative amount")
@@ -350,6 +349,9 @@ class ClaimSequencer:
                 return None
             try:
                 svc.follow()  # another builder may have moved the singleton: build on the chain's state
+                if svc.root_waits():
+                    print("claims: a root is due; waiting for the node to show the last claim", flush=True)
+                    return None
                 d = svc.d
                 h = svc.chain.spend_height()
             except NodeTrails as e:  # the requests stay queued; the next pass reads the node again
@@ -395,7 +397,7 @@ class ClaimSequencer:
             last = batch.generations[-1]
             successor = d.successor_coin(last)
             try:
-                svc.chain.push(spends, signature)
+                svc.chain.push(spends, signature, peers=True)
             except NodeBusy as e:  # the node's state, not the requests': they stay queued as they are
                 for p in take:
                     p.detail = f"the node is not taking transactions yet; it is pushed again shortly ({e})"
@@ -411,17 +413,17 @@ class ClaimSequencer:
                 else:
                     for p in take:  # one of them may be the cause: each goes alone from here
                         p.suspect, p.detail = True, f"its batch was refused; it will be pushed alone: {e}"
-                svc.boot()  # the distributor may have moved under us; rebuild from chain
+                svc.reread()  # the distributor may have moved under us; rebuild from chain
                 return {"pushed": False, "error": str(e)}
             try:
                 def note(text: str) -> None:
                     for p in take:
                         p.detail = text
-                at = svc._wait_pushed(spends, signature, successor.coin_id(), wait, poll, note=note)
+                at = svc._wait_pushed(spends, signature, successor.coin_id(), wait, poll, note=note, peers=True)
             except RuntimeError as e:
                 for p in take:
                     p.detail = f"pushed but not confirmed, will retry: {e}"
-                svc.boot()
+                svc.reread()
                 return {"pushed": False, "error": str(e)}
             with svc.lock:
                 d.apply_batch(batch)

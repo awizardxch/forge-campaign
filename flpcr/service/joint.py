@@ -122,8 +122,7 @@ class JointClaims:
         for cid in ids:
             if cid in taken:
                 raise ValueError(f"coin {cid.hex()[:12]}… already pays for another queued request")
-            state = fleet.chain.reader.coin_state(cid)
-            if state is None or state.spent_height is not None:
+            if not fleet.chain.unspent(cid):
                 raise ValueError(f"coin {cid.hex()[:12]}… is not an unspent coin on chain")
         if any(c[0] == 51 and c[2] < 0 for c in conds):
             raise ValueError("a spend creates a coin with a negative amount")
@@ -210,6 +209,8 @@ class JointClaims:
             try:
                 for h in hosted:
                     h.service.follow()
+                if any(h.service.root_waits() for h in hosted):
+                    return {"pushed": False, "retry": True, "error": "a root is due; waiting for the node to show the last claim"}
                 height = hosted[0].service.chain.spend_height()
             except NodeTrails as e:
                 return {"pushed": False, "retry": True, "error": str(e)}
@@ -235,13 +236,13 @@ class JointClaims:
                 return {"pushed": False, "error": p.detail}
             successors = [h.service.d.successor_coin(b.generations[-1]) for h, b in zip(hosted, batches)]
             try:
-                first.chain.push(spends, p.signature)
+                first.chain.push(spends, p.signature, peers=True)
             except NodeBusy as e:
                 return {"pushed": False, "retry": True, "error": f"the node is not taking transactions yet: {e}"}
             except PushRefused as e:
                 p.status, p.detail = "refused", f"the chain refused the joint claim: {e}"
                 for h in hosted:
-                    h.service.boot()
+                    h.service.reread()
                 return {"pushed": False, "error": p.detail}
             p.detail = "pushed; waiting for a block"
             heights = []
@@ -255,13 +256,14 @@ class JointClaims:
                 for i, (h, successor) in enumerate(zip(hosted, successors)):
                     if i == 0:
                         heights.append(h.service._wait_pushed(pushed_spends, signature, successor.coin_id(),
-                                                              self.wait, self.poll, note=note))
+                                                              self.wait, self.poll, note=note, peers=True))
                     else:
-                        heights.append(h.service._wait(successor.coin_id(), max(self.poll * 4, 60), self.poll))
+                        heights.append(h.service._wait(successor.coin_id(), max(self.poll * 4, 60), self.poll,
+                                                       peers=True))
             except RuntimeError as e:
                 p.status, p.detail = "refused", f"pushed but not confirmed: {e}; check your wallet, then claim again"
                 for h in hosted:
-                    h.service.boot()
+                    h.service.reread()
                 return {"pushed": False, "error": p.detail}
             for h, b, at in zip(hosted, batches, heights):
                 with h.service.lock:

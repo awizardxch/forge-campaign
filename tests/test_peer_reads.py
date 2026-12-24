@@ -11,16 +11,18 @@ import tempfile
 import time
 import types
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
 try:
-    from chia_wallet_sdk import Clvm, Coin, CoinSpend, Signature
+    from chia_wallet_sdk import Clvm, Coin, CoinSpend, Signature, SpendBundle
 
     from flpcr.chain.node_reader import NodeTrails
     from flpcr.nodes import NodeSet
     from flpcr.peer_reads import REST_SECONDS, PeerReads
-    from flpcr.service.chain import NodeBehind, NodeChain, PushRefused
+    from flpcr.service import chain as chain_module
+    from flpcr.service.chain import NodeBehind, NodeBusy, NodeChain, PushRefused
     from flpcr.service.core import CampaignService
     HAVE = True
 except (ImportError, FileNotFoundError):  # pragma: no cover
@@ -309,6 +311,139 @@ class TestPush(Base):
         with self.assertRaises(PushRefused) as e:
             push()
         self.assertNotIsInstance(e.exception, NodeBehind)
+
+
+class TestClaimsThroughPeers(Base):
+    """A claim the node cannot take, because of where the node is, goes through the router's peers."""
+    ok, held = {"success": True, "status": "SUCCESS"}, {"success": True, "status": "PENDING"}
+    unseen = {"success": False, "error": "Failed to include transaction: UNKNOWN_UNSPENT"}
+
+    def setUp(self):
+        super().setUp()
+        self.spends = [CoinSpend(self.coin, b"\x80", b"\x80")]
+        self.bundle = SpendBundle(self.spends, Signature.infinity())
+        self.sent = []
+
+    def world(self, verdict, accepted=2, asked=4, txid=None):
+        def node(req, timeout):
+            if req.full_url.endswith("get_mempool_item_by_tx_id"):
+                return json.dumps({"success": False, "error": "Tx 0x00 not in mempool"}).encode()
+            if isinstance(verdict, Exception):
+                raise verdict
+            return json.dumps(verdict).encode()
+
+        def take(body):
+            self.sent.append(body)
+            n = accepted[min(len(self.sent), len(accepted)) - 1] if isinstance(accepted, list) else accepted
+            if n is None:
+                raise http_error(503)
+            return {"txid": (txid or self.bundle.hash()).hex(), "asked": asked, "accepted": n, "reasons": ["NO"]}
+        return self.chain(node, Source(send_to_peers=take))
+
+    def push(self, chain, peers=True):
+        return chain.push(self.spends, Signature.infinity(), peers=peers)
+
+    def test_the_peers_take_what_a_node_behind_or_silent_cannot(self):
+        for verdict in (self.unseen, {"success": False, "error": "ASSERT_HEIGHT_ABSOLUTE_FAILED"}, self.held,
+                        {"success": False, "error": "NO_TRANSACTIONS_WHILE_SYNCING"}, http_error(503)):
+            with self.subTest(verdict=verdict), unittest.mock.patch("flpcr.nodes.time.sleep"):
+                self.sent.clear()
+                self.assertTrue(self.push(self.world(verdict))["peers"])
+                self.assertEqual(self.sent, [{"spend_bundle": "0x" + self.bundle.to_bytes().hex()}])
+
+    def test_one_peers_word_or_none_is_not_enough(self):
+        for accepted in (1, 0, None):
+            with self.subTest(accepted=accepted):
+                with self.assertRaises(PushRefused):
+                    self.push(self.world(self.unseen, accepted))
+                self.assertEqual(self.push(self.world(self.held, accepted))["status"], "PENDING", "the node holds it still")
+                with self.assertRaises(NodeBusy):
+                    self.push(self.world(http_error(503), accepted))
+
+    def test_what_the_node_says_of_the_claim_itself_stands(self):
+        for error in ("DOUBLE_SPEND", "INVALID_FEE_LOW_FEE", "ASSERT_BEFORE_HEIGHT_ABSOLUTE_FAILED"):
+            with self.assertRaises(PushRefused):
+                self.push(self.world({"success": False, "error": error}, 4))
+        self.assertEqual(self.sent, [])
+
+    def test_only_a_claim_goes_to_the_peers(self):
+        with self.assertRaises(PushRefused):
+            self.push(self.world(self.unseen, 4), peers=False)
+        self.push(self.world(self.ok, 4), peers=False)
+        time.sleep(0.05)
+        self.assertEqual(self.sent, [])
+        root = pathlib.Path(chain_module.__file__).parent
+        for name, claims in (("core.py", False), ("joint_roots.py", False), ("intake.py", False), ("launch.py", False),
+                             ("reclaim.py", False), ("sequencer.py", True), ("joint.py", True)):
+            text = (root / name).read_text(encoding="utf-8")
+            self.assertEqual("chain.push(spends, signature, peers=True)" in text or "chain.push(spends, p.signature, peers=True)" in text,
+                             claims, name)
+            self.assertEqual("note=note, peers=True)" in text, claims, f"{name}: pushed again as it was pushed")
+
+    def test_a_claim_the_node_takes_is_copied_to_the_peers(self):
+        self.assertEqual(self.push(self.world(self.ok, 0)), self.ok)
+        for _ in range(100):
+            if self.sent:
+                break
+            time.sleep(0.01)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_answer_about_another_bundle_or_that_does_not_add_up_is_no_answer(self):
+        for more in ({"txid": b"\x09" * 32}, {"asked": 1}):
+            with self.assertRaises(PushRefused):
+                self.push(self.world(self.unseen, 2, **more))
+
+    def test_a_bundle_only_the_peers_hold_is_offered_again_not_called_dropped(self):
+        chain = self.world(self.unseen, [2, 2, 1])
+        self.push(chain)
+        bid = self.bundle.hash()
+        self.assertTrue(chain.in_mempool(bid))
+        self.assertEqual(len(self.sent), 1, "not asked again at every poll")
+        for want in (True, False):  # the second time only one still takes it
+            with unittest.mock.patch.object(chain_module, "PEERS_HOLD_SECONDS", 0):
+                self.assertIs(chain.in_mempool(bid), want)
+        self.assertEqual(len(self.sent), 3)
+        self.assertIs(chain.in_mempool(bid), False, "and the node is asked from then on")
+        self.assertEqual(len(self.sent), 3)
+
+    def test_the_wait_pushes_a_claim_again_the_way_it_was_pushed(self):
+        pushed = []
+
+        class Chain:
+            def confirmed_at(self, cid):
+                return 1010 if pushed else None
+
+            def in_mempool(self, bid):
+                return False
+
+            def spent(self, cid):
+                return False
+
+            def push(self, spends, signature, **kw):
+                pushed.append(kw)
+        for kw, want in (({"peers": True}, {"peers": True}), ({}, {})):
+            pushed.clear()
+            CampaignService._wait_pushed(types.SimpleNamespace(chain=Chain()), self.spends, Signature.infinity(), b"\x03" * 32,
+                                         60, 0, repush_every=0, **kw)
+            self.assertEqual(pushed, [want])
+
+    def test_two_peers_confirm_a_claim_and_nothing_else(self):
+        class Chain:
+            def confirmed_at(self, cid):
+                return None
+
+            def landed_at(self, cid):
+                return 1010
+
+            def landed(self, cid):
+                return True
+        svc = types.SimpleNamespace(chain=Chain())
+        waits = (lambda **kw: CampaignService._wait_pushed(svc, self.spends, Signature.infinity(), b"\x03" * 32, 0.01, 0, **kw),
+                 lambda **kw: CampaignService._wait(svc, b"\x03" * 32, 0.01, 0, **kw))
+        for wait in waits:
+            self.assertEqual(wait(peers=True), 1010)
+            with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+                wait()
 
 
 class TestLanded(Base):

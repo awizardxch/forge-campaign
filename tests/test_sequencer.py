@@ -399,7 +399,7 @@ class TestSequencer(unittest.TestCase):
         req = self.seq.submit(self.key_request([self.holders[0]]))
         real_push, refusals = self.svc.chain.push, []
 
-        def syncing(spends, signature):
+        def syncing(spends, signature, peers=False):
             if len(refusals) < 4:
                 refusals.append(1)
                 raise push_refusal("Failed to include transaction 56f8, error NO_TRANSACTIONS_WHILE_SYNCING")
@@ -449,7 +449,7 @@ class TestSequencer(unittest.TestCase):
         pushed, costs = [], []
         real = self.svc.chain.push
 
-        def watch(spends, sig):
+        def watch(spends, sig, peers=False):
             costs.append(self.svc.d.spend_cost(list(spends)))
             pushed.append(len(spends))
             return real(spends, sig)

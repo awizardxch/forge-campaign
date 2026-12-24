@@ -169,7 +169,7 @@ class TestRepush(unittest.TestCase):
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk missing")
 class TestMempoolRead(unittest.TestCase):
     def chain(self, answer):
-        c = NodeChain.__new__(NodeChain)
+        c = NodeChain(None)
 
         def rpc(endpoint, body, attempts=3):
             assert endpoint == "get_mempool_item_by_tx_id" and body["tx_id"].startswith("0x")

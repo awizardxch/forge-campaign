@@ -10,14 +10,18 @@ peak (a spend naming a non-transaction height stays pending, see Forge's
 "spend height is the last tx block").
 
 `NodeChain` reads coins from the Forge router's full-node peers first when it is given them
-(flpcr.peer_reads), and from its node whenever they do not answer. Every push goes to the node, so
-the node has the last word on what a spend may build on:
+(flpcr.peer_reads), and from its node whenever they do not answer. Every push goes to the node, and the
+node has the last word on what a spend may build on:
 
   * an unspent coin the peers show is used only once the node is well past the block that made it
     (NODE_HAS_DEPTH); until then the node itself is asked. That a coin is spent is believed at once;
-  * a bundle in a block by the peers' word (`landed`) is waited for, not acted on, until the node
-    shows it too: the next spend builds on its coins;
-  * `spend_height` is the node's own unless the node trails the chain.
+  * a claim two peers show in a block is confirmed (`landed_at`), as the Forge's own swaps are: the coin
+    is one this service computed, so the peers say only that it exists, never what it holds. The next
+    claim builds on it, and full nodes that have it must take that push. What goes through the node
+    alone (a root, a create, a refund, a reclaim) and a resync wait until the node shows it (`ahead`);
+  * `spend_height` is the node's own unless the node trails the chain;
+  * a claim (`push(..., peers=True)`) the node cannot take, because it trails the chain or does not
+    answer, is sent when PEERS_TAKE peers take it. What the node says of the claim itself stands.
 
 `spent(coin_id)` is the service's cheap check that nobody else has moved the
 singleton: one coin-record lookup, never cached for an unspent coin.
@@ -28,7 +32,7 @@ from __future__ import annotations
 import threading
 import time
 import urllib.error
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from chia_wallet_sdk import Coin, CoinSpend, Signature, SpendBundle
 
@@ -84,6 +88,22 @@ NODE_HAS_DEPTH = 4
 PEER_PEAK_MARGIN = 12
 
 
+# How many peers must say a bundle is in their mempool for it to count as sent without the node. One could
+# say so and drop it.
+PEERS_TAKE = 2
+
+# A bundle only the peers took is offered to them again this often while it waits: one that still holds it
+# says so, and one that dropped it takes it back.
+PEERS_HOLD_SECONDS = 60
+
+# How long a coin only the peers have shown holds back what the node alone must take, should the node
+# never show it: a reorg undid it, and the chain is read afresh.
+AHEAD_SECONDS = 1800
+
+# How long a push through the node alone waits for the node to show such a coin (as the Forge's router).
+NODE_WAIT_SECONDS = 20
+NODE_WAIT_POLL = 2
+
 # What a full node answers when it takes no transactions at all for now.
 NODE_BUSY_ERRORS = ("NO_TRANSACTIONS_WHILE_SYNCING", "MEMPOOL_NOT_INITIALIZED")
 
@@ -111,6 +131,9 @@ class NodeChain:
         self._peak_seen: Optional[int] = None
         self._peak_at = 0.0
         self.peers = peers
+        self._with_peers: Dict[bytes, Tuple[SpendBundle, float]] = {}  # bundles the peers took and the node did not, and when
+        self._with_peers_lock = threading.Lock()
+        self._ahead: Dict[bytes, float] = {}  # confirmed claims' coins the node has not shown yet, and since when
         self._past_node = threading.local()  # .named: this thread's spend height is past the node's own
         self.reader = NodeReader(self.read, settled, self.settled_height, two_sources=peers is not None)
 
@@ -149,9 +172,49 @@ class NodeChain:
                 return False
         return self._peak_seen is not None and height + NODE_HAS_DEPTH <= self._peak_seen
 
+    def _peers_record(self, coin_id: bytes) -> Optional[dict]:
+        out = self.peers.read("get_coin_record_by_name", {"name": "0x" + coin_id.hex()}) if self.peers is not None else None
+        return out["coin_record"] if out is not None else None
+
+    def _peers_height(self, coin_id: bytes) -> Optional[int]:
+        rec = self._peers_record(coin_id)
+        return (int(rec["confirmed_block_index"]) or None) if rec is not None else None
+
+    def unspent(self, coin_id: bytes) -> bool:
+        """Whether a claimant's coin is on chain and unspent, by the peers' word when the node has not seen
+        it: the change of a claim made a minute ago. Whoever takes the claim checks the coin again."""
+        state = self.reader.coin_state(coin_id)
+        if state is not None:
+            return state.spent_height is None
+        rec = self._peers_record(coin_id)
+        return rec is not None and not rec["spent"]
+
     def landed(self, coin_id: bytes) -> bool:
         """Whether two peers show the coin on chain, whatever the node says. Never a reason to build on it."""
-        return self.peers is not None and self.peers.read("get_coin_record_by_name", {"name": "0x" + coin_id.hex()}) is not None
+        return self._peers_height(coin_id) is not None
+
+    def landed_at(self, coin_id: bytes) -> Optional[int]:
+        """The block two peers show `coin_id` in, and the claim that made it is confirmed. Only for a coin
+        this service computed, whose next spend may go through the peers (`push`). Until the node shows
+        it, it is `ahead`."""
+        at = self._peers_height(coin_id)
+        if at is not None:
+            self._ahead.setdefault(coin_id, time.monotonic())
+        return at
+
+    def ahead(self, coin_id: bytes) -> bool:
+        """Whether `coin_id` confirmed by the peers' word and the node does not show it yet."""
+        since = self._ahead.get(coin_id)
+        if since is None:
+            return False
+        try:
+            shown = bool(self.rpc("get_coin_record_by_name", {"name": "0x" + coin_id.hex()}, attempts=1).get("coin_record"))
+        except Exception:  # noqa: BLE001 -- not found and not answered alike: not shown
+            shown = False
+        if shown or time.monotonic() - since > AHEAD_SECONDS:
+            self._ahead.pop(coin_id, None)
+            return False
+        return True
 
     def rpc(self, endpoint: str, body: dict, attempts: int = 3) -> dict:
         if endpoint == "push_tx":  # once, through every node (flpcr.nodes.NodeSet.push)
@@ -234,19 +297,61 @@ class NodeChain:
         h = int(block["prev_transaction_block_height"])
         return h, int(rpc("get_block_record_by_height", {"height": h})["block_record"]["timestamp"])
 
-    def push(self, spends: Sequence[CoinSpend], signature: Signature) -> dict:
+    def push(self, spends: Sequence[CoinSpend], signature: Signature, peers: bool = False) -> dict:
+        """`peers`: a claim, which the router's peers may take when the node cannot, and are given a copy of
+        when it can. Never for a root, whose height and holders are the node's own view (`root_height`).
+        Without it, a spend of a coin the node lacks waits for it a little, then is NodeBehind."""
+        fresh = [s.coin.coin_id() for s in spends if s.coin.coin_id() in self._ahead]
+        if not peers:
+            deadline = time.monotonic() + NODE_WAIT_SECONDS
+            while any(self.ahead(c) for c in fresh):
+                if time.monotonic() >= deadline:
+                    raise NodeBehind("the node does not show the last claim's block yet; try again shortly")
+                time.sleep(NODE_WAIT_POLL)
+        through = SpendBundle(list(spends), signature) if peers and self.peers is not None else None
         try:
             verdict = self.rpc("push_tx", {"spend_bundle": bundle_json(spends, signature)})
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            if through is not None and self._peers_take(through):
+                return {"success": True, "status": "SUCCESS", "peers": True}
             # No answer (an HTTP 503 from a busy coinset): the node's state, not the bundle's.
             raise NodeBusy(f"the node did not answer the push ({e}); nothing is known to be spent, "
                            "try again shortly") from e
+        if through is not None and self._node_cannot(verdict):
+            if self._peers_take(through):
+                return {"success": True, "status": "SUCCESS", "peers": True}
+        elif through is not None and verdict.get("success"):
+            threading.Thread(target=self.peers.send, args=(through,), daemon=True).start()
         if not verdict.get("success"):
-            if getattr(self._past_node, "named", False) and any(code in str(verdict.get("error")) for code in BEHIND_REFUSALS):
+            if (fresh or getattr(self._past_node, "named", False)) and any(code in str(verdict.get("error")) for code in BEHIND_REFUSALS):
                 raise NodeBehind(f"every node this service pushes through trails the chain ({verdict.get('error')}); "
                                  "trying again shortly")
             raise push_refusal(str(verdict.get("error") or verdict))
         return verdict
+
+    @staticmethod
+    def _node_cannot(verdict: dict) -> bool:
+        """Whether the node's answer to a push is about how far the node has got, not about the bundle: it
+        holds the bundle for a block it has not seen, has not seen a coin of it, or takes nothing for now."""
+        if verdict.get("success"):
+            return str(verdict.get("status")).upper() == "PENDING"
+        return any(code in str(verdict.get("error")) for code in (*BEHIND_REFUSALS, *NODE_BUSY_ERRORS))
+
+    def _peers_take(self, bundle: SpendBundle) -> bool:
+        sent = self.peers.send(bundle)
+        took = sent is not None and sent["accepted"] >= PEERS_TAKE
+        now = time.monotonic()
+        with self._with_peers_lock:
+            for old in [k for k, (_, at) in self._with_peers.items() if now - at > 3600]:
+                del self._with_peers[old]
+            if took:
+                self._with_peers[bundle.hash()] = (bundle, now)
+            else:
+                self._with_peers.pop(bundle.hash(), None)
+        if sent is not None:
+            why = f" ({'; '.join(sent['reasons'])})" if sent["reasons"] else ""
+            print(f"flpcr: the node could not take a claim; {sent['accepted']} of {sent['asked']} peers took it{why}", flush=True)
+        return took
 
     def confirmed_at(self, coin_id: bytes) -> Optional[int]:
         state = self.reader.coin_state(coin_id)
@@ -257,7 +362,13 @@ class NodeChain:
         """Whether the node's mempool holds the bundle `bundle_id` (its spend bundle hash): False
         only when the node says it does not ("Tx 0x... not in mempool"), None when it did not answer.
         A bundle the node took can leave its mempool unconfirmed (owner, 2026-12-18: an 11-claim
-        joint claim at 5.5 mojos/cost was gone from a full mempool of zero-fee spam within minutes)."""
+        joint claim at 5.5 mojos/cost was gone from a full mempool of zero-fee spam within minutes).
+        A bundle only the peers took is not the node's to miss: they are offered it again now and then,
+        and it is in a mempool while enough of them take it."""
+        with self._with_peers_lock:
+            held = self._with_peers.get(bundle_id)
+        if held is not None and (time.monotonic() - held[1] < PEERS_HOLD_SECONDS or self._peers_take(held[0])):
+            return True
         try:
             self.rpc("get_mempool_item_by_tx_id", {"tx_id": "0x" + bundle_id.hex()}, attempts=1)
             return True
@@ -308,7 +419,7 @@ class SimChain:
     def root_height(self, max_age: float = STALE_SECONDS) -> int:
         return self.peak()
 
-    def push(self, spends: Sequence[CoinSpend], signature: Signature) -> dict:
+    def push(self, spends: Sequence[CoinSpend], signature: Signature, peers: bool = False) -> dict:
         try:
             self.sim.new_transaction(SpendBundle(list(spends), signature))
         except ValueError as e:
@@ -321,6 +432,10 @@ class SimChain:
 
     def in_mempool(self, bundle_id: bytes) -> Optional[bool]:
         return None  # every push is a block: nothing ever waits in a mempool here
+
+    def unspent(self, coin_id: bytes) -> bool:
+        state = self.sim.coin_state(coin_id)
+        return state is not None and state.spent_height is None
 
     def spent(self, coin_id: bytes) -> bool:
         state = self.sim.coin_state(coin_id)
