@@ -220,7 +220,18 @@ class TestXchCreate(unittest.TestCase):
         self.assertEqual(q["fields"]["target"], collection_id(did, "wizards").hex())
         self.assertEqual(q["fields"]["collection"], {"did": did.hex(), "id": "wizards"})
         self.assertEqual(q["undecided_files"], 4)
+        self.assertIsNone(q["fields"]["traits"])
         x.clock.t += 121
+        named = {"kind": "NFT_HOLD", "target": None, "collection": {"did": did.hex(), "id": "wizards"}}
+        some = x.intake.quote(x.request(**named, traits={"Color": ["red", "blue"]}))
+        self.assertEqual(some["fields"]["traits"], [["Color", ["blue", "red"]]])
+        self.assertEqual(some["fields"]["target"], q["fields"]["target"])
+        self.assertNotEqual(some["fields"]["params_hash"], q["fields"]["params_hash"])
+        self.assertTrue(x.intake.terms()["nft_traits"])
+        x.clock.t += 121
+        for bad, why in (({"kind": "NFT_HOLD", "target": did.hex()}, "traits narrow"), ({}, "traits narrow"), (named, "names no value")):
+            with self.assertRaisesRegex(ValueError, why):
+                x.intake.quote(x.request(**bad, traits={"Color": [] if bad is named else ["red"]}))
         with self.assertRaisesRegex(ValueError, "col1 target needs collection"):
             x.intake.quote(x.request(kind="NFT_HOLD", target=Address(collection_id(did, "w"), "col").encode()))
         by_did = x.intake.quote(x.request(kind="NFT_HOLD", target=did.hex()))

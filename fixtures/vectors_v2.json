@@ -93,6 +93,55 @@
    "fee": 300000000,
    "budget": 9700000000,
    "id": "0e113d86cb6ea7221e512988194bca4a8e3a7e6f334576c690fce7cca2cfa06d"
+  },
+  {
+   "fields": {
+    "distributor_id": "62b6d18800000000000000000000000000000000000000000000000000000000",
+    "creator": "3d5faceb1c2efaef34775596aee2adc7dce49d8314ab6c1fa24d70b4e2359e23",
+    "reward_asset": "0000000000000000000000000000000000000000000000000000000000000000",
+    "amount": 10000000000,
+    "start": 5001000,
+    "end": 5139240,
+    "kind": 3,
+    "target": "70277e60875aad1416c8b1168eee2b6715e3a43f917f448259303aa78d165630",
+    "nonce": 1,
+    "fee_bps": 300,
+    "claim_window": 9216
+   },
+   "params": {
+    "time_bps": 10000,
+    "fees_bps": 0,
+    "min_balance": 0,
+    "blacklist": [],
+    "fee_window": 4608,
+    "boost_cap_bps": 25000,
+    "collection": [
+     "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+     "ae43c809-0000-4000-8000-000000000000"
+    ],
+    "traits": [
+     [
+      "Mint",
+      [
+       "XCH",
+       "\uff01",
+       "\ud83c\udf31"
+      ]
+     ],
+     [
+      "Release",
+      [
+       "3",
+       "4"
+      ]
+     ]
+    ]
+   },
+   "params_hash": "29c3c3f457396d101fef8f35f46e4afcc9e2afd11a6cf41a9dd8d32e90370611",
+   "excluded_hash": "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+   "fee": 300000000,
+   "budget": 9700000000,
+   "id": "e2b9133a3d8b3e738e8c6309c4cbdabd706a4b697bd7bddc954a4c2a9f07f232"
   }
  ],
  "build_pin": {

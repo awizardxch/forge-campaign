@@ -308,7 +308,7 @@ def accrue(campaign: Campaign, source: Source, start: int, end: int) -> Balances
         return {}
     lo, hi = window
     p = campaign.params
-    asset = source.lp_asset(campaign.target) if campaign.kind == Kind.LP_HOLD else campaign.target
+    asset = source.lp_asset(campaign.target) if campaign.kind == Kind.LP_HOLD else campaign.holders_key
     holdings = Holdings(source, asset, hi, p.forward, p.blacklist, nft=campaign.kind == Kind.NFT_HOLD)
     weights = Weights(campaign, holdings, Requirements(campaign, source, hi))
 
@@ -389,13 +389,13 @@ class _Recorded:
 
 
 def files_heights(campaigns: Iterable[Campaign], start: int, end: int) -> Dict[bytes, int]:
-    """NFT collection -> the height a root over [start, end) reads its holders below."""
+    """NFT collection (`Campaign.holders_key`) -> the height a root over [start, end) reads its holders below."""
     out: Dict[bytes, int] = {}
     for c in campaigns:
         window = c.active_in(start, end)
         if window is None:
             continue
-        wanted = [c.target] if c.kind == Kind.NFT_HOLD else []
+        wanted = [c.holders_key] if c.kind == Kind.NFT_HOLD else []
         wanted += [r.asset for r in (*c.params.gates, *(b.requirement for b in c.params.boosts)) if r.holding == Holding.NFT]
         for target in wanted:
             out[target] = max(out.get(target, 0), window[1])

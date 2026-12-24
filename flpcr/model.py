@@ -10,6 +10,7 @@ from typing import FrozenSet, Optional, Tuple
 
 from .clvm import sha256tree
 from .leaves import REVISIONS
+from .nft_traits import Traits, as_clvm as traits_clvm, canonical, holders_key
 
 CAMPAIGN_TAG = "flpcr-campaign-v1"
 
@@ -137,12 +138,19 @@ class Params:
     # Committed by the params hash and revealed by the create spend, so anyone (a service
     # booting from chain, a disputer) can check membership; target must be its col1 id.
     collection: Optional[Tuple[bytes, str]] = None
+    # With a collection only: the traits an NFT must have to earn (flpcr.nft_traits). Empty: all of it.
+    traits: Traits = ()
 
     def __post_init__(self) -> None:
         if self.collection is not None:
             did, uuid = self.collection
             if len(did) != 32 or not isinstance(uuid, str) or not uuid:
                 raise ValueError("collection is (32-byte minting DID launcher id, metadata collection id)")
+        if self.traits:
+            if self.collection is None:
+                raise ValueError("traits need a collection: they narrow one")
+            if canonical(self.traits) != self.traits:
+                raise ValueError("traits are not in their one order (nft_traits.canonical)")
         if not BPS <= self.boost_cap_bps <= MAX_BOOST_CAP_BPS:
             raise ValueError("boost_cap_bps must be between 10000 (1x) and 100000 (10x)")
         if isinstance(self.fee_window, bool) or not isinstance(self.fee_window, int):
@@ -171,6 +179,7 @@ class Params:
             self.fee_window,
             # Appended only when set, so campaigns without one keep their ids.
             *([[self.collection[0], self.collection[1].encode()]] if self.collection else []),
+            *([traits_clvm(self.traits)] if self.traits else []),
         ]
 
     def hash(self) -> bytes:
@@ -188,9 +197,11 @@ class Params:
         if len(v) > 10 and v[10]:
             did, uuid = v[10]
             collection = (h(did), uuid if isinstance(uuid, str) else bytes(uuid).decode())
+        s = lambda x: x if isinstance(x, str) else bytes(x).decode()  # noqa: E731
+        traits = canonical([(s(name), [s(x) for x in values]) for name, values in v[11]]) if len(v) > 11 else ()
         return cls(time_bps=v[0], fees_bps=v[1], min_balance=v[2], blacklist=frozenset(h(x) for x in v[3]),
                    whitelist=frozenset(h(x) for x in v[4]), forward=bool(v[5]), boost_cap_bps=v[8], fee_window=v[9],
-                   collection=collection)
+                   collection=collection, traits=traits)
 
 
 @dataclass(frozen=True)
@@ -259,6 +270,11 @@ class Campaign:
         """First height at which the creator may reclaim what is left. In revision 2 the earliest
         one: the last root that owed holders more moves it later (`ChainState.reclaim_opens`)."""
         return self.end + self.claim_window
+
+    @property
+    def holders_key(self) -> bytes:
+        """What a source knows this campaign's holders by: its target, or that and the traits it names."""
+        return holders_key(self.target, self.params.traits)
 
     @property
     def length(self) -> int:

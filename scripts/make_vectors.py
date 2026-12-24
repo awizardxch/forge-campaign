@@ -28,6 +28,7 @@ from flpcr.model import Campaign, Kind, Params, campaign_tag  # noqa: E402
 
 ZERO_32 = bytes(32)  # the reward asset id for XCH
 from flpcr.chain.nfts import collection_id  # noqa: E402
+from flpcr.nft_traits import canonical, to_json as traits_json  # noqa: E402
 
 OUT = ROOT / "fixtures" / "vectors.json"
 OUT_V2 = ROOT / "fixtures" / "vectors_v2.json"
@@ -53,6 +54,7 @@ def campaign_row(c: Campaign) -> dict:
             "blacklist": sorted(x.hex() for x in c.params.blacklist), "fee_window": c.params.fee_window,
             "boost_cap_bps": c.params.boost_cap_bps,
             "collection": [c.params.collection[0].hex(), c.params.collection[1]] if c.params.collection else None,
+            **({"traits": traits_json(c.params.traits)} if c.params.traits else {}),
         },
         "params_hash": c.params.hash().hex(),
         "excluded_hash": sha256tree(sorted(c.params.blacklist)).hex(),
@@ -77,7 +79,11 @@ def vectors() -> dict:
     col = collection_id(did, "ae43c809-0000-4000-8000-000000000000")
     nft = Campaign(distributor, creator, ZERO_32, 10_000_000_000, 5_001_000, 5_001_000 + 4608 * 30, Kind.NFT_HOLD, col,
                    params=Params(collection=(did, "ae43c809-0000-4000-8000-000000000000")), claim_window=9216)
-    campaigns = [lp, lp_excluding, nft]
+    some = Campaign(distributor, creator, ZERO_32, 10_000_000_000, 5_001_000, 5_001_000 + 4608 * 30, Kind.NFT_HOLD, col,
+                    params=Params(collection=(did, "ae43c809-0000-4000-8000-000000000000"),
+                                  traits=canonical({"Release": ["4", "3"], "Mint": ["\U0001f331", "XCH", "\uff01"]})),
+                    nonce=1, claim_window=9216)
+    campaigns = [lp, lp_excluding, nft, some]
 
     leaves = []
     for c, ph, cumulative in [(lp, ph_a, 1), (lp, ph_a, 123_456_789), (lp, ph_b, 987_654_321_000), (nft, ph_b, 42)]:
@@ -116,7 +122,7 @@ def vectors() -> dict:
 
 
 def vectors_v2() -> dict:
-    """The same three campaigns, build pin and launches as `vectors`, on revision 2."""
+    """The same campaigns, build pin and launches as `vectors`, on revision 2."""
     ids = []
     for row in vectors()["campaigns"]:
         f, p = row["fields"], row["params"]
@@ -124,7 +130,8 @@ def vectors_v2() -> dict:
                      f["end"], Kind(f["kind"]), bytes.fromhex(f["target"]), nonce=f["nonce"], fee_bps=f["fee_bps"],
                      claim_window=f["claim_window"], revision=2,
                      params=Params(blacklist=frozenset(bytes.fromhex(x) for x in p["blacklist"]),
-                                   collection=p["collection"] and (bytes.fromhex(p["collection"][0]), p["collection"][1])))
+                                   collection=p["collection"] and (bytes.fromhex(p["collection"][0]), p["collection"][1]),
+                                   traits=canonical(p.get("traits") or {})))
         ids.append(campaign_row(c))
     return {
         "about": "What differs from vectors.json on a revision 2 distributor. Regenerate with scripts/make_vectors.py.",
