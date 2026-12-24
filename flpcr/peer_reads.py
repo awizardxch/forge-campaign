@@ -13,7 +13,11 @@ What is checked here, so that the router need not be believed for it: a coin is 
 and a revealed puzzle hashes to its coin's puzzle hash. What is taken on the two peers' word: the
 heights a coin was created and spent at, that a list is whole, and a spend's solution.
 
-Who uses it: flpcr.service.chain.NodeChain, for its coin reads and, when the node trails, for a
+Owner, 2026-12-24: coinset answered the mainnet service from a node 36 blocks behind while the peers were
+at the tip, and a claim could be sent through coinset alone. `send` gives a signed bundle to several
+peers and says how many took it. A peer's word is all that is, so the caller asks for more than one.
+
+Who uses it: flpcr.service.chain.NodeChain, for its coin reads, for sending a claim and, when the node trails, for a
 claim's height. Never the LP crawl, the NFT holders or a root's height: what a root pays is computed
 from the service's own node only.
 
@@ -35,14 +39,17 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from chia_wallet_sdk import Clvm, Coin
+from chia_wallet_sdk import Clvm, Coin, SpendBundle
 
 ROUTES = frozenset({"get_coin_record_by_name", "get_coin_records_by_puzzle_hashes", "get_coin_records_by_hint",
                     "get_puzzle_and_solution"})
 PEAK_ROUTE = "get_peer_peak"
+SEND_ROUTE = "send_to_peers"
 
 # The router gives its peers 2.5 s a read.
 TIMEOUT_SECONDS = 4.0
+# And 10 s to take a bundle, which each validates before it answers.
+SEND_TIMEOUT_SECONDS = 12.0
 # Reads a second, across threads: a full node limits how fast one client may ask, and these
 # connections serve the site too.
 RATE = 10.0
@@ -156,6 +163,33 @@ class PeerReads:
         out = self._ask(PEAK_ROUTE, {}, lambda out: _height(out["height"]))
         return out["height"] if out and out["height"] > 0 else None
 
+    def send(self, bundle: SpendBundle) -> Optional[dict]:
+        """Give several peers a signed bundle: {asked, accepted, reasons}, `accepted` being how many
+        say it is in their mempool; None when it reached no peer. Never raises. A bundle one peer has
+        already is accepted again, so sending twice is harmless. Neither paced nor rested as reads are."""
+        try:
+            got = self._post(SEND_ROUTE, {"spend_bundle": "0x" + bundle.to_bytes().hex()}, SEND_TIMEOUT_SECONDS)
+            if _hex(got["txid"]) != bundle.hash():
+                raise ValueError("another bundle")
+            asked, accepted = _height(got["asked"]), _height(got["accepted"])
+            if accepted > asked:
+                raise ValueError("more peers than were asked")
+            return {"asked": asked, "accepted": accepted, "reasons": [str(r)[:120] for r in (got.get("reasons") or [])[:4]]}
+        except Exception:  # noqa: BLE001 -- not sent, as far as anyone can say
+            return None
+
+    def _post(self, route: str, body: dict, timeout: float) -> dict:
+        token = self.token_file.read_text().strip()
+        req = urllib.request.Request(f"{self.url}/{route}", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        raw = self.opener(req, timeout)
+        if len(raw) > MAX_ANSWER:
+            raise ValueError("the answer is too large")
+        got = json.loads(raw)
+        if got.get("success") is not True:
+            raise ValueError("no answer")
+        return got
+
     def _ask(self, route: str, body: dict, check: Callable[[dict], object]) -> Optional[dict]:
         with self._lock:
             now = self.clock()
@@ -167,15 +201,7 @@ class PeerReads:
             self.sleep(at - now)
         began, out, failed = self.clock(), None, False
         try:
-            token = self.token_file.read_text().strip()
-            req = urllib.request.Request(f"{self.url}/{route}", data=json.dumps(body).encode(), method="POST",
-                                         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
-            raw = self.opener(req, TIMEOUT_SECONDS)
-            if len(raw) > MAX_ANSWER:
-                raise ValueError("the answer is too large")
-            got = json.loads(raw)
-            if got.get("success") is not True:
-                raise ValueError("no answer")
+            got = self._post(route, body, TIMEOUT_SECONDS)
             check(got)
             out = got
         except urllib.error.HTTPError as e:

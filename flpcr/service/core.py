@@ -334,6 +334,8 @@ class CampaignService:
         # swapped in under `lock`, so reads see the old state until the new one is whole.
         with self.write_lock:
             prior = self.s
+            if prior is not None and self.tip_ahead():  # the node's view is older than the state held
+                raise NodeTrails("the node does not show the last claim's block yet")
             puzzles = self.puzzles_factory()
             try:
                 got = resync(self.chain.reader, puzzles, self.launcher_id)
@@ -405,6 +407,25 @@ class CampaignService:
             with self.lock:
                 self.s = state
             return state
+
+    def reread(self) -> None:
+        """`boot` after a push that did not go as planned. A node that has not caught up leaves the state
+        held as it is: `follow` asks again before anything is built on it."""
+        try:
+            self.boot()
+        except NodeTrails as e:
+            print(f"{self.launcher_id.hex()[:12]}…: not read again yet: {e}", flush=True)
+
+    def tip_ahead(self) -> bool:
+        """Whether the distributor's own coin is known from the peers alone (NodeChain.ahead)."""
+        ahead = getattr(self.chain, "ahead", None)
+        return ahead is not None and ahead(self.d.coin.coin_id())
+
+    def root_waits(self) -> bool:
+        """Whether a root is due and waits only for the node to show the last claim. Claims then wait too:
+        one after another, each confirmed before the node shows it, they would hold the root off for good.
+        A node too old to say what is due holds nothing."""
+        return bool(self.operators) and self.tip_ahead() and self.post_height() is not None
 
     def _committed_files(self, rid: str, posted: dict, covered):
         """The NFT records posted root `rid` committed (flpcr.nft_files), from its manifest: what files were
@@ -1132,6 +1153,8 @@ class CampaignService:
         if self.lease.busy():  # a quoted create holds the singleton's next generation
             return None
         self.follow()  # someone else may have spent it: a dispute, a veto, a rotation
+        if self.tip_ahead():  # the node must take this push, and what it reads of the holders is older too
+            raise NodeTrails("the node does not show the last claim's block yet")
         h = self.chain.root_height()
         end = self.due(h)
         if end is None:
@@ -1235,7 +1258,7 @@ class CampaignService:
 
     def _wait_pushed(self, spends, signature, coin_id: bytes, wait: float, poll: float,
                      note: Optional[Callable[[str], None]] = None, repush_every: float = REPUSH_SECONDS,
-                     max_repush: int = MAX_REPUSH, settle: float = DOUBLE_SPEND_SETTLE_SECONDS) -> int:
+                     max_repush: int = MAX_REPUSH, settle: float = DOUBLE_SPEND_SETTLE_SECONDS, peers: bool = False) -> int:
         """Wait for a pushed bundle's `coin_id` (the singleton's successor), keeping it in the mempool.
 
         Owner, 2026-12-18: an 11-claim joint claim waited 15 minutes and more for a block while it
@@ -1256,7 +1279,10 @@ class CampaignService:
         wait stops pushing and watches for the successor, which only this bundle's spend creates
         (it is the confirmation, logged as posted or paid as usual). It is another transaction's
         spend when the reads show a coin of the bundle spent and still no successor for
-        SPENT_POLLS polls, or when no successor appears within `settle` seconds."""
+        SPENT_POLLS polls, or when no successor appears within `settle` seconds.
+
+        `peers`: a claim. It is pushed again as it was pushed (NodeChain.push), and two peers showing its
+        successor confirm it (NodeChain.landed_at)."""
         bundle_id = SpendBundle(list(spends), signature).hash()
         inputs = [s.coin.coin_id() for s in spends]
         deadline = time.time() + wait
@@ -1268,6 +1294,7 @@ class CampaignService:
         double_spend_at = 0.0
         in_mempool = getattr(self.chain, "in_mempool", None)
         landed = getattr(self.chain, "landed", None)
+        landed_at = getattr(self.chain, "landed_at", None) if peers else None
 
         def inputs_spent() -> bool:
             try:
@@ -1280,6 +1307,8 @@ class CampaignService:
                 at = self.chain.confirmed_at(coin_id)
             except Exception as e:  # noqa: BLE001 -- a read error is not the bundle's
                 at, last_error = None, e
+            if not at and landed_at is not None:
+                at = landed_at(coin_id)
             if at:
                 return at  # after a DOUBLE_SPEND too: the successor is this bundle's own
             if time.time() > deadline:
@@ -1314,7 +1343,7 @@ class CampaignService:
                     raise RuntimeError(f"it dropped out of the mempool {repushes + 1} times")
                 else:
                     try:
-                        self.chain.push(spends, signature)
+                        self.chain.push(spends, signature, **({"peers": True} if peers else {}))
                     except NodeBusy as e:
                         last_error = e
                     except PushRefused as e:
@@ -1331,7 +1360,7 @@ class CampaignService:
                     last_push = time.time()
             time.sleep(poll)
 
-    def _wait(self, coin_id: bytes, wait: float, poll: float) -> int:
+    def _wait(self, coin_id: bytes, wait: float, poll: float, peers: bool = False) -> int:
         # A node that fails a read (coinset answered HTTP 503 while the mempool was full, owner,
         # 2026-11-29) is asked again at the next poll: the bundle is already pushed, and the wait
         # ends only at its deadline, as a RuntimeError the caller cleans up after.
@@ -1342,6 +1371,8 @@ class CampaignService:
                 at = self.chain.confirmed_at(coin_id)
             except Exception as e:  # noqa: BLE001 -- a read error is not the bundle's
                 at, last_error = None, e
+            if not at and peers and hasattr(self.chain, "landed_at"):  # a claim's coin, as in `_wait_pushed`
+                at = self.chain.landed_at(coin_id)
             if at:
                 return at
             if time.time() > deadline:

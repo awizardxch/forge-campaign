@@ -234,6 +234,43 @@ class TestRestrictedKinds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "could not be read"):
             x.intake.quote(x.request(**self.NFT))
 
+    def test_roles_only_an_lp_campaign_takes_a_wizard_nft_an_admin_or_a_dev(self):
+        """Owner, 2026-12-23. The pool creation list (lock signers, collection holders, open mode) opens nothing."""
+        def gate(spellpower=True, nft=False, **answer):
+            says = {"success": True, "mode": "list", "allowed": False, "role": None, **answer}
+            return router_create_gate("https://r", "mainnet", fetch=lambda url: says, spellpower=spellpower, roles_only=True,
+                                      post=lambda url, body: (200, {"success": True, "allowed": True}) if nft else (403, {"error": "no NFT."}))
+        who = b"\x11" * 32
+        for role in ("admin", "dev"):
+            self.assertTrue(gate(role=role)(who)[0], role)
+        self.assertTrue(gate(nft=True)(who, PROOF)[0], "a wizard NFT holder")
+        for answer in ({"allowed": True, "via": "lock:L"}, {"allowed": True, "via": "col1bears"}, {"allowed": True, "mode": "open"}):
+            allowed, why = gate(**answer)(who)
+            self.assertFalse(allowed, answer)
+            self.assertIn("Spellpower wizard NFT, or one of the Forge's admin and dev wallets", why)
+            self.assertFalse(gate(**answer)(who, PROOF)[0], "a proof with no NFT")
+        allowed, why = gate(spellpower=False, nft=True, allowed=True)(who, PROOF)
+        self.assertEqual((allowed, "limited to the Forge's admin and dev wallets" in why), (False, True))
+
+        def down(url):
+            raise OSError("down")
+        self.assertFalse(router_create_gate("https://r", "mainnet", fetch=down, roles_only=True)(who)[0])
+
+    def test_roles_only_holds_at_quote_and_create(self):
+        x = self.world("dev", allowed=False)
+        fetch = lambda url: self.says  # noqa: E731
+        x.intake.create_gate = router_create_gate("https://r", "testnet11", ttl=0.0, fetch=fetch, roles_only=True)
+        self.assertTrue(x.intake.terms()["create_gate"]["roles_only"])
+        q = x.intake.quote(x.request())
+        self.says = {**self.says, "role": None, "allowed": True}
+        with self.assertRaisesRegex(ValueError, "admin and dev wallets"):
+            x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})
+        with self.assertRaisesRegex(ValueError, "admin and dev wallets"):
+            x.intake.quote(x.request())
+        x.intake.create_gate = router_create_gate("https://r", "testnet11", fetch=fetch)
+        self.assertFalse(x.intake.terms()["create_gate"]["roles_only"])
+        self.assertTrue(x.intake.quote(x.request())["quote"], "without it, the router's list decides as before")
+
     def test_a_role_taken_away_after_the_quote_refuses_the_create(self):
         x = self.world("dev")
         q = x.intake.quote(x.request(**self.CAT))
