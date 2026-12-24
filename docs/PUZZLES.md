@@ -82,7 +82,7 @@ DelegationSlot (key . (active . (uses . (left . right))))       key = sha256tree
 ```
 
 `admin_ph` is the dev multisig, normally the same address as `dev_fee_ph`. `dispute_bond` is in mojos of
-XCH whatever the reward asset (production 5 XCH = 5,000,000,000,000; testnet 0.1 TXCH =
+XCH whatever the reward asset (mainnet 110 XCH = 110,000,000,000,000; testnet 0.1 TXCH =
 100,000,000,000); `bond_puzzle_hash` is the distributor's `p2_delegated_by_singleton` at nonce 3, where a
 bond sits; `bond_launcher_hash` is the mod hash of `bond_launcher.rue`, the only puzzle a bond coin may
 be born from (curried per dispute with `bond_puzzle_hash`, `distributor_id`, `disputer_ph` and the pending Merkle root). `Dispute.bond_parent` is the bond launcher's coin id, from which `resolve` derives the bond

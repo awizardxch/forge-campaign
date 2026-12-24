@@ -27,7 +27,7 @@
 | Gates and boosts | A campaign can **require** holdings to earn at all (at least N NFTs of a collection, e.g. the Wizards, or at least X of a CAT) and **boost** holders who meet further requirements (+N% weight per tier, up to a cap the creator sets). Engine-side rules, committed in the campaign id; no puzzle change (§6.8) |
 | Who runs it | The puzzle is on chain and permissionless to read. **Creation needs the distributor's router key and the creator's own coin spend**: our router now, so we only score and monitor campaigns our router created. Later, anyone can launch their own distributor with their own router, engine and front end |
 | Admin | The **dev multisig** (`admin_ph`, normally the same address as `dev_fee_ph`). It may reclaim a campaign for its creator once the claim window has passed (paid to the creator), cancel a pending operator rotation, and resolve a dispute. It cannot move funds anywhere else |
-| Disputes | **Open to anyone with a bond**: a disputer locks `dispute_bond` of XCH (production 5 XCH, testnet 0.1 TXCH) against a pending root, which then cannot activate. The guardian or the admin resolves: upheld, the root is revoked and the bond refunded; rejected, the bond is forfeited to the dev multisig and the window restarts (§5.2, §7) |
+| Disputes | **Open to anyone with a bond**: a disputer locks `dispute_bond` of XCH (mainnet 110 XCH, testnet 0.1 TXCH) against a pending root, which then cannot activate. The guardian or the admin resolves: upheld, the root is revoked and the bond refunded; rejected, the bond is forfeited to the dev multisig and the window restarts (§5.2, §7) |
 | Operator rotation | **Delayed and cancellable.** The guardian proposes a new operator key; it takes effect `rotate_delay` blocks later (production 4,608 ≈ one day, testnet 24), and the admin can cancel it until then (§5.2) |
 | Delegate fee | Every delegate grant or revoke leaves `delegate_fee` as network fee (production 50,000,000 mojos, testnet 1,000,000), so spending the singleton to invalidate other people's prebuilt bundles is not free |
 | Excluded addresses | (2026-10-20) **The burn address never earns** (`0x…dead`, where Forge pools burn their locked LP floor), and a creator may **exclude up to 16 addresses** of their own (the params' `blacklist`). Both are puzzle-enforced at claim (§5.4); the excluded hold no share, so everyone else splits the emission |
@@ -222,7 +222,7 @@ Delegation slot = (key . (active . (uses . (left . right)))),   key = sha256tree
 
 These are the exact layouts in `contracts/puzzles/flpcr/shared.rue` (proper lists; the slots are
 dotted). `admin_ph` is the dev multisig, normally the same address as `dev_fee_ph`. `dispute_bond` is
-mojos of XCH whatever the reward asset (production 5 XCH = 5,000,000,000,000 mojos, testnet 0.1 TXCH =
+mojos of XCH whatever the reward asset (mainnet 110 XCH = 110,000,000,000,000 mojos, testnet 0.1 TXCH =
 100,000,000,000); `bond_puzzle_hash` is the distributor's `p2_delegated_by_singleton` at nonce 3, where a
 bond sits; `bond_launcher_hash` is the mod hash of the one puzzle a bond coin may be born from (`bond_launcher.rue`,
 curried per dispute with `bond_puzzle_hash`, `distributor_id` and `disputer_ph`).
@@ -893,7 +893,7 @@ chain data. A root is claimable no sooner than `dispute_blocks` after the block 
 
 - **The guardian's bot vetoes.** The operator then posts the corrected root under the same id.
 - **Anyone disputes with a bond.** The stake is a coin: anyone spends a coin of their
-  own that creates a bond launcher holding exactly `dispute_bond` of XCH (production 5 XCH, testnet
+  own that creates a bond launcher holding exactly `dispute_bond` of XCH (mainnet 110 XCH, testnet
   0.1 TXCH), curried with the bond's address and the disputer's refund address; the `dispute` leaf
   derives the launcher from them and sends it a message, and only then does the launcher create the
   bond coin. So a bond that was never funded, or funded short, cannot open a dispute, and nobody who

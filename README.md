@@ -79,16 +79,16 @@ The engine on its own needs only the standard library (Python 3.10+). The chain 
   (`LiveLpSource`, `flpcr/v16_fees.py`; older pools are refused), and NFT holders are read from a node.
   Fee-weighted campaigns are not yet run on live testnet data (SAGE_CHECKS B3).
 - **Phase 3 (testnet, 2026-11-10):**
-  - Current distributors: `85b5d8e7…` (XCH rewards; its operator was rotated to the service key) and
-    `31ad2dca…` (T6 CAT rewards), both on the current pins (`registry/testnet11.json`).
-  - The launch checklist (kept with the operations notes, outside this repository): A3 to A5, B1, C2, C6 and C7 are done with on-chain
-    evidence. The service posted roots and paid a claim on chain. Still open: A1 (address links) and A2
+  - Distributors: the hosted service lists every one it serves at `/flpcr/api/v1/fleet`. Since December 2026
+    new XCH campaigns go to `14a81b5f…` (revision 2). The November test distributors are retired.
+  - The launch checklist as it stood on 2026-11-10 (kept with the operations notes, outside this repository): A3 to A5, B1, C2, C6 and C7 are done with on-chain
+    evidence. The service posted roots and paid a claim on chain. Open on that date: A1 (address links) and A2
     (claims signed over WalletConnect from the tab), B2 (lock claim), B3 (fee-weighted), C3 (several
     claimants in one batch), C4 (watcher alert), C5 (create intake, waiting on a router key).
   - The service answers reads while an operator post waits to confirm, takes one request for every
     address of a wallet (`POST /api/v1/claimable`), and accepts one combined signature over the claim
     leaves and the fee spend, which is what one wallet prompt returns.
-  - Hosting: the Forge's Hetzner kit (forge-ui `deploy/hetzner`) builds this repository's `main` as the
+  - Hosting: the Forge's Hetzner kit (forge-ui `deploy/hetzner`) builds one pinned commit of this repository as the
     `flpcr-testnet` container, served at the testnet router's domain under `/flpcr/`. Its keys are set
     on the server only.
   - The 🪎 tab on forge.awizard.dev (Forge PR 355): pair rows, a page per pair at `/rewards/<lp name>`,
