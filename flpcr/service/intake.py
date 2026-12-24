@@ -300,7 +300,7 @@ class CampaignIntake:
         if not cfg.min_campaign_length <= length <= cfg.max_campaign_length:
             raise ValueError(f"length must be {cfg.min_campaign_length} to {cfg.max_campaign_length} blocks")
         window = _int(body, "claim_window")
-        window = max(cfg.min_claim_window, self.rules.min_claim_window) if window is None else window
+        window = max(cfg.min_claim_window, self.rules.claim_window_for(length)) if window is None else window
         top = min(cfg.max_campaign_length, self.rules.max_claim_window)
         if not cfg.min_claim_window <= window <= top:
             raise ValueError(f"claim_window must be {cfg.min_claim_window} to {top} blocks")
@@ -380,10 +380,17 @@ class CampaignIntake:
         registry = ForgeRegistry.from_pools({k: v.assets for k, v in pools.items() if v.protocol >= MIN_PROTOCOL})
         st = self.service.d.chain_state
         live = sum(1 for c in st.campaigns if c.creator == campaign.creator)
-        check_campaign(campaign, registry, self.rules, live, height, cat_policy=self.cat_policy(campaign.reward_asset))
+        check_campaign(campaign, registry, self.rules, live, height, cat_policy=self.cat_policy(campaign.reward_asset),
+                       forge_wallet=self.is_forge_wallet(campaign.creator))
         self.check_holders(campaign)
         if len(st.campaigns) >= self.service.d.cfg.max_campaigns:
             raise NotRoutable("the distributor is full; try again after a campaign is reclaimed")
+
+    def is_forge_wallet(self, creator: bytes) -> bool:
+        """Whether the router names this creator admin or dev. Asked only where the rules give those wallets
+        a limit of their own; a role that cannot be read is none, so the ordinary limit holds."""
+        role = getattr(self.create_gate, "role", None)
+        return self.rules.max_live_for_forge is not None and role is not None and role(creator)[0] in FORGE_ROLES
 
     def check_holders(self, campaign: Campaign) -> None:
         """A CAT or NFT campaign is signed for only once every holder of its target can be read
@@ -419,8 +426,10 @@ class CampaignIntake:
                "kinds": sorted(k.name for k in self.rules.kinds - self.rules.restricted_kinds),
                "restricted_kinds": sorted(k.name for k in self.rules.restricted_kinds),
                "min_claim_window": self.rules.min_claim_window, "max_claim_window": self.rules.max_claim_window,
+               "short_claim_divisor": self.rules.short_claim_divisor,  # 0: min_claim_window for every length
                "max_start_lead": self.rules.max_start_lead,
                "max_live_per_creator": self.rules.max_live_per_creator,
+               "max_live_for_forge": self.rules.max_live_for_forge,  # admin and dev wallets; 0: no limit, null: as above
                "router_ready": self.router_sk is not None, "post_fee": self.rules.post_fee,
                "min_operator_fee": self.rules.min_operator_fee,
                # `every`: the interval a create prepays roots at (the page's operatorFeeFor);

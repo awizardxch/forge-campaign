@@ -340,6 +340,26 @@ class TestDefaultRouterRules(unittest.TestCase):
         # 7 days (owner, 2026-12-22; 48 hours before), then the creator may reclaim; at most 30 days.
         self.assertEqual(x.intake.quote(body)["fields"]["claim_window"], 7 * 4608)
         self.refused("claim window is under", claim_window=2 * 4608)
+
+    def test_a_short_campaigns_window_is_a_share_of_its_length_where_the_rules_say(self):
+        """Owner, 2026-12-23: on testnet a 3 hour campaign is claimed back in about 30 minutes. The puzzle's
+        floor (160 blocks here) holds, and so does the ordinary minimum from its own length up."""
+        x = IntakeWorld(rules=RouterRules.permissive(min_claim_window=9_216, short_claim_divisor=6))
+        for length, window in ((77, 160), (576, 160), (1_200, 200), (9_215, 1_535), (9_216, 9_216), (20_000, 9_216)):
+            with self.subTest(length=length):
+                body = x.request(length=length)
+                del body["claim_window"]
+                self.assertEqual(x.intake.quote(body)["fields"]["claim_window"], window)
+        for length, window in ((1_200, 199), (9_216, 9_215)):
+            with self.assertRaisesRegex(ValueError, "claim window is under the"):
+                x.intake.quote(x.request(length=length, claim_window=window))
+        self.assertEqual(x.intake.terms()["short_claim_divisor"], 6)
+        x.intake.rules = RouterRules.permissive(min_claim_window=9_216)
+        self.assertEqual(x.intake.quote(body | {"length": 576})["fields"]["claim_window"], 9_216, "off by default")
+        from flpcr.service.main import rules_from_env
+        self.assertEqual((rules_from_env("").short_claim_divisor, rules_from_env('{"short_claim_divisor": 6}').short_claim_divisor), (0, 6))
+        with self.assertRaises(ValueError):
+            rules_from_env('{"short_claim_divisor": -1}')
         self.assertEqual(x.intake.quote(x.request(**{**self.ok, "claim_window": 30 * 4608}))["fields"]["claim_window"], 30 * 4608)
 
     def test_what_the_defaults_refuse(self):

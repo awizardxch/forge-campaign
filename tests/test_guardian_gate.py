@@ -234,6 +234,40 @@ class TestRestrictedKinds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "could not be read"):
             x.intake.quote(x.request(**self.NFT))
 
+    def test_the_forges_wallets_have_their_own_limit(self):
+        """Owner, 2026-12-23: "on testnet we should allow as many as without limit as admin or dev", and mainnet's
+        is adjustable. Everyone else keeps max_live_per_creator, as does a role nobody can read."""
+        def second(role, **rules):
+            x = self.world(role)
+            x.intake.rules = RouterRules.permissive(max_live_per_creator=1, **rules)
+            q = x.intake.quote(x.request())
+            x.intake.create({"quote": q["quote"], "spend_bundle": x.xch_bundle(q)})
+            try:
+                x.intake.quote(x.request(length=50))
+                return x, True
+            except ValueError as e:
+                self.assertIn("most live campaigns", str(e))
+                return x, False
+        for role, limit, ok in (("admin", 0, True), ("dev", 0, True), (None, 0, False), ("operator", 0, False),
+                                ("admin", 2, True), ("admin", 1, False), ("admin", None, False)):
+            with self.subTest(role=role, limit=limit):
+                self.assertEqual(second(role, max_live_for_forge=limit)[1], ok)
+        x, _ = second("admin", max_live_for_forge=0)
+        self.assertEqual(x.intake.terms()["max_live_for_forge"], 0)
+        self.says = None
+        self.assertFalse(x.intake.is_forge_wallet(x.creator.puzzle_hash), "a router that does not answer")
+        x.intake.create_gate = None
+        self.assertFalse(x.intake.is_forge_wallet(x.creator.puzzle_hash), "no router to name them")
+
+    def test_the_limit_is_read_from_the_rules(self):
+        from flpcr.service.main import rules_from_env
+        self.assertIsNone(rules_from_env("").max_live_for_forge)
+        self.assertIsNone(rules_from_env('{"max_live_for_forge": null}').max_live_for_forge)
+        self.assertEqual(rules_from_env('{"max_live_for_forge": 0}').max_live_for_forge, 0)
+        self.assertEqual(rules_from_env('{"max_live_for_forge": 12}').max_live_for_forge, 12)
+        with self.assertRaises(ValueError):
+            rules_from_env('{"max_live_for_forge": -1}')
+
     def test_roles_only_an_lp_campaign_takes_a_wizard_nft_an_admin_or_a_dev(self):
         """Owner, 2026-12-23. The pool creation list (lock signers, collection holders, open mode) opens nothing."""
         def gate(spellpower=True, nft=False, **answer):

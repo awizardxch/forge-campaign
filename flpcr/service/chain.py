@@ -81,6 +81,12 @@ STALE_ASKS = 3
 # servers, not all at one height.
 NODE_HAS_DEPTH = 4
 
+# Peers this many blocks below the node answer no coin read. Peers that trail together agree, and what they
+# have not seen is missing from their answer with nothing to show it: testnet11's, 48,000 blocks behind,
+# left a distributor launched since out of discovery (2026-12-23). Both heights are read at most once a
+# minute, so this leaves room for the blocks between the two reads.
+PEERS_TRAIL = 12
+
 # How far below the peers' newest block a claim's height is set when the node trails. A peer announces
 # every block, and a spend may name only a height the last TRANSACTION block has reached. Over the
 # 20,000 mainnet blocks to 9,751,439 that block was at most 8 behind the newest. 12 leaves room for
@@ -130,6 +136,8 @@ class NodeChain:
         self.url = self.nodes.primary
         self._peak_seen: Optional[int] = None
         self._peak_at = 0.0
+        self._peers_peak: Optional[int] = None
+        self._peers_peak_at: Optional[float] = None
         self.peers = peers
         self._with_peers: Dict[bytes, Tuple[SpendBundle, float]] = {}  # bundles the peers took and the node did not, and when
         self._with_peers_lock = threading.Lock()
@@ -147,9 +155,9 @@ class NodeChain:
         return None if self._peak_seen is None else self._peak_seen - SETTLE_DEPTH
 
     def read(self, endpoint: str, body: dict) -> dict:
-        """A coin read: the peers' answer where they give one the node is known to have caught up
-        with, else the node's."""
-        out = self.peers.read(endpoint, body) if self.peers is not None else None
+        """A coin read: the peers' answer where they keep up with the node and give one the node is
+        known to have caught up with, else the node's."""
+        out = self.peers.read(endpoint, body) if self.peers is not None and self._peers_keep_up() else None
         if out is not None:
             newest = newest_unspent(out)
             if newest == 0 or self._node_has(newest):
@@ -161,6 +169,21 @@ class NodeChain:
         with no state yet boots on it when the peers know of a spend the node lacks
         (CampaignService.boot); every spend is still built only after `spent` asks both."""
         return NodeReader(self.rpc, self.reader.settled, self.settled_height)
+
+    def _peers_keep_up(self) -> bool:
+        """Whether the peers' newest block is within PEERS_TRAIL of the node's. Peers that do not say how
+        far they are answer nothing; a node that does not say leaves only the peers to ask."""
+        now = time.monotonic()
+        if self._peers_peak_at is None or now - self._peers_peak_at > SETTLE_PEAK_SECONDS:
+            self._peers_peak, self._peers_peak_at = self.peers.peak(), now
+        if self._peers_peak is None:
+            return False
+        if self._peak_seen is None or now - self._peak_at > SETTLE_PEAK_SECONDS:
+            try:
+                self.peak()
+            except Exception:  # noqa: BLE001 -- no height: judged by the last one read, if any
+                pass
+        return self._peak_seen is None or self._peers_peak + PEERS_TRAIL >= self._peak_seen
 
     def _node_has(self, height: int) -> bool:
         """Whether the node is far enough past `height` to have a coin made there (its height is read

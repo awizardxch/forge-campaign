@@ -51,10 +51,14 @@ Environment (the host's service variables):
                          intake quotes but refuses to create.
     FLPCR_ROUTER_RULES   JSON RouterRules (the owner's values): {"min_amount": {asset hex: mojos},
                          "min_per_day": {asset hex: mojos}, "max_live_per_creator": n,
+                         "max_live_for_forge": n for the router's admin and dev wallets instead (0: no
+                         limit; needs FLPCR_CREATE_GATE=router),
                          "nft_collections": [DID hex, ...], "kinds": ["LP_HOLD", ...],
                          "restricted_kinds": [of those, the ones only the Forge router's admin and
                          dev wallets may create; needs FLPCR_CREATE_GATE=router],
                          "min_claim_window": blocks, "max_start_lead": blocks,
+                         "short_claim_divisor": n (a campaign shorter than min_claim_window gets its length
+                         over n, but never under the puzzle's floor; 0 or left out: min_claim_window),
                          "post_fee": mojos per root the creator prepays the operator}. A key left out
                          keeps its RouterRules() default: LP_HOLD only, 0.1 XCH or more, a claim
                          window of 7 days or more, a start within 30 days.
@@ -255,6 +259,8 @@ def rules_from_env(text: str, post_fee: str = "", min_operator_fee: str = "") ->
         given["min_per_day"] = per_asset(raw["min_per_day"])
     if "max_live_per_creator" in raw:
         given["max_live_per_creator"] = int(raw["max_live_per_creator"])
+    if raw.get("max_live_for_forge") is not None:  # the Forge's admin and dev wallets; 0: no limit
+        given["max_live_for_forge"] = int(raw["max_live_for_forge"])
     if "nft_collections" in raw:
         given["nft_collections"] = frozenset(bytes.fromhex(x.removeprefix("0x")) for x in raw["nft_collections"] or [])
     if "kinds" in raw:
@@ -263,6 +269,8 @@ def rules_from_env(text: str, post_fee: str = "", min_operator_fee: str = "") ->
         given["restricted_kinds"] = frozenset(Kind[str(k).upper()] for k in raw["restricted_kinds"])
     if "min_claim_window" in raw:
         given["min_claim_window"] = int(raw["min_claim_window"])
+    if "short_claim_divisor" in raw:
+        given["short_claim_divisor"] = int(raw["short_claim_divisor"])
     if "max_start_lead" in raw:
         given["max_start_lead"] = int(raw["max_start_lead"])
     if "post_fee" in raw:
