@@ -97,7 +97,7 @@ Environment (the host's service variables):
                          to delete, it refills from the node)
     FLPCR_WATCH          1: also run the watcher (flpcr.service.watcher) as an observer each loop,
                          alerting on a pending root that does not replay (default 0: off)
-    FLPCR_WATCH_WEBHOOK  POST each watcher alert's JSON here (with FLPCR_WATCH=1)
+    FLPCR_WATCH_WEBHOOK  POST each watcher alert here (with FLPCR_WATCH=1); a Discord webhook gets a message
     FLPCR_MANIFESTS      where the watcher reads root manifests: a folder or a URL template, e.g.
                          https://<host>/api/v1/manifests/{hash} (default: this service's own
                          <FLPCR_CACHE_DIR>/manifests)
@@ -323,6 +323,21 @@ def template_from_env(network: str, env, operator, router_sk, operators=()) -> B
                              **(MAINNET_TEMPLATE if network == "mainnet" else {}))
 
 
+def watch_all(hosted, sink) -> None:
+    """One watcher pass over every hosted distributor. One that cannot be checked never keeps the others
+    from it: a wrong root on them would go unseen."""
+    for h in hosted:
+        if h.watcher is None:
+            continue
+        try:
+            sink(h.watcher.check())
+        except NodeTrails as e:  # its holders are not read yet
+            print(f"flpcr-service: not checked this pass: {e}", flush=True)
+        except Exception:  # noqa: BLE001
+            print(f"flpcr-service: the watcher failed on {h.launcher_id.hex()[:12]}…", flush=True)
+            traceback.print_exc()
+
+
 def main() -> int:
     env = os.environ
     network = env.get("FLPCR_NETWORK", "").strip()
@@ -429,12 +444,7 @@ def main() -> int:
             if watcher is not None:
                 sink(watcher.check())
             if fleet.watcher_factory is not None:
-                for h in list(fleet.hosted.values()):
-                    if h.watcher is not None:
-                        try:
-                            sink(h.watcher.check())
-                        except NodeTrails as e:  # one distributor's holders are not read yet: the others are still checked
-                            print(f"flpcr-service: not checked this pass: {e}", flush=True)
+                watch_all(list(fleet.hosted.values()), sink)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
         time.sleep(loop_seconds)

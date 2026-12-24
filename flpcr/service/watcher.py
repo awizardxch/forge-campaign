@@ -54,6 +54,7 @@ import sys
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -154,7 +155,7 @@ class Report:
 
     def key(self) -> str:
         """Identifies what an alert is about, so a loop sends each one once."""
-        return json.dumps([self.status, self.root_id, self.posted and self.posted.get("root"),
+        return json.dumps([self.launcher_id, self.status, self.root_id, self.posted and self.posted.get("root"),
                            self.dispute, self.rotation, [e["root_id"] for e in self.earlier]], sort_keys=True)
 
     def alert(self) -> dict:
@@ -564,7 +565,45 @@ class Watcher:
 # --- alerts -------------------------------------------------------------------------------
 
 
+DISCORD_HOSTS = ("discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com")
+DISCORD_MAX = 2000  # characters in one message; Discord refuses a longer one
+
+
+def is_discord(url: str) -> bool:
+    """A Discord channel's webhook, which takes only Discord's own message format. Its `/slack` form
+    reads `text`, which an alert already has, so that one is sent as it is."""
+    parts = urllib.parse.urlsplit(url)
+    return parts.hostname in DISCORD_HOSTS and "/webhooks/" in parts.path and not parts.path.rstrip("/").endswith("/slack")
+
+
+def discord_message(payload: dict) -> dict:
+    """An alert (`Report.alert`) as a message a guardian can act on: what is wrong, where, how long is left."""
+    status, dispute, rotation = payload.get("status"), payload.get("dispute"), payload.get("rotation")
+    title = {MISMATCH: "🚨 A posted rewards root is WRONG", UNVERIFIABLE: "⚠️ A posted rewards root could not be checked"}.get(status)
+    if title is None:
+        title = ("⚠️ An earlier rewards root does not replay" if payload.get("earlier") else "⚠️ A rewards root is disputed" if dispute
+                 else "🔑 A rewards operator key change is waiting" if rotation else "Rewards watcher")
+    lines = [f"**{title}**", str(payload.get("text", "")),
+             f"Network: {payload.get('network')}", f"Distributor: `{payload.get('launcher_id')}`"]
+    left = payload.get("blocks_remaining")
+    if status in (MISMATCH, UNVERIFIABLE) and dispute is None and left is not None:
+        lines.append(f"Time left to veto: about {left * 18.75 / 60:.0f} minutes ({left} blocks)" if left > 0
+                     else "The dispute window has closed: this root can no longer be vetoed.")
+    if status == MISMATCH and dispute is None and (left is None or left > 0):
+        lines.append("**To stop it:** open the guardian lock on the Forge, Reward guardian tab, and propose a veto.")
+    if payload.get("diff"):
+        lines.append("Differs in: " + ", ".join(sorted({str(d.get("field")) for d in payload["diff"]})))
+    if payload.get("holders_total"):
+        lines.append(f"Holders paid wrongly: {payload['holders_total']}")
+    lines += [f"Reason: {r}" for r in (payload.get("reasons") or [])[:3]]
+    text = "\n".join(lines)
+    # No mention in an alert ever pings: what is quoted here can come from a manifest somebody else wrote.
+    return {"content": text if len(text) <= DISCORD_MAX else text[:DISCORD_MAX - 1] + "…", "allowed_mentions": {"parse": []}}
+
+
 def post_webhook(url: str, payload: dict) -> None:
+    if is_discord(url):
+        payload = discord_message(payload)
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": "flpcr-watcher/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -588,8 +627,10 @@ class AlertSink:
         if self.webhook:
             try:
                 post_webhook(self.webhook, payload)
-            except Exception:  # noqa: BLE001
-                traceback.print_exc()
+            except Exception as e:  # noqa: BLE001
+                # The address is a secret (whoever has it can post): a bad one is quoted in the error's text.
+                why = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+                print(f"flpcr-watch: the alert was not delivered ({why}); it is sent again next pass", file=self.out, flush=True)
                 self.sent.discard(report.key())  # retried next pass
         return True
 
@@ -620,11 +661,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--manifests", default=env.get("FLPCR_MANIFESTS", ""),
                    help="folder of <hash>.json, or URL template with {hash}/{root_id}")
     p.add_argument("--require-manifest", action="store_true", help="a root without a committed manifest is UNVERIFIABLE")
-    p.add_argument("--webhook", default=env.get("FLPCR_WATCH_WEBHOOK", ""), help="POST each alert's JSON here")
+    p.add_argument("--webhook", default=env.get("FLPCR_WATCH_WEBHOOK", ""), help="POST each alert here (a Discord channel's webhook gets a readable message)")
+    p.add_argument("--test-alert", action="store_true", help="send one test message to the webhook and exit: 0 delivered, 2 not")
     p.add_argument("--once", action="store_true", help="one check; exit 0 match/none, 1 mismatch, 3 unverifiable")
     p.add_argument("--every", type=int, default=30, help="seconds between checks (default 30)")
     p.add_argument("--json", action="store_true", help="print each report as JSON (remedy spends included)")
     args = p.parse_args(argv)
+
+    if args.test_alert:
+        if not args.webhook.strip():
+            p.error("--test-alert needs --webhook or FLPCR_WATCH_WEBHOOK")
+        try:
+            post_webhook(args.webhook.strip(), {"type": "flpcr.watch", "network": args.network or "test", "status": "TEST",
+                                                "launcher_id": args.launcher or "none",
+                                                "text": "Test alert: wrong roots will be reported here. Nothing is wrong."})
+        except Exception as e:  # noqa: BLE001 (never the address: it is a secret)
+            print(f"not delivered: {f'HTTP {e.code}' if isinstance(e, urllib.error.HTTPError) else type(e).__name__}")
+            return 2
+        print("delivered")
+        return 0
 
     launcher, network = args.launcher, args.network
     if args.state:
