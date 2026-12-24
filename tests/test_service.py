@@ -276,7 +276,9 @@ class TestLiveSourceRefresh(unittest.TestCase):
                                      refresh=lambda assets: self.refreshed.append(list(assets)))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        with mock.patch.object(main.LiveLpSource, "connect", lambda *a, **k: fake):
+        def no_node(endpoint, body):
+            raise ConnectionError("no node here")
+        with mock.patch.object(main.LiveLpSource, "connect", lambda *a, **k: fake), mock.patch.object(main, "node_rpc", lambda n: no_node):
             self.source_for = main.live_source_factory("testnet11", "http://127.0.0.1:1", "http://127.0.0.1:1",
                                                        pathlib.Path(tmp.name))
             self.always = main.live_source_factory("testnet11", "http://127.0.0.1:1", "http://127.0.0.1:1",

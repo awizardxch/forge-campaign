@@ -143,6 +143,7 @@ from ..holders import HolderIndex
 from ..live_source import LiveLpSource
 from ..lp_crawl import node_rpc
 from ..model import Kind
+from ..proven_reads import CurrentReads
 from .chain import NodeChain
 from .core import OperatorKey
 from .fleet import Fleet
@@ -188,13 +189,20 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     """source_for(campaigns): every LP holder of the LP campaigns' pools, crawled from chain,
     and every holder of the CAT and NFT campaigns' targets (flpcr.holders; a col1 collection's DID
     and metadata id come from the campaign's own params, committed on chain).
-    `source_for.check(campaign)` raises until a new campaign's holders can all be read."""
+    `source_for.check(campaign)` raises until a new campaign's holders can all be read.
+
+    Every coin record is proved to be as new as the node's height (flpcr.proven_reads). A CAT's or
+    collection's holders are not read at all from records that trail. An LP crawl goes on, for the live
+    view and a boot, and `source_for.proven(campaigns)` is the block it is known to hold everything up to:
+    a root that ends later is not posted (CampaignService.plan_post)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    index = HolderIndex(node_rpc(node), cache_dir / f"holders-{network}", root_margin, cat_issuance_hints(api))
+    index = HolderIndex(CurrentReads(node_rpc(node), root_margin), cache_dir / f"holders-{network}", root_margin, cat_issuance_hints(api))
     index.start()
     lp = LiveLpSource.connect(api, node, cache_dir / f"lp-crawl-{network}.json")
+    lp.rpc = lp_reads = CurrentReads(node_rpc(node), root_margin, strict=False)
     lock = threading.Lock()
     refreshed: dict = {}  # LP asset -> when its last crawl refresh began (time.time())
+    proved: dict = {}  # LP asset -> the block that refresh is known to hold everything up to, or None
 
     def source(campaigns, since=None):
         with lock:
@@ -206,9 +214,10 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
                 stale = [a for a in assets if refreshed.get(a, 0.0) < since]
                 if stale:
                     began = time.time()  # before the reads: the crawl holds at least what the chain held then
+                    lp_reads.begin()
                     lp.refresh(stale)
                     for a in stale:
-                        refreshed[a] = began
+                        refreshed[a], proved[a] = began, lp_reads.through
             collections = {c.holders_key: (c.params.collection, c.params.traits) for c in campaigns
                            if c.kind == Kind.NFT_HOLD and c.params.collection}
             def named(key, before, counted):
@@ -224,6 +233,15 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
 
     def source_for(campaigns):
         return source(campaigns)
+
+    def proven(campaigns):
+        """The block every LP crawl of `campaigns` is known to hold everything up to; -1 when one is not
+        known to, None when no LP is rewarded."""
+        with lock:
+            through = [proved.get(lp.lp_asset(c.target)) for c in campaigns if c.kind == Kind.LP_HOLD]
+        return min((-1 if t is None else t for t in through), default=None)
+
+    source_for.proven = proven
 
     # A boot reruns every posted root (CampaignService.boot): one crawl refresh begun after its resync
     # covers every one of them, so the reruns skip a refresh begun since then. Before this, each of a

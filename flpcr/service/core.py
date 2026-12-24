@@ -1184,6 +1184,10 @@ class CampaignService:
         # A node that catches up moves many blocks at once: holders read a minute ago may stop short of `end`.
         fresh = getattr(self.source_for, "replay", None)
         source = fresh(live, began) if fresh is not None else self.source_for(live)
+        proven = getattr(self.source_for, "proven", None)
+        through = proven(live) if proven is not None else None
+        if through is not None and through < end - 1:  # its records trail its own height (flpcr.proven_reads)
+            raise NodeTrails(f"the node's coin records are not known to hold every block up to {end - 1}, where this root ends")
         engine, root = run_epoch(self.s.engine, live, source, end)
         if root is None or root.root is None:
             return None
