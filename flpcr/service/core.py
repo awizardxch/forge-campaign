@@ -214,6 +214,7 @@ class RootPlan:
     prepared: object  # driver.Prepared
     coin_id: bytes  # the singleton coin it spends
     op: OperatorKey
+    peers: bool = False  # the node trails: the spend goes through the peers too (NodeChain.root_heights)
 
 
 @dataclass
@@ -424,8 +425,14 @@ class CampaignService:
     def root_waits(self) -> bool:
         """Whether a root is due and waits only for the node to show the last claim. Claims then wait too:
         one after another, each confirmed before the node shows it, they would hold the root off for good.
-        A node too old to say what is due holds nothing."""
-        return bool(self.operators) and self.tip_ahead() and self.post_height() is not None
+        A node too old to say what is due holds nothing: a root then goes through the peers and waits for
+        no claim (`plan_post`)."""
+        if not self.operators or not self.tip_ahead():
+            return False
+        try:
+            return self.due(self.chain.root_height()) is not None
+        except NodeTrails:
+            return False
 
     def _committed_files(self, rid: str, posted: dict, covered):
         """The NFT records posted root `rid` committed (flpcr.nft_files), from its manifest: what files were
@@ -1133,30 +1140,34 @@ class CampaignService:
             if plan is None:
                 return None
             spends, signature, fee = self.fund_posts([plan])
-            self.chain.push(spends, signature)
+            through = {"peers": True} if plan.peers else {}
+            self.chain.push(spends, signature, **through)
             # `write_lock` only: reads go on meanwhile. Kept in the mempool, and given up early when
             # it cannot land, so a stuck post does not hold the claims back for the whole wait.
-            self._wait_pushed(spends, signature, self.d.successor_coin(plan.prepared).coin_id(), wait, poll)
+            self._wait_pushed(spends, signature, self.d.successor_coin(plan.prepared).coin_id(), wait, poll, **through)
             return self.record_post(plan, fee)
 
     def post_height(self) -> Optional[int]:
         """The end height of the root due now, by the state held (no follow); None if none is, or the
         node cannot say."""
         try:
-            return self.due(self.chain.root_height())
+            return self.due(self.chain.root_heights()[0])
         except NodeTrails:
             return None
 
     def plan_post(self) -> Optional["RootPlan"]:
         """The root due now and the spend that posts it, or None. Call it with `write_lock` held;
-        nothing changes until `record_post`. Raises NodeTrails when the node is behind."""
+        nothing changes until `record_post`. What the root pays is the node's own view. A node that
+        trails does not hold it back while the peers can take the spend (NodeChain.root_heights);
+        NodeTrails when they cannot."""
         if self.lease.busy():  # a quoted create holds the singleton's next generation
             return None
         self.follow()  # someone else may have spent it: a dispute, a veto, a rotation
-        if self.tip_ahead():  # the node must take this push, and what it reads of the holders is older too
+        began = time.time()  # the holders are read again after this, so that they hold what `covers` covers
+        covers, h, peers = self.chain.root_heights()
+        if not peers and self.tip_ahead():  # this push is the node's to take
             raise NodeTrails("the node does not show the last claim's block yet")
-        h = self.chain.root_height()
-        end = self.due(h)
+        end = self.due(covers)
         if end is None:
             return None
         d = self.d
@@ -1164,15 +1175,20 @@ class CampaignService:
         if op is None:
             raise RuntimeError("the service's operator key is not this distributor's engine")
         live = [self.s.campaigns[c.id] for c in d.chain_state.campaigns if c.id in self.s.campaigns]
-        engine, root = run_epoch(self.s.engine, live, self.source_for(live), end)
+        # A node that catches up moves many blocks at once: holders read a minute ago may stop short of `end`.
+        fresh = getattr(self.source_for, "replay", None)
+        source = fresh(live, began) if fresh is not None else self.source_for(live)
+        engine, root = run_epoch(self.s.engine, live, source, end)
         if root is None or root.root is None:
             return None
+        if self.chain.peak() < end:  # coinset is several servers: one that has not reached `end` may have answered
+            raise NodeTrails(f"the node now answers from below block {end}, where this root ends")
         if self.manifests_dir is not None:  # published before the push: the root names it
             publish_manifest(self.manifests_dir, root)
         mh = manifest_hash(root)
         prepared = d.prepare([d.post_root(h, root.root_id, root.start, root.end, root.root, sorted(root.totals.items()),
                                           manifest_hash=mh)])
-        return RootPlan(engine, root, mh, prepared, d.coin.coin_id(), op)
+        return RootPlan(engine, root, mh, prepared, d.coin.coin_id(), op, peers)
 
     def fund_posts(self, plans: Sequence["RootPlan"]) -> Tuple[list, Signature, int]:
         """(spends, signature, fee) of one bundle posting `plans`, which share an operator key. One
@@ -1229,17 +1245,16 @@ class CampaignService:
         clvm = Clvm()
         key = op or self.operator
         op = key.puzzle_hash
-        coins = sorted((c for c in self.chain.unspent_at([op]) if c.amount >= fee + 1), key=lambda c: c.amount)
-        if coins:
-            coin = coins[0]
-        else:
+        # A node that trails still lists a coin the last root spent: `spent` asks the peers too.
+        usable = lambda found: next((c for c in sorted(found, key=lambda c: c.amount)  # noqa: E731
+                                     if c.amount >= fee + 1 and not self.chain.spent(c.coin_id())), None)
+        coin = usable(self.chain.unspent_at([op]))
+        if coin is None:
             others = [k for ph, k in self.operators.items() if ph != op]
             by_ph = {k.puzzle_hash: k for k in others}
-            found = sorted((c for c in (self.chain.unspent_at(list(by_ph)) if by_ph else []) if c.amount >= fee + 1),
-                           key=lambda c: c.amount)
-            if not found:
+            src = usable(self.chain.unspent_at(list(by_ph)) if by_ph else [])
+            if src is None:
                 raise RuntimeError(f"the operator address holds no coin of at least {fee + 1:,} mojos; fund it")
-            src = found[0]
             clvm.spend_standard_coin(src, by_ph[src.puzzle_hash].public_key,
                                      clvm.delegated_spend([to_program(clvm, [51, op, src.amount, [op]])]))
             coin = Coin(src.coin_id(), op, src.amount)
@@ -1281,7 +1296,7 @@ class CampaignService:
         spend when the reads show a coin of the bundle spent and still no successor for
         SPENT_POLLS polls, or when no successor appears within `settle` seconds.
 
-        `peers`: a claim. It is pushed again as it was pushed (NodeChain.push), and two peers showing its
+        `peers`: a claim, or a root while the node trails. It is pushed again as it was pushed (NodeChain.push), and two peers showing its
         successor confirm it (NodeChain.landed_at)."""
         bundle_id = SpendBundle(list(spends), signature).hash()
         inputs = [s.coin.coin_id() for s in spends]

@@ -18,10 +18,12 @@ node has the last word on what a spend may build on:
   * a claim two peers show in a block is confirmed (`landed_at`), as the Forge's own swaps are: the coin
     is one this service computed, so the peers say only that it exists, never what it holds. The next
     claim builds on it, and full nodes that have it must take that push. What goes through the node
-    alone (a root, a create, a refund, a reclaim) and a resync wait until the node shows it (`ahead`);
+    alone (a create, a refund, a reclaim, a root while the node keeps up) and a resync wait until the node shows it (`ahead`);
   * `spend_height` is the node's own unless the node trails the chain;
   * a claim (`push(..., peers=True)`) the node cannot take, because it trails the chain or does not
-    answer, is sent when PEERS_TAKE peers take it. What the node says of the claim itself stands.
+    answer, is sent when PEERS_TAKE peers take it. What the node says of the claim itself stands;
+  * a root always pays for blocks the node itself has read (`root_heights`). While the node trails, the
+    spend that posts it names the peers' height and is sent and confirmed as a claim is.
 
 `spent(coin_id)` is the service's cheap check that nobody else has moved the
 singleton: one coin-record lookup, never cached for an unspent coin.
@@ -68,6 +70,10 @@ class NodeBehind(NodeBusy, NodeTrails):
     on push (ASSERT_BEFORE_HEIGHT_ABSOLUTE_FAILED). Owner, 2026-12-18: coinset served the
     Hetzner service a node 40 blocks behind, and every claim pushed then was refused."""
 
+    def __init__(self, message: str, height: Optional[int] = None):
+        super().__init__(message)
+        self.height = height  # the node's newest transaction block, where that is what was read
+
 
 # A spend's `h` is read from a node whose newest transaction block is at most this old. Ten
 # minutes of chain is the whole window; four leave room for the push and a gap between blocks.
@@ -92,6 +98,10 @@ PEERS_TRAIL = 12
 # 20,000 mainnet blocks to 9,751,439 that block was at most 8 behind the newest. 12 leaves room for
 # the node taking the push to be a few blocks behind the peers, and 20 of the 32-block window to land in.
 PEER_PEAK_MARGIN = 12
+
+# How far the node may trail the peers for a root to be posted all the same (about 30 minutes). A node
+# further behind is out of order, not late.
+ROOT_TRAILS = 96
 
 
 # How many peers must say a bundle is in their mempool for it to count as sent without the node. One could
@@ -276,15 +286,36 @@ class NodeChain:
             return top - PEER_PEAK_MARGIN
 
     def root_height(self, max_age: float = STALE_SECONDS) -> int:
-        """The height a root post is built at: the usual node's own, refused (NodeBehind) when it is
-        stale. A root pays for every block up to 32 below it (FLPCR_ROOT_MARGIN), from an LP crawl read through this same
+        """The usual node's own height for a root, refused (NodeBehind) when it is stale: `root_heights`
+        says what then. A root pays for every block up to 32 below it (FLPCR_ROOT_MARGIN), from an LP crawl read through this same
         route; a height from anywhere fresher could close a root over blocks the crawl has not seen."""
         self._past_node.named = False
         h, stamp = self._tx_peak(self.rpc)
         self._saw_peak(h)
         if time.time() - stamp > max_age:
-            raise NodeBehind(f"the node's newest block ({h}) is {int(time.time() - stamp)} s old: it trails the chain")
+            raise NodeBehind(f"the node's newest block ({h}) is {int(time.time() - stamp)} s old: it trails the chain", h)
         return h
+
+    def root_heights(self, max_age: float = STALE_SECONDS) -> Tuple[int, int, bool]:
+        """(covers, spend, peers) for a root post. `covers` is the usual node's own height, whatever its
+        age: the root ends FLPCR_ROOT_MARGIN below it, so it pays only for blocks the node, which the
+        holders are read from, has. `spend` is the height the spend names, and `peers` whether it goes
+        through the peers too.
+
+        Owner, 2026-12-24: coinset served the mainnet service nodes 19 to 41 blocks behind for hours, and
+        every root was held back until one caught up. The node's age matters only to the spend, which
+        must land within HEIGHT_WINDOW of the height it names; so while the node trails, the peers say
+        that height, as they do for a claim (`spend_height`). Refused (NodeBehind) when they do not
+        answer, are themselves behind the node, or are more than ROOT_TRAILS ahead of it."""
+        try:
+            h = self.root_height(max_age)
+            return h, h, False
+        except NodeBehind as e:
+            top = self.peers.peak() if e.height is not None and self.peers is not None else None
+            if top is None or not e.height <= top <= e.height + ROOT_TRAILS:
+                raise
+            self._past_node.named = True
+            return e.height, max(e.height, top - PEER_PEAK_MARGIN), True
 
     def _node_spend_height(self, max_age: float) -> int:
         """The peak to build a spend on: its transaction block, refused (NodeBehind) when that
@@ -321,8 +352,8 @@ class NodeChain:
         return h, int(rpc("get_block_record_by_height", {"height": h})["block_record"]["timestamp"])
 
     def push(self, spends: Sequence[CoinSpend], signature: Signature, peers: bool = False) -> dict:
-        """`peers`: a claim, which the router's peers may take when the node cannot, and are given a copy of
-        when it can. Never for a root, whose height and holders are the node's own view (`root_height`).
+        """`peers`: a claim, or a root while the node trails (`root_heights`), which the router's peers may
+        take when the node cannot, and are given a copy of when it can.
         Without it, a spend of a coin the node lacks waits for it a little, then is NodeBehind."""
         fresh = [s.coin.coin_id() for s in spends if s.coin.coin_id() in self._ahead]
         if not peers:
@@ -373,7 +404,7 @@ class NodeChain:
                 self._with_peers.pop(bundle.hash(), None)
         if sent is not None:
             why = f" ({'; '.join(sent['reasons'])})" if sent["reasons"] else ""
-            print(f"flpcr: the node could not take a claim; {sent['accepted']} of {sent['asked']} peers took it{why}", flush=True)
+            print(f"flpcr: the node could not take a spend; {sent['accepted']} of {sent['asked']} peers took it{why}", flush=True)
         return took
 
     def confirmed_at(self, coin_id: bytes) -> Optional[int]:
@@ -441,6 +472,10 @@ class SimChain:
 
     def root_height(self, max_age: float = STALE_SECONDS) -> int:
         return self.peak()
+
+    def root_heights(self, max_age: float = STALE_SECONDS) -> Tuple[int, int, bool]:
+        h = self.root_height(max_age)
+        return h, h, False
 
     def push(self, spends: Sequence[CoinSpend], signature: Signature, peers: bool = False) -> dict:
         try:
