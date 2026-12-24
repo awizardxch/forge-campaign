@@ -230,8 +230,8 @@ holding at least `dispute_bond` plus the network fee. Refused if the root is not
 its window is promoted by the next spend) or a dispute is already open (one at a time). Returns the
 unsigned bundle and the **spend to sign**:
 - **the disputer:** a spend of `coin` that creates the **bond launcher**, a coin at the distributor's
-  `bond_launcher_hash` holding exactly `dispute_bond` mojos of XCH (production 5 XCH =
-  5,000,000,000,000, testnet 0.1 TXCH = 100,000,000,000), hinted with the distributor id, with the rest
+  `bond_launcher_hash` holding exactly `dispute_bond` mojos of XCH (mainnet 110 XCH =
+  110,000,000,000,000, testnet 0.1 TXCH = 100,000,000,000), hinted with the distributor id, with the rest
   as change. A standard wallet signs it with `chip0002_signCoinSpends`. The bond is XCH whatever the
   reward asset.
 

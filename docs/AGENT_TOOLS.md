@@ -189,8 +189,8 @@ bond is the authorization. The stake is a coin, and the guardian or the admin re
   disputer's own choice), and the disputer's coin that will fund the bond (at least `dispute_bond` plus
   the network fee).
 - **Signs:** **the disputer**, a spend of their own coin that creates the **bond launcher**: a coin at
-  `Distributor.bond_launcher_ph(disputer_ph, pending_root())` holding exactly `dispute_bond` mojos of XCH (production 5 XCH =
-  5,000,000,000,000, testnet 0.1 TXCH = 100,000,000,000), hinted with the distributor id, with the rest
+  `Distributor.bond_launcher_ph(disputer_ph, pending_root())` holding exactly `dispute_bond` mojos of XCH (mainnet 110 XCH =
+  110,000,000,000,000, testnet 0.1 TXCH = 100,000,000,000), hinted with the distributor id, with the rest
   as change. **That spend must also carry `ASSERT_CONCURRENT_SPEND` (condition 64) of every coin id in
   `Prepared.concurrent`** (the singleton coin): without it the signed spend is valid alone, and anyone
   can lift it out of the bundle and strand the funded launcher (NEW-4). XCH whatever the reward asset.
@@ -340,7 +340,7 @@ forever.
 `launch` and then `init`. Curry one `Config` (`flpcr/distributor.py`): `dev_fee_ph` and `admin_ph`
 (the Speechless dev multisig), `router_ph`, `guardian_ph`, `fee_bps = 300`, the clocks
 (`dispute_blocks`, `rotate_delay`, campaign length bounds), `delegate_fee`, `max_campaigns` and
-`dispute_bond` (production 5 XCH, testnet 0.1 TXCH; the driver derives `bond_puzzle_hash` and
+`dispute_bond` (mainnet 110 XCH, testnet 0.1 TXCH; the driver derives `bond_puzzle_hash` and
 `bond_launcher_hash` itself); the operator key `engine_ph` starts in the state. `init` refuses a
 `Config` with `rotate_delay <= dispute_blocks`, a negative `delegate_fee`, a zero `dispute_bond`, or a
 malformed `bond_puzzle_hash`, `bond_launcher_hash`, `admin_ph` or `dev_fee_ph`, and no campaign can be
