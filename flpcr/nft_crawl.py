@@ -29,15 +29,16 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 from chia_wallet_sdk import Clvm, CoinState, Constants
 
 from .cat_crawl import TooMany
-from .chain.nfts import (MAX_COST, _announced_at_mint, _child_nft, _eve, _is_intermediate_launcher, _is_launcher, _parse,
-                         _puzzle_announcements)
+from .chain.nfts import (MAX_COST, _announced_at_mint, _child_nft, _eve, _is_batch, _is_intermediate_launcher, _is_launcher,
+                         _is_placeholder, _parse, _puzzle_announcements)
 from .chain.node_reader import NodeTrails
 from .fetch import fetch_public
 from .model import is_burned
 from .nft_traits import Pairs, Traits, matches, pairs_of
 from .sources import HolderEvent
 
-CACHE_VERSION = 2  # 2: each NFT's traits. A crawl of version 1 is read again: its files' traits were not kept
+# 2: each NFT's traits. 3: mints on demand. An older crawl is read again: it lacks them, and is past their DID spends
+CACHE_VERSION = 3
 MAX_URIS = 8  # per NFT: a minter can list any number
 DID_BATCH = 32  # DID spends whose mints are read together
 READY_TRIES = 3  # how often each file is asked for before a collection counts as looked through
@@ -192,6 +193,13 @@ class CollectionCrawl:
         between = [c.coin_id() for c in others if _is_intermediate_launcher(reader, clvm, c)]
         ahead.children(between)
         launchers += [g.coin.coin_id() for c in between for g in reader.children(c) if _is_launcher(g.coin)]
+        batches = [c.coin_id() for c in others if _is_batch(reader, clvm, c)]
+        ahead.children(batches)
+        held = [g.coin for c in batches for g in reader.children(c) if g.spent_height is not None and g.spent_height <= limit]
+        ahead.spends([c.coin_id() for c in held])
+        held = [c.coin_id() for c in held if _is_placeholder(reader, clvm, c)]
+        ahead.children(held)
+        launchers += [g.coin.coin_id() for c in held for g in reader.children(c) if _is_launcher(g.coin)]
         messages = [m for d, _ in spends for m in _puzzle_announcements(clvm, reader.coin_spend(d)) if len(m) == 32]
         known = _states(reader, messages)
         launchers += [m for m in messages if known[m] is not None and _is_launcher(known[m].coin)]
@@ -234,6 +242,14 @@ class CollectionCrawl:
                 for grandchild in reader.children(cid):
                     if _is_launcher(grandchild.coin):
                         launcher(grandchild)
+            elif _is_batch(reader, clvm, child.coin):
+                for held in reader.children(cid):
+                    if not settled(held):  # perhaps an NFT nobody has claimed yet
+                        undone.add(held.coin.coin_id())
+                    elif _is_placeholder(reader, clvm, held.coin):
+                        for made in reader.children(held.coin.coin_id()):
+                            if _is_launcher(made.coin):
+                                launcher(made)
         spent_at = reader.coin_state(did_coin).spent_height
         for message in _puzzle_announcements(clvm, reader.coin_spend(did_coin)):
             if len(message) == 32 and message not in self.nfts and _announced_at_mint(reader, clvm, message, self.did, spent_at):
@@ -396,8 +412,9 @@ def _file_of(nft) -> Tuple[Optional[bytes], List[str]]:
 
 
 class _Whole:
-    """A reader whose empty child lists are checked. A node that has not seen a spend yet answers that it
-    made nothing, and a DID or a mint would be taken to have ended there for good."""
+    """A reader whose child lists are checked. A node that has not seen a spend yet answers that it made
+    nothing, and a DID or a mint would be taken to have ended there for good. And a list kept on disk
+    (flpcr.chain.settled) says of no child that it is spent: taken at its word, no mint would ever be found."""
 
     def __init__(self, reader):
         self._reader = reader
@@ -412,7 +429,8 @@ class _Whole:
             if spend is not None and _creates(spend):
                 raise NodeTrails(f"coin {coin_id.hex()[:12]}… is spent, and the node does not show what it created yet; "
                                  "trying again shortly")
-        return kids
+        now = _states(self._reader, [k.coin.coin_id() for k in kids if k.spent_height is None])
+        return [now.get(k.coin.coin_id()) or k for k in kids]
 
 
 def _creates(spend) -> bool:

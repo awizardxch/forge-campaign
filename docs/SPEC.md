@@ -789,7 +789,14 @@ only on evidence from one:
   spend created that was spent as the standard NFT intermediate launcher (`nft_intermediate_launcher`,
   checked by its revealed mod and the launcher hash curried into it). Any other coin a DID spend creates
   (a payment, a memo or notification coin) belongs to someone else, who could launch anything from it,
-  so the walk never follows it.
+  so the walk never follows it, except for a mint on demand:
+- **Minted on demand from a DID spend:** the DID spend created a coin worth 0 whose puzzle is a quoted list
+  of conditions, that coin created placeholders, and a placeholder created the launcher. The quoted puzzle
+  reads no solution, so the DID's own condition fixes which placeholders it makes. A placeholder
+  (MintGarden's, checked by its revealed mod) reads only its own coin id, creates one launcher and asserts
+  that the launcher makes exactly the NFT curried into it: metadata, royalty and first owner. Holders claim
+  these one by one, often long after the DID spend; each counts from the block it is minted in. A coin worth
+  more than 0 is a payment to an address its receiver chose, and is never followed.
 - **Announced by a DID spend at mint:** a DID spend announced the NFT's launcher id (a 32-byte puzzle
   announcement) and, in the same block, the NFT's eve spend set that DID as its owner. This is the
   reference wallet's DID-authorized mint, whose launcher's parent is an ordinary XCH coin. An NFT minted

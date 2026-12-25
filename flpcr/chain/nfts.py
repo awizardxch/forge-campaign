@@ -9,7 +9,10 @@ a DID coin spend, so an NFT is counted only on evidence from one:
      `nft_intermediate_launcher` puzzle, checked by its revealed mod hash) that
      a DID spend created. Any other coin a DID spend creates (a payment, a
      memo or notification coin) belongs to someone else, who could launch
-     anything from it, so it is never followed.
+     anything from it, so it is never followed. The one exception is a mint
+     on demand (`_is_batch`, `_is_placeholder`): a coin that could only ever
+     make a fixed set of placeholder coins, each of which could only ever
+     launch one fixed NFT.
   2. **Announced by a DID spend at mint.** A DID spend announced the NFT's
      launcher id (a 32-byte puzzle announcement), and in the same block the
      NFT's eve spend set this DID as its owner. This is the reference wallet's
@@ -112,6 +115,49 @@ def _is_intermediate_launcher(reader: ChainReader, clvm: Clvm, coin: Coin) -> bo
     )
 
 
+# The placeholder coin of a mint on demand, as MintGarden makes them (read from mainnet; its source is in
+# tests/premint.py). Curried with, in order: the singleton mod, the launcher puzzle hash, the NFT state layer,
+# the metadata's hash, the metadata updater's hash, the ownership layer, the royalty transfer program, the
+# royalty address, the royalty, the first owner puzzle's hash, and a key that may destroy it.
+# Its solution is a flag and its own coin id, which it asserts. It then creates one launcher and asserts the
+# launcher's announcement of the one eve coin those arguments make; without the flag it asks for the key's
+# signature and creates nothing. So whoever spends it, and whenever, the NFT is the one its puzzle hash fixed.
+PLACEHOLDER_HASH = bytes.fromhex("0fcdee23d7f33cf08460f1be9c72e0ca2ea42e62ac7fcc4e017f94f7c01adc7c")
+PLACEHOLDER_ARGS = 11
+
+
+def _is_batch(reader: ChainReader, clvm: Clvm, coin: Coin) -> bool:
+    """True if `coin` was spent with a quoted list of conditions, `(q . conditions)`: such a puzzle does not
+    read its solution, so its puzzle hash alone, which its parent's spend named, fixes every coin it creates.
+    A coin worth something is a payment, to an address its receiver chose, and is not taken for one."""
+    if coin.amount != 0:
+        return False
+    spend = reader.coin_spend(coin.coin_id())
+    if spend is None:
+        return False
+    try:
+        return clvm.deserialize(spend.puzzle_reveal).first().to_atom() == b"\x01"
+    except Exception:
+        return False  # the puzzle is an atom, or an operator that is itself a program
+
+
+def _is_placeholder(reader: ChainReader, clvm: Clvm, coin: Coin) -> bool:
+    """True if `coin` was spent as a mint on demand's placeholder (checked by its revealed mod hash)."""
+    spend = reader.coin_spend(coin.coin_id())
+    if spend is None:
+        return False
+    try:
+        curried = clvm.deserialize(spend.puzzle_reveal).uncurry()
+    except Exception:
+        return False
+    return (
+        curried is not None
+        and curried.program.tree_hash() == PLACEHOLDER_HASH
+        and len(curried.args) == PLACEHOLDER_ARGS
+        and curried.args[1].to_atom() == Constants.singleton_launcher_hash()
+    )
+
+
 def _puzzle_announcements(clvm: Clvm, spend: CoinSpend) -> List[bytes]:
     """The messages of the CREATE_PUZZLE_ANNOUNCEMENTs a spend made."""
     out = clvm.deserialize(spend.puzzle_reveal).run(clvm.deserialize(spend.solution), MAX_COST, False)
@@ -189,6 +235,12 @@ def collection(reader: ChainReader, clvm: Clvm, did_launcher_id: bytes) -> List[
                 for grandchild in reader.children(child.coin.coin_id()):
                     if _is_launcher(grandchild.coin):
                         add(grandchild.coin)
+            elif _is_batch(reader, clvm, child.coin):
+                for placeholder in reader.children(child.coin.coin_id()):
+                    if _is_placeholder(reader, clvm, placeholder.coin):
+                        for launcher in reader.children(placeholder.coin.coin_id()):
+                            if _is_launcher(launcher.coin):
+                                add(launcher.coin)
         # 2. Announced by the DID spend, with the eve setting the DID as owner in the same block.
         spent_at = reader.coin_state(did_coin.coin_id()).spent_height
         for message in _puzzle_announcements(clvm, spend):
