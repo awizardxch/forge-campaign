@@ -26,7 +26,8 @@
     POST /api/v1/claims/joint            (fleet) one holder's claims on several distributors, one
                                          bundle (flpcr.service.joint)
     GET  /api/v1/claims/joint/<id>       (fleet) a joint claim's progress
-    GET  /api/v1/watch                   the watcher's last report on the pending root (FLPCR_WATCH=1)
+    GET  /api/v1/watch                   the watcher's last report on the pending root (FLPCR_WATCH=1);
+                                         UNCHECKED while a new root has no verdict yet
     POST /api/v1/campaigns/quote         the create intake (flpcr.service.intake): a campaign's
                                          terms, the creator's conditions and a lease
     POST /api/v1/campaigns/create        the creator's signed bundle for a quote; the router co-signs
