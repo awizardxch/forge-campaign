@@ -1,0 +1,49 @@
+# Every posted mainnet root's manifest, copied to this repository's `manifests` branch: a second copy
+# away from the server that serves them (scripts/copy_manifests.py; docs/OPERATIONS.md). No secrets, no
+# keys: it reads the chain and the service's public API. A run that fails says a manifest could not be had.
+name: copy-manifests
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: copy-manifests
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+      - run: pip install --no-cache-dir chia-wallet-sdk==0.38.0
+      - name: Bring the copy
+        run: |
+          if git ls-remote --exit-code origin refs/heads/manifests >/dev/null; then
+            git fetch --depth 1 origin manifests
+            git worktree add -B manifests ../copy FETCH_HEAD
+          else
+            git worktree add --orphan -b manifests ../copy
+          fi
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ../chain-reads
+          key: chain-reads-${{ github.run_id }}
+          restore-keys: chain-reads-
+      - name: Copy what is new
+        id: copy
+        continue-on-error: true
+        run: python scripts/copy_manifests.py mainnet ../copy/mainnet --cache ../chain-reads
+      - name: Keep it
+        working-directory: ../copy
+        run: |
+          git add -A
+          git diff --cached --quiet && exit 0
+          git -c user.name=github-actions -c "user.email=41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Root manifests"
+          git push origin manifests
+      - name: Say what was not had
+        if: steps.copy.outcome == 'failure'
+        run: exit 1
