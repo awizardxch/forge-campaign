@@ -96,7 +96,8 @@ Environment (the host's service variables):
                          settled reads: <dir>/settled-<network>.sqlite (flpcr.chain.settled; safe
                          to delete, it refills from the node)
     FLPCR_WATCH          1: also run the watcher (flpcr.service.watcher) as an observer each loop,
-                         alerting on a pending root that does not replay (default 0: off)
+                         alerting on a pending root that does not replay, and when no check has
+                         finished for 15 minutes (default 0: off)
     FLPCR_WATCH_WEBHOOK  POST each watcher alert here (with FLPCR_WATCH=1); a Discord webhook gets a message
     FLPCR_MANIFESTS      where the watcher reads root manifests: a folder or a URL template, e.g.
                          https://<host>/api/v1/manifests/{hash} (default: this service's own
@@ -323,18 +324,28 @@ def template_from_env(network: str, env, operator, router_sk, operators=()) -> B
                              **(MAINNET_TEMPLATE if network == "mainnet" else {}))
 
 
-def watch_all(hosted, sink) -> None:
-    """One watcher pass over every hosted distributor. One that cannot be checked never keeps the others
+def watch_all(watchers, sink) -> None:
+    """One watcher pass over every distributor. One that cannot be checked never keeps the others
     from it: a wrong root on them would go unseen."""
-    for h in hosted:
-        if h.watcher is None:
-            continue
+    for w in watchers:
         try:
-            sink(h.watcher.check())
+            sink(w.check())
         except NodeTrails as e:  # its holders are not read yet
-            print(f"flpcr-service: not checked this pass: {e}", flush=True)
+            print(f"flpcr-service: {w.launcher_id.hex()[:12]}… not checked this pass: {e}", flush=True)
         except Exception:  # noqa: BLE001
-            print(f"flpcr-service: the watcher failed on {h.launcher_id.hex()[:12]}…", flush=True)
+            print(f"flpcr-service: the watcher failed on {w.launcher_id.hex()[:12]}…", flush=True)
+            traceback.print_exc()
+
+
+def alert_overdue(watchers, sink) -> None:
+    """Alerts on each distributor no check has finished on for too long (`Watcher.overdue`)."""
+    for w in watchers:
+        try:
+            w.start()
+            late = w.overdue()
+            if late is not None:
+                sink(late)
+        except Exception:  # noqa: BLE001
             traceback.print_exc()
 
 
@@ -436,17 +447,28 @@ def main() -> int:
             traceback.print_exc()
             time.sleep(30)
 
+    def watchers():
+        return [w for w in [watcher, *(h.watcher for h in list(fleet.hosted.values()))] if w is not None]
+
+    def overdue_loop():  # its own thread: the loop below may be what is stuck
+        while True:
+            try:
+                alert_overdue(watchers(), sink)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+            time.sleep(60)
+
+    if sink is not None:
+        threading.Thread(target=overdue_loop, daemon=True).start()
     passes = 0
     while True:
         passes += 1
         try:
             fleet.step(discover=passes % discover_every == 0, log=lambda m: print(m, flush=True))
-            if watcher is not None:
-                sink(watcher.check())
-            if fleet.watcher_factory is not None:
-                watch_all(list(fleet.hosted.values()), sink)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+        if sink is not None:  # also after a pass that failed: the roots posted before it still need checking
+            watch_all(watchers(), sink)
         time.sleep(loop_seconds)
 
 

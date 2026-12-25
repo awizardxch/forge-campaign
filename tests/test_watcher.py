@@ -18,12 +18,13 @@ try:
     from chia_wallet_sdk import SecretKey
 
     from flpcr.chain.driver import HEIGHT_WINDOW
+    from flpcr.chain.node_reader import NodeTrails
     from flpcr.chain.sim import SimWorld
     from flpcr.manifest import manifest_hash
     from flpcr.service.chain import SimChain
     from flpcr.service.core import CampaignService, OperatorKey
     from flpcr.service import watcher as watcher_module
-    from flpcr.service.watcher import (MATCH, MISMATCH, NO_PENDING, UNVERIFIABLE, AlertSink, Watcher,
+    from flpcr.service.watcher import (MATCH, MISMATCH, NO_PENDING, UNCHECKED, UNCHECKED_AFTER, UNVERIFIABLE, AlertSink, Watcher,
                                        manifest_lookup, publish_manifest)
 
     HAVE_CHAIN = True
@@ -328,13 +329,127 @@ class TestDelivery(WatcherTest):
         from flpcr.service.main import watch_all
 
         def host(check):
-            return types.SimpleNamespace(launcher_id=bytes(32), watcher=types.SimpleNamespace(check=check))
+            return types.SimpleNamespace(launcher_id=b"\xab" * 32, check=check)
         seen = []
         hosted = [host(mock.Mock(side_effect=KeyError("pool"))), host(mock.Mock(side_effect=NodeTrails("behind"))),
-                  types.SimpleNamespace(launcher_id=bytes(32), watcher=None), host(lambda: "wrong root")]
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                  host(lambda: "wrong root")]
+        with contextlib.redirect_stdout(io.StringIO()) as printed, contextlib.redirect_stderr(io.StringIO()):
             watch_all(hosted, seen.append)
         self.assertEqual(seen, ["wrong root"])
+        self.assertIn("abababababab… not checked this pass: behind", printed.getvalue())
+
+
+class TestUnchecked(WatcherTest):
+    """A check that cannot finish has no verdict, and must not pass for one."""
+
+    def setUp(self):
+        super().setUp()
+        self.now, self.behind = 1000.0, False
+        self.x = self.watcher(source_for=self.source)
+        self.x.clock = lambda: self.now
+
+    def source(self, campaigns):
+        if self.behind:
+            raise NodeTrails("the holders are not read yet")
+        return self.src
+
+    def fail(self, error=NodeTrails):  # noqa: A003
+        with self.assertRaises(error):
+            self.x.check()
+
+    def test_a_new_root_is_not_checked_yet_and_then_overdue(self):
+        self.assertIsNone(self.x.last)
+        self.assertEqual(self.x.check().status, NO_PENDING)
+        peak = self.x.last.peak
+        self.post(self.honest)
+        self.behind = True
+        self.now += 60
+        self.fail()
+        self.assertEqual((self.x.last.status, self.x.last.root_id), (UNCHECKED, 1))
+        self.assertEqual(self.x.last.alert()["text"].split(";")[0], "root 1: not checked yet")
+        self.now += UNCHECKED_AFTER - 61
+        self.assertIsNone(self.x.overdue())
+        self.now += 1
+        late = self.x.overdue()
+        self.assertEqual((late.status, late.root_id, late.checked_at_peak, late.should_alert), (UNCHECKED, 1, peak, True))
+        self.assertEqual(late.blocks_remaining, late.activates_at - peak - 48)  # 900 s of blocks since that check
+        text = watcher_module.discord_message(late.alert())["content"]
+        for part in ("not being checked", "root 1", "15 minutes", "the holders are not read yet", "Nothing is known to be wrong"):
+            self.assertIn(part, text)
+        self.behind = False
+        self.assertEqual(self.x.check().status, MATCH)
+        self.assertIsNone(self.x.overdue())
+        self.assertEqual(self.x.last.status, MATCH)
+
+    def test_a_chain_that_cannot_be_read_is_overdue_too(self):
+        self.post(self.honest)
+        self.x.check()
+        with mock.patch.object(self.x, "resynced", side_effect=NodeTrails("coin ab… was spent")):
+            self.fail()
+            self.assertEqual(self.x.last.status, MATCH)
+            self.now += UNCHECKED_AFTER
+            self.fail()
+        late = self.x.last
+        self.assertEqual((late.status, late.root_id), (UNCHECKED, None))
+        self.assertIn("new roots are not being checked", late.alert()["text"])
+
+    def test_a_root_with_its_verdict_is_not_reported_again(self):
+        self.post(self.honest)
+        self.x.check()
+        self.behind = True
+        for _ in range(3):
+            self.now += UNCHECKED_AFTER - 1
+            self.fail()
+            self.assertIsNone(self.x.overdue())
+            self.assertEqual(self.x.last.status, MATCH)
+
+    def test_with_nothing_pending_a_failed_check_leaves_nothing_unseen(self):
+        self.post(self.honest)
+        self.x.check()
+        self.w.advance_to(self.w.state().pending.activates_at + 1)
+        self.w.claim(self.honest, self.c.id, "alice")  # the first spend after the window activates it
+        self.assertIsNone(self.w.state().pending)
+        self.behind = True
+        self.now += UNCHECKED_AFTER
+        self.fail()
+        self.assertEqual(self.x.last.status, NO_PENDING)
+
+    def test_a_check_that_never_returns_is_overdue(self):
+        self.x.start()
+        self.now += UNCHECKED_AFTER
+        self.assertIn("no check has finished", self.x.overdue().reasons[0])
+        self.x.start()
+        self.assertIsNotNone(self.x.overdue())
+
+    def test_another_errors_text_is_not_published(self):
+        with mock.patch.object(self.x, "resynced", side_effect=ValueError("https://node/secret-key")):
+            self.fail(ValueError)
+        self.now += UNCHECKED_AFTER
+        self.assertIn("ValueError", json.dumps(self.x.last.alert()))
+        self.assertNotIn("secret-key", json.dumps(self.x.last.alert()))
+
+    def test_one_alert_each_time_checks_stop(self):
+        from flpcr.service.main import alert_overdue
+        sent, lines = [], types.SimpleNamespace(write=lambda s: None, flush=lambda: None)
+        sink = AlertSink(out=lines)
+        broken = types.SimpleNamespace(start=mock.Mock(side_effect=KeyError("x")))
+
+        def tick():
+            with contextlib.redirect_stderr(io.StringIO()):
+                alert_overdue([broken, self.x], lambda r: sent.append(sink(r)))
+        tick()
+        self.now += UNCHECKED_AFTER
+        tick()
+        self.now += 60
+        tick()
+        self.assertEqual(sent, [True, False])
+        self.x.check()
+        tick()
+        self.w.advance_to(self.w.h + 1)
+        self.x.check()
+        self.now += UNCHECKED_AFTER
+        tick()
+        self.assertEqual(sent, [True, False, True])
 
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")

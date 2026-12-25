@@ -25,6 +25,10 @@ A check is one pass:
      it alerts, and prepares no remedy.
    * `NO_PENDING`: nothing to check.
 
+   A check that cannot finish has no verdict. `Watcher.last` then says `UNCHECKED` for a new root
+   instead of the verdict on the one before it, and once `UNCHECKED_AFTER` seconds pass without a
+   check, `Watcher.overdue` is an alert: a wrong root would be going unseen.
+
 4. On a mismatch the watcher prepares, but never signs or pushes, the remedy for its role
    through the driver (`LeafCall` / `prepare`):
 
@@ -56,7 +60,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -73,6 +77,9 @@ from ..nft_files import FilesDiffer
 from .core import campaigns_from, chain_root_ids
 
 MATCH, MISMATCH, UNVERIFIABLE, NO_PENDING = "MATCH", "MISMATCH", "UNVERIFIABLE", "NO_PENDING"
+UNCHECKED = "UNCHECKED"  # no check has finished on it yet: never a verdict `check` returns
+UNCHECKED_AFTER = 900  # seconds without a finished check before that is an alert (a mainnet window is about 70 minutes)
+BLOCK_SECONDS = 18.75
 ROLES = ("observer", "disputer", "guardian", "admin")
 ZERO = bytes(32).hex()
 MAX_ALERT_HOLDERS = 50
@@ -142,10 +149,11 @@ class Report:
     rotation: Optional[dict] = None
     earlier: List[dict] = field(default_factory=list)  # earlier roots that did not replay
     remedy: Optional[Remedy] = None
+    checked_at_peak: Optional[int] = None  # UNCHECKED: the height of the last check that finished
 
     @property
     def should_alert(self) -> bool:
-        return (self.status in (MISMATCH, UNVERIFIABLE) or self.dispute is not None or self.rotation is not None
+        return (self.status in (MISMATCH, UNVERIFIABLE, UNCHECKED) or self.dispute is not None or self.rotation is not None
                 or bool(self.earlier))
 
     def to_json(self) -> dict:
@@ -156,14 +164,16 @@ class Report:
     def key(self) -> str:
         """Identifies what an alert is about, so a loop sends each one once."""
         return json.dumps([self.launcher_id, self.status, self.root_id, self.posted and self.posted.get("root"),
-                           self.dispute, self.rotation, [e["root_id"] for e in self.earlier]], sort_keys=True)
+                           self.dispute, self.rotation, [e["root_id"] for e in self.earlier], self.checked_at_peak], sort_keys=True)
 
     def alert(self) -> dict:
         """The webhook payload: what is wrong, how long is left, what was prepared."""
         holders = self.holders or []
         summary = {MATCH: "the pending root replays", NO_PENDING: "no root pending",
-                   MISMATCH: "the pending root does not replay", UNVERIFIABLE: "the pending root could not be checked"}
+                   MISMATCH: "the pending root does not replay", UNVERIFIABLE: "the pending root could not be checked", UNCHECKED: "not checked yet"}
         text = f"root {self.root_id}: {summary[self.status]}"
+        if self.status == UNCHECKED and self.root_id is None:
+            text = "new roots are not being checked"
         if self.blocks_remaining is not None and self.status != NO_PENDING:
             text += f"; {self.blocks_remaining} blocks before it activates" if self.dispute is None else "; frozen by a dispute"
         return {
@@ -312,7 +322,44 @@ class Watcher:
         self._got: Optional[Resynced] = None
         self._clvm: Optional[Clvm] = None
         self._files: Dict[str, dict] = {}  # manifest hash -> the NFT records it carries
-        self.last: Optional[Report] = None  # the latest check, for the service's /api/v1/watch
+        self.clock = time.monotonic
+        self._last: Optional[Report] = None  # the latest check that finished
+        self._waiting: Optional[Report] = None  # UNCHECKED: a pending root seen on chain that no check has finished on
+        self._ok_at: Optional[float] = None  # when nothing was last left unchecked (first: when watching began)
+        self._ok_peak: Optional[int] = None
+        self._why: Optional[str] = None  # why the last try did not finish
+
+    # what is unchecked -------------------------------------------------------------------
+
+    @property
+    def last(self) -> Optional[Report]:
+        """What the service's /api/v1/watch says: the latest verdict, unless there is something newer it is not about."""
+        return self.overdue() or self._waiting or self._last
+
+    def start(self) -> None:
+        """Starts the `overdue` clock, unless it runs already."""
+        if self._ok_at is None:
+            self._ok_at = self.clock()
+
+    def overdue(self) -> Optional[Report]:
+        """An `UNCHECKED` report to alert on when no check has finished for `UNCHECKED_AFTER` seconds, else None. It reads
+        only what is held here, so it answers while a check hangs. Its root id is None when the chain could not be read
+        far enough to say whether a root is pending."""
+        since, waiting, peak, why = self._ok_at, self._waiting, self._ok_peak, self._why
+        if since is None or self.clock() - since < UNCHECKED_AFTER:
+            return None
+        late = self.clock() - since
+        out = replace(waiting) if waiting else Report(UNCHECKED, self.network, self.launcher_id.hex(), peak or 0, self.role)
+        out.checked_at_peak = peak
+        if out.blocks_remaining is not None:  # as of when it was read: count down from there
+            now = (peak or 0) + int(late / BLOCK_SECONDS) if peak else out.peak
+            out.blocks_remaining = out.activates_at - max(out.peak, now)
+        out.reasons = [f"no check has finished for {late / 60:.0f} minutes"
+                       + (f" (since block {peak})" if peak else "") + ("; the last try: " + why if why else "")]
+        return out if self._ok_at == since else None  # a check finished meanwhile
+
+    def _nothing_unchecked(self, h: int) -> None:
+        self._waiting, self._why, self._ok_peak, self._ok_at = None, None, h, self.clock()
 
     # chain -------------------------------------------------------------------------------
 
@@ -449,6 +496,18 @@ class Watcher:
     # check -------------------------------------------------------------------------------
 
     def check(self) -> Report:
+        self.start()
+        try:
+            report = self._check()
+        except Exception as e:
+            # Only our own words are published: another error's text can hold an address with a key in it.
+            self._why = str(e) if isinstance(e, NodeTrails) else type(e).__name__
+            raise
+        self._last = report
+        self._nothing_unchecked(report.peak)
+        return report
+
+    def _check(self) -> Report:
         got = self.resynced()
         d = got.distributor
         st = d.chain_state
@@ -460,10 +519,11 @@ class Watcher:
                                 "before effective_at")
         pending = st.pending
         if pending is None:
+            self._last = replace(report)
+            self._nothing_unchecked(h)
             if st.active is not None:  # still replay what is claimable, for the record
                 self._replay(got, st.active.root_id, report)
                 report.reasons.clear()
-            self.last = report
             return report
         report.root_id = pending.root_id
         report.activates_at = pending.activates_at
@@ -477,6 +537,11 @@ class Watcher:
                   "manifest_hash": rec.get("manifest_hash", ZERO) if rec.get("root") == pending.root.hex() else ZERO,
                   "activates_at": pending.activates_at}
         report.posted = posted
+        known = self._last.posted if self._last is not None else None
+        if known and (known["root_id"], known["root"]) == (posted["root_id"], posted["root"]):
+            self._nothing_unchecked(h)  # it has its verdict already, and that one stands if this check cannot finish
+        else:
+            self._waiting = replace(report, status=UNCHECKED, notes=[])
 
         manifest = None
         if posted["manifest_hash"] != ZERO:
@@ -510,7 +575,6 @@ class Watcher:
             else:
                 report.status = MATCH
         report.remedy = self._remedy(report, h)
-        self.last = report
         return report
 
     # remedies ----------------------------------------------------------------------------
@@ -579,18 +643,21 @@ def is_discord(url: str) -> bool:
 def discord_message(payload: dict) -> dict:
     """An alert (`Report.alert`) as a message a guardian can act on: what is wrong, where, how long is left."""
     status, dispute, rotation = payload.get("status"), payload.get("dispute"), payload.get("rotation")
-    title = {MISMATCH: "🚨 A posted rewards root is WRONG", UNVERIFIABLE: "⚠️ A posted rewards root could not be checked"}.get(status)
+    title = {MISMATCH: "🚨 A posted rewards root is WRONG", UNVERIFIABLE: "⚠️ A posted rewards root could not be checked",
+             UNCHECKED: "⏳ Rewards roots are not being checked"}.get(status)
     if title is None:
         title = ("⚠️ An earlier rewards root does not replay" if payload.get("earlier") else "⚠️ A rewards root is disputed" if dispute
                  else "🔑 A rewards operator key change is waiting" if rotation else "Rewards watcher")
     lines = [f"**{title}**", str(payload.get("text", "")),
              f"Network: {payload.get('network')}", f"Distributor: `{payload.get('launcher_id')}`"]
     left = payload.get("blocks_remaining")
-    if status in (MISMATCH, UNVERIFIABLE) and dispute is None and left is not None:
-        lines.append(f"Time left to veto: about {left * 18.75 / 60:.0f} minutes ({left} blocks)" if left > 0
+    if status in (MISMATCH, UNVERIFIABLE, UNCHECKED) and dispute is None and left is not None:
+        lines.append(f"Time left to veto: about {left * BLOCK_SECONDS / 60:.0f} minutes ({left} blocks)" if left > 0
                      else "The dispute window has closed: this root can no longer be vetoed.")
     if status == MISMATCH and dispute is None and (left is None or left > 0):
         lines.append("**To stop it:** open the guardian lock on the Forge, Reward guardian tab, and propose a veto.")
+    if status == UNCHECKED:
+        lines.append("Nothing is known to be wrong, but a wrong root would not be noticed until checks finish again.")
     if payload.get("diff"):
         lines.append("Differs in: " + ", ".join(sorted({str(d.get("field")) for d in payload["diff"]})))
     if payload.get("holders_total"):
@@ -718,6 +785,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             traceback.print_exc()
             if args.once:
                 return 2
+            late = watcher.overdue()
+            if late is not None:
+                sink(late)
         time.sleep(args.every)
 
 
