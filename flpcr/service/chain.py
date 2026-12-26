@@ -285,6 +285,12 @@ class NodeChain:
             self._past_node.named = True
             return top - PEER_PEAK_MARGIN
 
+    def newest_height(self) -> int:
+        """The furthest the chain may be, to judge whether a spend signed for an earlier height still has
+        time to land: `spend_height`, less the margin it takes off the peers' block."""
+        h = self.spend_height()
+        return h + PEER_PEAK_MARGIN if self._past_node.named else h
+
     def root_height(self, max_age: float = STALE_SECONDS) -> int:
         """The usual node's own height for a root, refused (NodeBehind) when it is stale: `root_heights`
         says what then. A root pays for every block up to 32 below it (FLPCR_ROOT_MARGIN), from an LP crawl read through this same
@@ -457,6 +463,40 @@ class NodeChain:
         return coins
 
 
+# A pushed create or launch is given up once the node is this many blocks past the last one it could land
+# in, on this many looks running (coinset is several servers: one look may join a fresh peak to an old coin).
+EXPIRED_MARGIN = 6
+EXPIRED_LOOKS = 3
+
+
+class Expiry:
+    """Whether a pushed spend can no longer land. It must land before block `expires`.
+
+    Owner, 2026-12-26 (flpcr-mainnet): a launch was quoted at a height read from a node that trailed the
+    chain, so it expired minutes after it was signed. No mempool held it, and the service waited out its 30
+    minutes, refusing another launch in that asset."""
+
+    def __init__(self, chain, expires: Optional[int]):
+        self.chain, self.expires, self.looks = chain, expires, 0
+
+    def peak(self) -> Optional[int]:
+        """The node's block, read BEFORE the look for the coin, so a coin that landed is not missed."""
+        if self.expires is None:
+            return None
+        try:
+            return self.chain.peak()
+        except Exception:  # noqa: BLE001 -- a read error says nothing about the spend
+            return None
+
+    def check(self, peak: Optional[int], read_failed: bool) -> None:
+        """Called when the coin was not there. RuntimeError once the spend has certainly expired."""
+        past = peak is not None and not read_failed and peak >= self.expires + EXPIRED_MARGIN
+        self.looks = self.looks + 1 if past else 0
+        if self.looks >= EXPIRED_LOOKS:
+            raise RuntimeError(f"it had to land before block {self.expires:,} and did not, so it has expired "
+                               "and nothing was spent; create the campaign again")
+
+
 class SimChain:
     """The simulator as a chain: every push is a block."""
 
@@ -469,6 +509,9 @@ class SimChain:
 
     def spend_height(self, max_age: float = STALE_SECONDS) -> int:
         return self.peak()  # the simulator is the chain: never behind
+
+    def newest_height(self) -> int:
+        return self.peak()
 
     def root_height(self, max_age: float = STALE_SECONDS) -> int:
         return self.peak()

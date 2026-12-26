@@ -55,7 +55,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
-from chia_wallet_sdk import Address, CatSpend, Clvm, Coin, CoinSpend, PublicKey, SecretKey, Signature, Spend, standard_puzzle_hash
+from chia_wallet_sdk import (
+    Address, Cat, CatInfo, CatSpend, Clvm, Coin, CoinSpend, LineageProof, PublicKey, SecretKey, Signature, Spend, standard_puzzle_hash,
+)
 
 from ..chain.driver import HEIGHT_WINDOW
 from ..chain.nfts import collection_id
@@ -223,6 +225,46 @@ def _int(body: dict, key: str, default=None) -> Optional[int]:
 
 
 FORGE_ROLES = ("admin", "dev")  # the router's roles (api/_adminSession.js rolesFor)
+
+
+MAX_XCH_COINS = 200  # the most XCH coins, and coins of the reward CAT, the create page spends
+MAX_CAT_COINS = 10
+
+
+def coin_counts(body: dict) -> Tuple[int, int]:
+    """How many XCH coins, and coins of the reward CAT, the creator says its spends hold
+    (`xch_coins`, `cat_coins`; one each when it does not say). They only size the network fee, and
+    the create measures the bundle itself, so a wrong count costs the creator a refusal at most."""
+    out = []
+    for name, most in (("xch_coins", MAX_XCH_COINS), ("cat_coins", MAX_CAT_COINS)):
+        n = body.get(name)
+        if n is None:
+            n = 1
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= most:
+            raise ValueError(f"{name} is a whole number from 0 to {most}")
+        out.append(max(1, n))
+    return out[0], out[1]
+
+
+def extra_coins_cost(d, xch: int, cats: int) -> int:
+    """What `xch` more XCH coins and `cats` more coins of the reward CAT add to a bundle, each a
+    standard spend with no conditions (it joins whole, as the create page spends it)."""
+    pk = CampaignIntake._STAND_IN.public_key()
+    ph = standard_puzzle_hash(pk)
+    amount = 2**62  # as long as an amount gets, so the count never comes out short
+    clvm = Clvm()
+    cost = 0
+    if xch > 0:
+        clvm.spend_standard_coin(Coin(bytes([1]) * 32, ph, amount), pk, clvm.delegated_spend([]))
+        cost += xch * d.spend_cost(list(clvm.coin_spends()))
+    if cats > 0 and d.is_cat:
+        info = CatInfo(d.cfg.reward_asset, None, ph)
+        parent = Coin(bytes([1]) * 32, info.puzzle_hash(), amount)
+        cat = Cat(Coin(parent.coin_id(), info.puzzle_hash(), amount), LineageProof(parent.parent_coin_info, ph, amount), info)
+        clvm = Clvm()
+        clvm.spend_cats([CatSpend(cat, clvm.standard_spend(pk, clvm.delegated_spend([])))])
+        cost += cats * d.spend_cost(list(clvm.coin_spends()))
+    return cost
 
 
 class CampaignIntake:
@@ -407,7 +449,9 @@ class CampaignIntake:
             raise NotRoutable(f"this service cannot read the holders of {campaign.kind.name} campaigns")
         try:
             check(campaign)
-        except (NodeTrails, ValueError) as e:
+        except NodeTrails as e:  # the target is fine, its holders are still being read: ask again
+            raise LeaseBusy(str(e), 20) from e
+        except ValueError as e:
             raise NotRoutable(str(e)) from e
 
     def cat_policy(self, asset: bytes) -> Optional[CatPolicy]:
@@ -465,11 +509,12 @@ class CampaignIntake:
         if svc.s is None:
             raise ValueError("booting: resyncing from chain")
         self.check_gate()
+        coins = coin_counts(body)
         if not svc.write_lock.acquire(timeout=10):
             raise LeaseBusy("the distributor is being spent; retry shortly", 20)
         try:
             svc.follow()  # quote on the singleton as it is on chain, not as this service last moved it
-            h = svc.chain.peak()
+            h = svc.chain.spend_height()  # as a claim: the peers say it while the node trails
             campaign = self.campaign_from(body, h)
             proof = gate_proof_of(body)
             try:
@@ -482,7 +527,7 @@ class CampaignIntake:
             lease = self.lease.take(qid, coin_id, self.lease_seconds)
             q = self.quotes[qid] = Quote(qid, campaign, h, coin_id, lease.expires_at, gate_proof=proof)
             self.price(q, h)
-            q.network_fee = self.estimate_network_fee(q)
+            q.network_fee = self.estimate_network_fee(q, *coins)
         finally:
             svc.write_lock.release()
         return self.describe(q)
@@ -491,11 +536,12 @@ class CampaignIntake:
     # shape (a standard puzzle, these conditions), never by whose key it is.
     _STAND_IN = SecretKey.from_seed(bytes([0x5e]) * 32).derive_synthetic()
 
-    def estimate_network_fee(self, q: Quote) -> int:
+    def estimate_network_fee(self, q: Quote, xch_coins: int = 1, cat_coins: int = 1) -> int:
         """The network fee for this create, from a stand-in of the bundle the create will push: the
         singleton's spend, the router's, and two creator coins (a CAT deposit adds a ring spend). A
         quarter over, rounded up to a millionth of an XCH, so a wallet that picks one more coin still
-        clears the node's floor."""
+        clears the node's floor. `xch_coins` and `cat_coins` are what the creator says it spends
+        (`coin_counts`): each one past those the stand-in holds adds its own cost."""
         svc, c = self.service, q.campaign
         d = svc.d
         router_ph = self.router_ph or d.cfg.router_ph
@@ -520,6 +566,7 @@ class CampaignIntake:
             cost = d.spend_cost(stand_in) * 4
         if c.reward_asset != XCH:
             cost += d.spend_cost(stand_in[1:2])
+        cost += extra_coins_cost(d, xch_coins - 2, cat_coins - 1)
         fee = max(MIN_FEE, FEE_PER_COST * cost) * 5 // 4
         return -(-fee // 1_000_000) * 1_000_000
 
@@ -717,7 +764,7 @@ class CampaignIntake:
                 self.lease.release(q.id)
                 svc.follow()  # another builder may have spent it: resync before the next quote
                 raise Requote("the singleton moved since the quote; re-quote and sign again")
-            h = svc.chain.peak()
+            h = svc.chain.newest_height()
             if h >= q.h + HEIGHT_WINDOW - H_MARGIN:
                 self.lease.release(q.id)
                 raise Requote("the quote's height is too old for the create spend; re-quote")
@@ -746,7 +793,7 @@ class CampaignIntake:
                 successor = d.successor_coin(prepared)
                 self.lease.pin(q.id)
                 try:
-                    svc.chain.push(all_spends, signature)
+                    svc.chain.push(all_spends, signature, peers=True)
                 except PushRefused as e:
                     self.lease.release(q.id)
                     q.status, q.detail = "failed", str(e)
@@ -758,7 +805,7 @@ class CampaignIntake:
         finally:
             svc.write_lock.release()
         try:
-            at = svc._wait(successor.coin_id(), wait, poll)
+            at = svc._wait(successor.coin_id(), wait, poll, expires=q.h + HEIGHT_WINDOW)
         except RuntimeError as e:
             self.router_coins.release(router_coin)
             q.status, q.detail = "failed", f"not confirmed: {e}"

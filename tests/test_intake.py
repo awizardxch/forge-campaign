@@ -201,14 +201,28 @@ class TestXchCreate(unittest.TestCase):
             raise NotReady("still reading this collection")
         x.svc.source_for = lambda cs: None
         x.svc.source_for.check = check
-        with self.assertRaisesRegex(ValueError, "not routable: still reading"):
-            x.intake.quote(x.request(**ask))
-        with self.assertRaisesRegex(ValueError, "not routable: still reading"):
-            x.intake.quote(x.request(kind="CAT_HOLD", target=ASSET.hex()))
+        for body in (x.request(**ask), x.request(kind="CAT_HOLD", target=ASSET.hex())):
+            with self.assertRaisesRegex(LeaseBusy, "still reading") as told:  # the page waits and asks again
+                x.intake.quote(body)
+            self.assertEqual(told.exception.retry_after, 20)
         self.assertEqual(asked, [b"\xdd" * 32, ASSET])
         self.assertFalse(x.svc.lease.busy())
         x.intake.quote(x.request())  # an LP campaign asks nothing of it
         self.assertEqual(len(asked), 2)
+
+    def test_the_coins_the_creator_spends_size_the_network_fee(self):
+        x = self.x
+
+        def fee(**coins):
+            x.clock.t += 121
+            return x.intake.quote(x.request(**coins))["network_fee"]
+        one = fee()
+        self.assertEqual(fee(xch_coins=1, cat_coins=0), one)
+        self.assertEqual(fee(xch_coins=2), one, "the stand-in holds two already")
+        self.assertGreater(fee(xch_coins=60), one)
+        for bad in ({"xch_coins": 201}, {"cat_coins": 11}, {"xch_coins": -1}, {"cat_coins": "5"}, {"xch_coins": True}):
+            with self.assertRaisesRegex(ValueError, "is a whole number from 0 to"):
+                fee(**bad)
 
     def test_nft_quotes(self):
         x = self.x

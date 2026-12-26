@@ -273,6 +273,10 @@ class TestHeights(Base):
     def test_a_trailing_node_gives_way_to_the_peers(self):
         self.assertEqual(self.chain(node_at(1000, age=600), self.peak(1028)).spend_height(), 1016)
 
+    def test_the_newest_height_never_understates_a_trailing_node(self):
+        self.assertEqual(self.chain(node_at(1000, age=600), self.peak(1028)).newest_height(), 1028)
+        self.assertEqual(self.chain(node_at(1000), self.peak(1008)).newest_height(), 1000)
+
     def test_a_node_that_does_not_answer_gives_way_too(self):
         chain = NodeChain(NodeSet("https://api.coinset.org", opener=Source(), sleep=lambda s: None), peers=self.peers(self.peak(1028)))
         self.assertEqual(chain.spend_height(), 1016)

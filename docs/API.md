@@ -152,6 +152,10 @@ the reward (1000 to a CAT token), `null` when no floor can be set; `source` is `
 
 ### `GET /api/v1/launch/terms/<asset>`, `POST /api/v1/launch/quote`, `POST /api/v1/launch/create`
 
+Both this quote and the create quote take `xch_coins` (at most 200) and `cat_coins` (at most 10): how
+many coins the creator's spends will hold, which size `network_fee`. Left out, one of each is assumed.
+A target whose holders are still being read answers 503 with `retry_after`.
+
 The first campaign of a CAT with no distributor launches it (flpcr/service/launch.py). The terms are
 `/router-rules`' for that asset plus `distributor` (the canonical launcher, or null). The quote takes
 the create quote's body plus `reward_asset`, `funding_coin` (an unspent XCH coin at the creator's

@@ -55,7 +55,7 @@ from ..router import XCH, NotRoutable
 from .chain import PushRefused
 from .core import FEE_PER_COST, MIN_FEE
 from .http import puzzle_hash_of
-from .intake import H_MARGIN, MODE_CREATE, CampaignIntake, Moved, Quote, Requote, _hex, gate_proof_of
+from .intake import H_MARGIN, MODE_CREATE, CampaignIntake, Moved, Quote, Requote, _hex, coin_counts, extra_coins_cost, gate_proof_of
 from .lease import LEASE_SECONDS, LeaseBusy, SingletonLease
 
 OP_CREATE_COIN = 51
@@ -136,11 +136,12 @@ class LaunchIntake:
         asset = _hex(body.get("reward_asset") or "")
         if len(asset) != 32:
             raise ValueError("reward_asset is a 32-byte asset id (00…00 for XCH)")
+        coins = coin_counts(body)
         canonical = fleet.canonical(asset)
         if canonical is not None:
             raise Moved(f"this reward asset already has a distributor: quote a create on {canonical.hex()}", canonical)
         creator = puzzle_hash_of(str(body.get("creator") or ""))
-        h = fleet.chain.peak()
+        h = fleet.chain.spend_height()  # as a claim: the peers say it while the node trails
         puzzles = fleet.puzzles_factory()
         funding = self._funding(body, creator)
         launcher_id = Coin(funding.coin_id(), Constants.singleton_launcher_hash(), 1).coin_id()
@@ -166,7 +167,7 @@ class LaunchIntake:
         q = Quote(qid, campaign, h, d.coin.coin_id(), self.clock() + self.lease_seconds, gate_proof=proof)
         intake.price(q, h)
         lq = LaunchQuote(q, d, funding, seed, d.coin, intake)
-        q.network_fee = self.estimate_network_fee(lq)
+        q.network_fee = self.estimate_network_fee(lq, *coins)
         lq.launch = {
             "launcher_id": launcher_id.hex(), "funding_coin": funding.coin_id().hex(),
             "seed_coin": seed.coin.coin_id().hex() if seed else None,
@@ -197,10 +198,11 @@ class LaunchIntake:
 
     _STAND_IN = SecretKey.from_seed(bytes([0x5f]) * 32).derive_synthetic()
 
-    def estimate_network_fee(self, lq: LaunchQuote) -> int:
+    def estimate_network_fee(self, lq: LaunchQuote, xch_coins: int = 1, cat_coins: int = 1) -> int:
         """The launch bundle's network fee from a stand-in of it: the funding coin, the launcher,
         the eve's init + create (with a stand-in CAT ring for a CAT), the router; a quarter over,
-        rounded up to a millionth of an XCH (as CampaignIntake.estimate_network_fee)."""
+        rounded up to a millionth of an XCH (as CampaignIntake.estimate_network_fee). Each coin the
+        creator spends past the funding coin and the seed adds its own cost."""
         d, c, q = lq.d, lq.quote.campaign, lq.quote
         clvm = Clvm()
         pk = self._STAND_IN.public_key()
@@ -231,6 +233,7 @@ class LaunchIntake:
             cost = d.spend_cost(stand_in) * 6
         finally:
             d._rewind(mark)
+        cost += extra_coins_cost(d, xch_coins - 1, cat_coins - 1)
         fee = max(MIN_FEE, FEE_PER_COST * cost) * 5 // 4
         return -(-fee // 1_000_000) * 1_000_000
 
@@ -308,7 +311,7 @@ class LaunchIntake:
         pushed = False
         router_coin = None
         try:
-            h = fleet.chain.peak()
+            h = fleet.chain.newest_height()
             if h >= q.h + HEIGHT_WINDOW - H_MARGIN:
                 raise Requote("the quote's height is too old for the launch spend; re-quote")
             spends, sig = _bundle(Clvm(), body.get("spend_bundle"))
@@ -339,7 +342,7 @@ class LaunchIntake:
             signature = Signature.aggregate([sig, fleet.sign_router(router)])
             successor = d.successor_coin(prepared)
             try:
-                fleet.chain.push(all_spends, signature)
+                fleet.chain.push(all_spends, signature, peers=True)
             except PushRefused as e:
                 q.status, q.detail = "failed", str(e)
                 raise ValueError(f"the chain refused the launch: {e}") from e
@@ -352,7 +355,7 @@ class LaunchIntake:
                     if self.pushing.get(asset) == q.id:
                         del self.pushing[asset]
         try:
-            at = fleet.wait_for(successor.coin_id(), wait, poll)
+            at = fleet.wait_for(successor.coin_id(), wait, poll, expires=q.h + HEIGHT_WINDOW)
         except RuntimeError as e:
             fleet.router_coins.release(router_coin)
             q.status, q.detail = "failed", f"not confirmed: {e}"
