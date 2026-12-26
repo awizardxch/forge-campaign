@@ -313,7 +313,12 @@ class CampaignService:
             raise ValueError("no such campaign on this distributor (reclaimed already?)")
         opens = camp.end + camp.claim_window
         if h < opens:
-            raise ValueError(f"the campaign's claim window is open until height {opens:,}")
+            # A final root that came late moves the opening on (revision 2), and is known already:
+            # name that height, not the earlier one. Before a root covers the end it can still move.
+            covered = any(r is not None and r.end >= camp.end for r in (st.active, st.pending))
+            until = max(opens, st.reclaim_opens(campaign_id, reclaim_grace) or 0) if covered else opens
+            settled = reclaim_grace is None or (covered and st.dispute is None)
+            raise ValueError(f"the campaign's claim window is open until {'' if settled else 'at least '}height {until:,}")
         if st.dispute is not None:
             raise ValueError("a dispute is open: a reclaim waits until it is resolved")
         # As the leaf's prologue sees it: a pending root past its activation is the active one.
