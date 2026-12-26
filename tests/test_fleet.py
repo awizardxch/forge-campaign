@@ -65,7 +65,7 @@ class HeldChain(SimChain):
         self.hold = False
         self.held = []
 
-    def push(self, spends, signature):
+    def push(self, spends, signature, peers=False):
         if not self.hold:
             return super().push(spends, signature)
         self.held.append((list(spends), signature))
@@ -210,10 +210,10 @@ class FleetWorld:
         q = (fleet or self.fleet).launches.quote(body)
         return q, funding, seed
 
-    def launch_bundle(self, creator, q, funding, seed, leave=None, drop=None, pay=None):
+    def launch_bundle(self, creator, q, funding, seed, leave=None, drop=None, pay=None, more=()):
         """The creator's spends for a launch quote. `drop` names a launch condition to leave out
         (refusal tests): "hint", "announcement", "reserve". `pay`: mojos to the operator for the
-        roots (default: what the quote asks)."""
+        roots (default: what the quote asks). `more`: further coins of the CAT, each joining whole."""
         pay = q.get("operator_fee", 0) if pay is None else pay
         clvm = Clvm()
         launch = q["launch"]
@@ -235,12 +235,13 @@ class FleetWorld:
         conds += [[51, creator.puzzle_hash, funding.amount - 1 - deposit - fee - pay], [52, fee]]
         clvm.spend_standard_coin(funding, creator.pk, clvm.delegated_spend([to_program(clvm, c) for c in conds]))
         if is_cat:
-            leave = amount if leave is None else leave
+            leave = amount - sum(c.coin.amount for c in more) if leave is None else leave
             inner = [[51, creator.puzzle_hash, seed.coin.amount - leave, [creator.puzzle_hash]]]
             if drop != "reserve":
                 inner.insert(0, [51, reserve_ph, 0, [reserve_ph]])
             clvm.spend_cats([CatSpend(seed, clvm.standard_spend(creator.pk, clvm.delegated_spend(
-                [to_program(clvm, c) for c in inner])))])
+                [to_program(clvm, c) for c in inner]))),
+                *(CatSpend(c, clvm.standard_spend(creator.pk, clvm.delegated_spend([]))) for c in more)])
         spends = list(clvm.coin_spends())
         return {"quote": q["quote"], "spend_bundle": bundle_json(spends, self.sign(creator, spends))}
 
@@ -685,6 +686,82 @@ class TestFirstUseLaunch(unittest.TestCase):
         with self.assertRaises(Moved) as e:
             fx.launch_quote(fx.creator(), ASSET_A)
         self.assertEqual(e.exception.distributor, lid)
+
+    # Owner, 2026-12-26 (flpcr-mainnet): a launch was quoted while coinset's node trailed the chain, and
+    # could no longer land minutes after it was signed.
+    def _pushed_but_held(self, fx, run):
+        """`run` pushes into a mempool that never lands it; each look at the peak is ten blocks on."""
+        chain = fx.chain
+        real, peaks, held = chain.peak, [], []
+
+        def peak():
+            if held:
+                peaks.append(1)
+            return real() + 10 * len(peaks)
+        with mock.patch.object(chain, "peak", peak), \
+                mock.patch.object(chain, "push", lambda *a, **kw: held.append(a) or {"success": True}):
+            with self.assertRaisesRegex(ValueError, "expired and nothing was spent"):
+                run()
+        self.assertEqual(len(held), 1)
+        self.assertLess(len(peaks), 12, "it does not wait out its half hour")
+
+    def test_a_launch_that_can_no_longer_land_is_given_up_and_may_be_made_again(self):
+        fx = self.fx
+        creator = fx.creator()
+        q, f, s = fx.launch_quote(creator, ASSET_A)
+        bundle = fx.launch_bundle(creator, q, f, s)
+        self._pushed_but_held(fx, lambda: fx.fleet.launches.create(bundle, wait=60, poll=0))
+        self.assertTrue(fx.unspent(f.coin_id()))
+        self.assertEqual(fx.fleet.launches.pushing, {})
+        _, out = fx.launch(creator, ASSET_A, amount=1_000_001)
+        self.assertEqual(out["status"], "created", out)
+
+    def test_a_create_that_can_no_longer_land_is_given_up_and_may_be_made_again(self):
+        fx = self.fx
+        fx.launch(fx.creator(), ASSET_A)
+        svc = fx.fleet.hosted[fx.fleet.canonical(ASSET_A)]
+        creator = fx.creator()
+
+        def bundle(amount):
+            q = svc.intake.quote(fx.request(creator, ASSET_A, amount=amount))
+            return fx.cat_create_bundle(creator, q, ASSET_A)
+        held = bundle(1_000_000)
+        self._pushed_but_held(fx, lambda: svc.intake.create(held, wait=60, poll=0))
+        self.assertEqual(svc.intake.create(bundle(1_000_001), wait=5, poll=0)["status"], "created")
+
+    def test_a_launch_is_quoted_and_sent_past_a_node_that_trails(self):
+        fx = self.fx
+        for _ in range(60):
+            fx.w.sim.create_block()
+        real, sent = type(fx.chain).push, []
+
+        def push(chain, spends, signature, peers=False):
+            sent.append(peers)
+            return real(chain, spends, signature)
+        tip = fx.w.sim.height()
+        with mock.patch.object(type(fx.chain), "peak", lambda chain: chain.sim.height() - 40), \
+                mock.patch.object(type(fx.chain), "spend_height", lambda chain: chain.sim.height()), \
+                mock.patch.object(type(fx.chain), "newest_height", lambda chain: chain.sim.height()), \
+                mock.patch.object(type(fx.chain), "push", push):
+            q, out = fx.launch(fx.creator(), ASSET_A)
+        self.assertEqual(out["status"], "created", out)
+        self.assertGreaterEqual(q["fields"]["start"], tip + HEIGHT_WINDOW)
+        self.assertEqual(sent, [True], "given to the peers too")
+
+    def test_a_launch_from_many_reward_coins_is_quoted_what_it_needs(self):
+        # Owner, 2026-12-26: a mainnet launch from five reward coins was quoted 0.002755 XCH and needed 0.003395.
+        fx = self.fx
+        creator = fx.creator()
+        more = [fx.give_cat(creator, ASSET_A, 1_000 + i) for i in range(9)]
+        q, funding, seed = fx.launch_quote(creator, ASSET_A)
+        with self.assertRaisesRegex(ValueError, "this launch needs"):
+            fx.fleet.launches.create(fx.launch_bundle(creator, q, funding, seed, more=more), wait=5, poll=0)
+        short = q["network_fee"]
+        q, funding, seed = fx.launch_quote(creator, ASSET_A, amount=1_000_001, xch_coins=1, cat_coins=10)
+        self.assertGreater(q["network_fee"], short)
+        self.assertLess(q["network_fee"], 10**10, "what the page believes a quote up to (createFee.ts)")
+        out = fx.fleet.launches.create(fx.launch_bundle(creator, q, funding, seed, more=more), wait=5, poll=0)
+        self.assertEqual(out["status"], "created", out)
 
     def test_an_xch_launch_is_moved_to_the_primary(self):
         with self.assertRaises(Moved) as e:

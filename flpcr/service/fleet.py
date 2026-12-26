@@ -57,6 +57,7 @@ from ..chain.resync import ReadsDisagree, ResyncError
 from ..chain.signer import KeySigner
 from ..registry import pins_fingerprint
 from ..router import RouterRules
+from .chain import Expiry
 from .core import CampaignService, OperatorKey
 from .intake import CampaignIntake, RouterCoins
 from .launch import LaunchIntake
@@ -142,19 +143,22 @@ class Fleet:
     def sign_router(self, spends):
         return KeySigner.for_network([self.router_sk], self.network).sign(spends)
 
-    def wait_for(self, coin_id: bytes, wait: float, poll: float) -> int:
+    def wait_for(self, coin_id: bytes, wait: float, poll: float, expires: Optional[int] = None) -> int:
         # A node that fails a read (coinset answered HTTP 503 while the mempool was full, owner,
         # 2026-11-29) is asked again at the next poll: the bundle is already pushed, and the wait
         # ends only at its deadline, as a RuntimeError the caller cleans up after.
         deadline = time.time() + wait
         last_error = None
+        expiry = Expiry(self.chain, expires)  # `expires`: the block it had to land before
         while True:
+            peak, failed = expiry.peak(), False
             try:
                 at = self.chain.confirmed_at(coin_id)
             except Exception as e:  # noqa: BLE001 -- a read error is not the bundle's
-                at, last_error = None, e
+                at, last_error, failed = None, e, True
             if at:
                 return at
+            expiry.check(peak, failed)
             if time.time() > deadline:
                 more = f" (the node's last answer: {last_error})" if last_error is not None else ""
                 raise RuntimeError(f"not confirmed within {wait:.0f} s{more}")

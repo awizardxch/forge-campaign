@@ -65,7 +65,7 @@ from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
 from ..nft_traits import canonical, to_json as traits_json
 from .adopt import AdoptionRefused, Adoptions, adopt
 from ..chain.node_reader import NodeTrails
-from .chain import NodeBusy, PushRefused
+from .chain import Expiry, NodeBusy, PushRefused
 from .lease import SingletonLease
 
 # A pushed bundle the node no longer holds is pushed again (FlpcrService._wait_pushed): once this many
@@ -1390,21 +1390,24 @@ class CampaignService:
                     last_push = time.time()
             time.sleep(poll)
 
-    def _wait(self, coin_id: bytes, wait: float, poll: float, peers: bool = False) -> int:
+    def _wait(self, coin_id: bytes, wait: float, poll: float, peers: bool = False, expires: Optional[int] = None) -> int:
         # A node that fails a read (coinset answered HTTP 503 while the mempool was full, owner,
         # 2026-11-29) is asked again at the next poll: the bundle is already pushed, and the wait
         # ends only at its deadline, as a RuntimeError the caller cleans up after.
         deadline = time.time() + wait
         last_error = None
+        expiry = Expiry(self.chain, expires)  # `expires`: the block it had to land before
         while True:
+            peak, failed = expiry.peak(), False
             try:
                 at = self.chain.confirmed_at(coin_id)
             except Exception as e:  # noqa: BLE001 -- a read error is not the bundle's
-                at, last_error = None, e
+                at, last_error, failed = None, e, True
             if not at and peers and hasattr(self.chain, "landed_at"):  # a claim's coin, as in `_wait_pushed`
                 at = self.chain.landed_at(coin_id)
             if at:
                 return at
+            expiry.check(peak, failed)
             if time.time() > deadline:
                 more = f" (the node's last answer: {last_error})" if last_error is not None else ""
                 raise RuntimeError(f"not confirmed within {wait:.0f} s{more}")
