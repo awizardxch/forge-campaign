@@ -48,6 +48,8 @@ path above is also served per distributor:
     GET  /api/v1/launch/terms/<asset>    the router's terms for an asset with no distributor yet
     POST /api/v1/launch/quote            a first campaign that also launches its asset's distributor
     POST /api/v1/launch/create           the creator's signed launch bundle; the router co-signs
+    POST /api/v1/group/quote             one campaign in several reward coins (flpcr.service.group)
+    POST /api/v1/group/create            the creator's one signed bundle for the whole group
 
 and the bare `/api/v1/...` paths answer for the primary distributor, as before.
 """
@@ -255,6 +257,10 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                     return self.send_json(200, {"success": True, **fleet.launches.quote(body)})
                 if fleet is not None and full == "/api/v1/launch/create":
                     return self.send_json(200, {"success": True, **fleet.launches.create(body)})
+                if fleet is not None and full == "/api/v1/group/quote":
+                    return self.send_json(200, {"success": True, **fleet.groups.quote(body)})
+                if fleet is not None and full == "/api/v1/group/create":
+                    return self.send_json(200, {"success": True, **fleet.groups.create(body)})
                 if fleet is not None and full == "/api/v1/claims/joint":
                     if not fleet.booted:
                         return self.send_json(503, {"success": False, "error": "booting: resyncing from chain"})

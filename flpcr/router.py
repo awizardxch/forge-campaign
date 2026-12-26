@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from typing import Dict, FrozenSet, Iterable, Optional
+from typing import Dict, FrozenSet, Iterable, Optional, Tuple
 
 from .model import BLOCKS_PER_DAY, MIN_FEE_WINDOW, Campaign, Kind
 
@@ -248,7 +248,15 @@ def operator_fee(rules: "RouterRules", length: int, every: int) -> int:
     """What a campaign of `length` blocks prepays the operator for its roots: one post per `every`
     blocks (rounded up), plus the final root and one repost (EXTRA_POSTS), at `rules.post_fee` each;
     never under `rules.min_operator_fee`."""
-    if length <= 0:
+    return group_operator_fee(rules, [(length, every)])
+
+
+def group_operator_fee(rules: "RouterRules", parts: Iterable[Tuple[int, int]]) -> int:
+    """What one launch of several campaigns prepays the operator (issue 799): every campaign's posts,
+    since each distributor posts its own roots, and `rules.min_operator_fee` once for all of them.
+    `parts`: (length, every) of each campaign."""
+    parts = [(length, every) for length, every in parts if length > 0]
+    if not parts:
         return 0
-    posts = rules.post_fee * (-(-length // max(1, every)) + EXTRA_POSTS) if rules.post_fee > 0 else 0
+    posts = sum(-(-length // max(1, every)) + EXTRA_POSTS for length, every in parts) * max(0, rules.post_fee)
     return max(posts, rules.min_operator_fee)

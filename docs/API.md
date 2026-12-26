@@ -169,6 +169,28 @@ seed coin, `CREATE_COIN reserve 0 (reserve)`. The creator pays the launcher's mo
 bundle's network fee. Once a distributor for the asset exists, a launch quote or create answers 409
 with its launcher id; while another launch for the asset waits to confirm, 503 with `retry_after`.
 
+### `POST /api/v1/group/quote`, `POST /api/v1/group/create`
+
+One campaign paid in several reward coins, created by one signed bundle (`flpcr/service/group.py`). A distributor
+holds one reward asset, so on chain a group is one campaign per reward, each with its own id, Forge fee, claims and
+reclaim. `GET /api/v1/fleet` answers `max_group_rewards` (6) when the service takes groups.
+
+- **Quote body**: the shared terms of `POST /campaigns/quote` (creator, kind, target, collection, traits, start, end,
+  claim window, excluded addresses) and `rewards`, 2 to 6 of `{reward_asset, amount}`, each asset once. A reward with
+  no distributor yet is launched in the same bundle and also names a `funding_coin` (one of its own: two launchers
+  from one parent would be the same coin) and, for a CAT, a `seed_coin`.
+- **Quote answer**: `group`, `campaigns` (each as a single quote answers, with `operator_fee` 0), one `network_fee` and
+  one `operator_payment`.
+- **Operator fee**: the root posts of every campaign added up, and never under the minimum, which is charged once.
+- **Create body**: `{group, spend_bundle}`. The creator's spends send one consent per campaign, leave exactly each
+  deposit, pay the operator once and reserve the network fee.
+- **All or nothing**: one creator coin and one router coin send every message, and the chain refuses a bundle with a
+  message nobody receives. The campaigns' own quotes are never usable alone.
+- **Recognizing a group**: nothing is stored. Its campaigns share creator, kind, target, params hash, start, end and
+  claim window.
+- `409` with `requote` when a distributor moved or was launched meanwhile; `503` with `retry_after` while another
+  create is being confirmed (the same signed bundle may be sent again).
+
 ### `POST /campaigns/create`
 
 Body: `{ quote_id, creator_spend }`: the creator's signed spend from the quote, which supplies the
