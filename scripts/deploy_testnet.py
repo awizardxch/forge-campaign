@@ -553,8 +553,13 @@ def cmd_launch(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     # the wallet's role derivations. init needs no signature, so neither key signs the launch.
     router_ph = _ph_arg(args.router) if getattr(args, "router", None) else wallet.ph("router")
     engine_ph = _ph_arg(args.operator) if getattr(args, "operator", None) else wallet.ph("operator")
-    cfg = Config.testnet(launcher_id, reward_asset, net.dev_fee_ph, net.admin_ph, wallet.ph("guardian"), router_ph,
-                         reclaim_grace=args.reclaim_grace)  # set: a revision 2 distributor
+    # A lock's address makes that lock the guardian: this script can then neither veto nor resolve.
+    guardian_ph = _ph_arg(args.guardian) if getattr(args, "guardian", None) else wallet.ph("guardian")
+    clocks = {}
+    if getattr(args, "dispute_blocks", None) is not None:  # a rotation must outwait a dispute window
+        clocks = {"dispute_blocks": args.dispute_blocks, "rotate_delay": max(24, args.dispute_blocks + 16)}
+    cfg = Config.testnet(launcher_id, reward_asset, net.dev_fee_ph, net.admin_ph, guardian_ph, router_ph,
+                         reclaim_grace=args.reclaim_grace, **clocks)  # set: a revision 2 distributor
     d = Distributor(puzzles, cfg, engine_ph)
     conditions = d.funding_conditions(funding)
     conditions.append([51, wallet.phs[0], funding.amount - 1 - FEE, [wallet.phs[0]]])
@@ -891,6 +896,35 @@ def revoke_root(state: dict, root_id: int, why: str) -> None:
     state.setdefault("revoked_roots", []).append({"root_id": root_id, "why": why, **{k: v for k, v in rec.items() if k != "engine_before"}})
 
 
+def reconcile_roots(state: dict, d: Distributor, on_chain: Dict[str, dict]) -> List[str]:
+    """Bring the record's roots in line with the chain after someone else's spend (a lock's veto or
+    resolve). `on_chain` is every root ever posted, by id, dropped ones included; the distributor's
+    state says which still stand: the active one, those before it, and the pending one. Returns what
+    changed, for the operator to read."""
+    st = d.chain_state
+    active = st.active.root_id if st.active is not None else 0
+    pending = st.pending.root_id if st.pending is not None else None
+    stands = lambda rid: int(rid) <= active or int(rid) == pending  # noqa: E731
+    changed = []
+    roots = state.setdefault("roots", {})
+    for rid in sorted((x for x in roots if not stands(x)), key=int, reverse=True):  # newest first: the engine rewinds past each
+        revoke_root(state, int(rid), "dropped on chain")
+        changed.append(f"root {rid} was dropped on chain")
+    for rid, root in on_chain.items():
+        if not stands(rid):
+            continue
+        if rid not in roots:
+            roots[rid] = {**root, "claims": [], "from_chain": True}
+            changed.append(f"root {rid} filled in from the chain")
+        elif roots[rid]["root"] != root["root"]:
+            raise SystemExit(f"root {rid} in the record is not the one on chain: another writer posted it; "
+                             "this record cannot continue from it")
+    if pending is not None and roots[str(pending)].get("activates_at") != st.pending.activates_at:
+        roots[str(pending)]["activates_at"] = st.pending.activates_at  # a rejected dispute restarts the wait
+        changed.append(f"root {pending} activates at {st.pending.activates_at:,}")
+    return changed
+
+
 def cmd_resolve(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
     d = distributor_from(state, puzzles)
     dispute = d.chain_state.dispute
@@ -1028,10 +1062,8 @@ def cmd_resync(args, wallet, state: dict, puzzles: Puzzles) -> None:
     for cid, fields in got.campaigns.items():
         if cid not in records:
             records[cid] = {**fields, "from_chain": True}
-    roots = state.setdefault("roots", {})
-    for rid, root in got.roots.items():
-        if rid not in roots:
-            roots[rid] = {**root, "claims": [], "from_chain": True}
+    for line in reconcile_roots(state, d, got.roots):
+        print(f"  {line}")
     commit(state, d, "resync", {"generations": got.generations}, launcher_id=state["launcher_id"])
     print(f"  saved to {STATE_FILE.name}")
 
@@ -1062,6 +1094,8 @@ def main() -> int:
     s.add_argument("--reward-asset", help="pay rewards in this CAT (its asset id); default XCH")
     s.add_argument("--router", help="router puzzle hash or address (a hosted service's key); default the wallet's router role")
     s.add_argument("--operator", help="operator puzzle hash or address (a hosted service's key); default the wallet's operator role")
+    s.add_argument("--guardian", help="guardian puzzle hash or address (a multisig lock's); default the wallet's guardian role")
+    s.add_argument("--dispute-blocks", type=int, default=None, help="blocks a root waits before it is claimable (default 8)")
     s.add_argument("--reclaim-grace", type=int, default=None,
                    help="launch a revision 2 distributor with this reclaim_grace in blocks (floor: 4 * (dispute_blocks + 32))")
     s = sub.add_parser("fund-roles"); s.add_argument("--count", type=int, default=ROLE_FUNDING)
