@@ -60,6 +60,7 @@ from ..router import RouterRules
 from .chain import Expiry
 from .core import CampaignService, OperatorKey
 from .intake import CampaignIntake, RouterCoins
+from .group import MAX_GROUP, GroupIntake
 from .launch import LaunchIntake
 from .lease import LEASE_SECONDS
 from .joint import JointClaims
@@ -130,6 +131,7 @@ class Fleet:
         self.joint_roots = JointRoots()  # the roots due together, in one bundle
         self.lock = threading.RLock()
         self.launches = LaunchIntake(self, self.lease_seconds)
+        self.groups = GroupIntake(self)  # one campaign in several reward coins, in one bundle
         self.joint = JointClaims(self)  # one holder's rewards from several distributors in one bundle
         self.router_coins = RouterCoins()  # one router address, many coins: one per create in a block
         self.pins = self.pins or pins_fingerprint()
@@ -440,6 +442,7 @@ class Fleet:
             peak = None
         return {"network": self.network, "primary": self.primary.hex() if self.primary else None, "peak": peak,
                 "template": self.primary is None, "build": self.pin.to_json() if self.pin else None,
+                "max_group_rewards": MAX_GROUP,  # POST /api/v1/group/quote; the site offers "Add reward" by it
                 "router_ready": self.router_sk is not None, "operator_ready": self.operator is not None,
                 "operators": [k.puzzle_hash.hex() for k in self.operators],
                 "distributors": rows, "refused": {k.hex(): v for k, v in self.rejected.items()}}

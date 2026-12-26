@@ -92,11 +92,13 @@ class LaunchIntake:
 
     # --- reading the creator's coins ------------------------------------------------------
 
-    def _funding(self, body: dict, creator: bytes) -> Coin:
+    def _funding(self, body: dict, creator: Optional[bytes]) -> Coin:
+        """The coin the launcher is born from. `creator` None: at any address (in a group one coin
+        sends every consent, and each launcher needs a parent of its own; its signature spends it)."""
         state = self.fleet.chain.reader.coin_state(_hex(body.get("funding_coin") or ""))
         if state is None or state.spent_height is not None:
             raise ValueError("funding_coin is not an unspent coin on chain")
-        if state.coin.puzzle_hash != creator:
+        if creator is not None and state.coin.puzzle_hash != creator:
             raise ValueError("funding_coin is not at the creator's address: the coin that launches the "
                              "distributor also sends the creator's consent")
         return state.coin
@@ -127,6 +129,14 @@ class LaunchIntake:
     # --- quote ----------------------------------------------------------------------------
 
     def quote(self, body: dict) -> dict:
+        lq = self.draft(body, coin_counts(body))
+        with self.lock:
+            self._prune()
+            self.quotes[lq.quote.id] = lq
+        return self.describe(lq)
+
+    def draft(self, body: dict, coins=(1, 1), h: Optional[int] = None, any_funding: bool = False) -> LaunchQuote:
+        """The checked launch quote, not yet one `create` takes (as CampaignIntake.draft)."""
         fleet = self.fleet
         pin = fleet.pin
         if pin is None:
@@ -136,14 +146,13 @@ class LaunchIntake:
         asset = _hex(body.get("reward_asset") or "")
         if len(asset) != 32:
             raise ValueError("reward_asset is a 32-byte asset id (00…00 for XCH)")
-        coins = coin_counts(body)
         canonical = fleet.canonical(asset)
         if canonical is not None:
             raise Moved(f"this reward asset already has a distributor: quote a create on {canonical.hex()}", canonical)
         creator = puzzle_hash_of(str(body.get("creator") or ""))
-        h = fleet.chain.spend_height()  # as a claim: the peers say it while the node trails
+        h = fleet.chain.spend_height() if h is None else h  # as a claim: the peers say it while the node trails
         puzzles = fleet.puzzles_factory()
-        funding = self._funding(body, creator)
+        funding = self._funding(body, None if any_funding else creator)
         launcher_id = Coin(funding.coin_id(), Constants.singleton_launcher_hash(), 1).coin_id()
         d = Distributor(puzzles, pin.config_for(launcher_id, asset), pin.operator_ph)
         seed = None
@@ -177,10 +186,7 @@ class LaunchIntake:
             "config": {k: (v.hex() if isinstance(v, bytes) else v) for k, v in zip(_CONFIG_NAMES, d.config_value())},
             "operator_ph": pin.operator_ph.hex(), "launch_mojos": 1,
         }
-        with self.lock:
-            self._prune()
-            self.quotes[qid] = lq
-        return self.describe(lq)
+        return lq
 
     def describe(self, lq: LaunchQuote) -> dict:
         out = lq.intake.describe(lq.quote)
@@ -256,9 +262,10 @@ class LaunchIntake:
                 out.append(items)
         return out
 
-    def check_launch(self, lq: LaunchQuote, spends) -> None:
+    def check_launch(self, lq: LaunchQuote, spends, fundings: Optional[set] = None) -> None:
         """The launch's own part of the creator's spends: the funding coin makes the launcher (and
-        an XCH reserve) and asserts the launcher's announcement; a CAT seed makes the reserve."""
+        an XCH reserve) and asserts the launcher's announcement; a CAT seed makes the reserve. `fundings`: every funding coin of the
+        bundle, for a group that launches several; no other coin may create a launcher."""
         clvm = Clvm()
         d = lq.d
         by_id = {s.coin.coin_id(): s for s in spends}
@@ -268,7 +275,10 @@ class LaunchIntake:
         launcher_hash = Constants.singleton_launcher_hash()
         made = [(s.coin.coin_id(), it) for s in spends for it in self._conditions(clvm, s)
                 if to_int(it[0]) == OP_CREATE_COIN and to_bytes(it[1]) == launcher_hash]
-        if len(made) != 1 or made[0][0] != lq.funding.coin_id() or to_int(made[0][1][2]) != 1:
+        if any(cid not in (fundings or {lq.funding.coin_id()}) for cid, _ in made):
+            raise ValueError("exactly one coin, the funding coin, must create the singleton launcher, with 1 mojo")
+        made = [x for x in made if x[0] == lq.funding.coin_id()]
+        if len(made) != 1 or to_int(made[0][1][2]) != 1:
             raise ValueError("exactly one coin, the funding coin, must create the singleton launcher, with 1 mojo")
         memos = to_list(made[0][1][3]) if len(made[0][1]) > 3 and made[0][1][3].is_pair() else []
         if not memos or to_bytes(memos[0]) != self.fleet.pin.hint:
@@ -333,7 +343,7 @@ class LaunchIntake:
             if not coins:
                 raise ValueError("the router address holds no coin; the host must send it one")
             router_coin = fleet.router_coins.take(coins)
-            router = intake._router_spend(router_coin, q.coin_id, c.id)
+            router = intake._router_spend(router_coin, (q.coin_id, c.id))
             all_spends = [launcher, *prepared.spends, *xch, *router]
             need = max(MIN_FEE, FEE_PER_COST * d.spend_cost(all_spends))
             if reserved < need:

@@ -267,6 +267,136 @@ def extra_coins_cost(d, xch: int, cats: int) -> int:
     return cost
 
 
+def _run(puzzle, solution) -> List[list]:
+    out = []
+    for cond in to_list(puzzle.run(solution, MAX_COST, False).value):
+        items = to_list(cond) if cond.is_pair() else []
+        if items and items[0].is_atom():
+            out.append(items)
+    return out
+
+
+def check_creator_spends(intake: "CampaignIntake", parts: List[Tuple["Quote", Clvm]], operator_ph: bytes, operator_fee: int,
+                         spends: List[CoinSpend], sig: Signature
+                         ) -> Tuple[List[CoinSpend], List[List[CatSpend]], List[int], int]:
+    """The creator's signed spends against the campaigns they pay for: one for a create, several for
+    a group (flpcr.service.group), each paying another reward asset, all by one creator. `parts`:
+    each campaign's quote, and the allocator its distributor's CAT ring is built in. The spends must
+    send exactly one consent per campaign, deposit exactly what each asks, and pay the operator
+    `operator_fee` once. `intake` reads the chain and the creation gate.
+
+    Returns (the XCH spends, each part's CAT spends, mojos left for each part, mojos they
+    RESERVE_FEE); raises on any fault."""
+    svc = intake.service
+    clvm = Clvm()
+    if not spends:
+        raise ValueError("the spend bundle has no coin spends")
+    creator = parts[0][0].campaign.creator
+    by_asset = {q.campaign.reward_asset: i for i, (q, _) in enumerate(parts)}
+    if len(by_asset) != len(parts) or any(q.campaign.creator != creator for q, _ in parts):
+        raise ValueError("one bundle creates campaigns of one creator, each paying another reward asset")
+    has_cat = any(asset != XCH for asset in by_asset)
+    try:  # the gate may have changed since the quote, and the NFT that opened it may have moved
+        for kind in {q.campaign.kind for q, _ in parts}:
+            intake.check_creator(creator, parts[0][0].gate_proof, kind)
+    except NotRoutable as e:
+        raise ValueError(f"not routable: {e}") from e
+    xch: List[CoinSpend] = []
+    cats: List[List[CatSpend]] = [[] for _ in parts]
+    cat_in, cat_out = [0] * len(parts), [0] * len(parts)
+    messages, agg = [], []
+    inputs = outputs = reserved = paid = 0
+    for s in spends:
+        puzzle, solution = clvm.deserialize(s.puzzle_reveal), clvm.deserialize(s.solution)
+        if puzzle.tree_hash() != s.coin.puzzle_hash:
+            raise ValueError(f"coin {s.coin.coin_id().hex()[:12]}…: the puzzle reveal is not its puzzle")
+        parsed = puzzle.puzzle().parse_cat(s.coin, solution)
+        if parsed is not None:
+            if not has_cat:
+                raise ValueError("this distributor pays XCH: the deposit is XCH, not a CAT spend")
+            i = by_asset.get(parsed.cat.info.asset_id)
+            if i is None:
+                raise ValueError("a CAT spend of another asset than the reward")
+            conds = _run(parsed.p2_puzzle.program, parsed.p2_solution)
+            dc = parts[i][1]  # the driver's allocator: the ring is built there
+            cats[i].append(CatSpend(parsed.cat, Spend(dc.deserialize(parsed.p2_puzzle.program.serialize()),
+                                                      dc.deserialize(parsed.p2_solution.serialize()))))
+            cat_in[i] += s.coin.amount
+            for it in conds:
+                if to_int(it[0]) == 51:
+                    amt = to_int(it[2])
+                    if amt < 0:
+                        raise ValueError("a CAT spend may not melt")
+                    cat_out[i] += amt
+                elif to_int(it[0]) == 52:
+                    raise ValueError("a CAT spend cannot reserve a fee; pay it from XCH")
+        else:
+            conds = _run(puzzle, solution)
+            xch.append(s)
+            inputs += s.coin.amount
+            for it in conds:
+                op = to_int(it[0])
+                if op == 51:
+                    outputs += to_int(it[2])
+                    if operator_fee and to_bytes(it[1]) == operator_ph:
+                        paid += to_int(it[2])
+                elif op == 52:
+                    reserved += to_int(it[1])
+        for it in conds:
+            op = to_int(it[0])
+            if op == 66:
+                messages.append((to_int(it[1]), to_bytes(it[2]), to_bytes(it[3]) if len(it) > 3 else None,
+                                 s.coin.puzzle_hash if parsed is None else None))
+            elif op in (AGG_SIG_ME, AGG_SIG_UNSAFE):
+                msg = to_bytes(it[2])
+                agg.append((to_bytes(it[1]), msg + s.coin.coin_id() + ADDITIONAL_DATA[svc.network] if op == AGG_SIG_ME else msg))
+    for q, _ in parts:
+        consent = b"k" + q.campaign.id
+        if (MODE_CREATE, consent, q.coin_id, creator) not in messages:
+            if any(m[1] == consent for m in messages):
+                raise ValueError("the creator's message names another coin than the quoted singleton coin")
+            raise ValueError("no spend at the creator's address sends \"k\" + campaign id (mode 23) to the quoted singleton coin")
+    if len(messages) != len(parts):
+        raise ValueError('the creator\'s spends must send exactly one message: "k" + campaign id' if len(parts) == 1 else
+                         'the creator\'s spends must send exactly one message for each campaign: "k" + campaign id')
+    if agg:
+        if not PublicKey.aggregate_verify([PublicKey.from_bytes(pk) for pk, _ in agg], [m for _, m in agg], sig):
+            raise ValueError("the spend bundle's signature does not verify over exactly the signatures its spends need")
+    elif not sig.is_infinity():
+        raise ValueError("the spend bundle carries a signature its spends do not ask for")
+    if paid < operator_fee:
+        raise ValueError(f"the creator's XCH spends pay the operator {paid:,} mojos for "
+                         f"{'this campaign' if len(parts) == 1 else 'these campaigns'}'s roots; "
+                         f"the quote asks {operator_fee:,} at {operator_ph.hex()[:12]}…")
+    ids = [s.coin.coin_id() for s in spends]
+    if len(set(ids)) != len(ids):
+        raise ValueError("a coin is spent twice")
+    for cid in ids:
+        state = svc.chain.reader.coin_state(cid)
+        if state is None or state.spent_height is not None:
+            raise ValueError(f"coin {cid.hex()[:12]}… is not an unspent coin on chain")
+    left = [0] * len(parts)
+    for i, (q, _) in enumerate(parts):
+        c = q.campaign
+        if c.reward_asset == XCH:
+            continue
+        left[i] = cat_in[i] - cat_out[i]
+        if left[i] < c.amount:
+            raise ValueError(f"the CAT deposit leaves {left[i]:,}; the campaign needs {c.amount:,}")
+        if left[i] > c.amount:
+            raise ValueError(f"the CAT deposit leaves {left[i]:,}, more than {c.amount:,}: a CAT ring cannot burn the rest; "
+                             "send it back as change")
+    over = inputs - outputs - reserved
+    if over < 0 and XCH not in by_asset:
+        raise ValueError("the creator's XCH spends create more than they spend")
+    if XCH in by_asset:
+        i = by_asset[XCH]
+        left[i], need = over, parts[i][0].campaign.amount
+        if over < need:
+            raise ValueError(f"the creator's spends leave {over:,} mojos for the deposit; the campaign needs {need:,}")
+    return xch, cats, left, reserved
+
+
 class CampaignIntake:
     def __init__(self, service, pools: Callable[[], Dict[bytes, PoolInfo]], rules: RouterRules = RouterRules(),
                  router_sk: Optional[SecretKey] = None, lease_seconds: float = LEASE_SECONDS,
@@ -505,32 +635,39 @@ class CampaignIntake:
                 "source": policy.source, "floor_usd": str(CAT_FLOOR_USD), "price_usd": policy.price_usd}
 
     def quote(self, body: dict) -> dict:
+        coins = coin_counts(body)
+        q = self.draft(body, secrets.token_hex(8), coins)
+        self._prune()
+        self.quotes[q.id] = q
+        return self.describe(q)
+
+    def draft(self, body: dict, qid: str, coins: Tuple[int, int] = (1, 1), h: Optional[int] = None) -> Quote:
+        """The checked quote `quote` answers, under a lease held as `qid`, but not yet one `create`
+        takes: a group (flpcr.service.group) keeps its parts to itself, so none is created without
+        the group's operator fee. `h`: the height to quote at, when the caller has read it."""
         svc = self.service
         if svc.s is None:
             raise ValueError("booting: resyncing from chain")
         self.check_gate()
-        coins = coin_counts(body)
         if not svc.write_lock.acquire(timeout=10):
             raise LeaseBusy("the distributor is being spent; retry shortly", 20)
         try:
             svc.follow()  # quote on the singleton as it is on chain, not as this service last moved it
-            h = svc.chain.spend_height()  # as a claim: the peers say it while the node trails
+            h = svc.chain.spend_height() if h is None else h  # as a claim: the peers say it while the node trails
             campaign = self.campaign_from(body, h)
             proof = gate_proof_of(body)
             try:
                 self.check_route(campaign, h, proof)
             except NotRoutable as e:
                 raise ValueError(f"not routable: {e}") from e
-            self._prune()
-            qid = secrets.token_hex(8)
             coin_id = svc.d.coin.coin_id()
             lease = self.lease.take(qid, coin_id, self.lease_seconds)
-            q = self.quotes[qid] = Quote(qid, campaign, h, coin_id, lease.expires_at, gate_proof=proof)
+            q = Quote(qid, campaign, h, coin_id, lease.expires_at, gate_proof=proof)
             self.price(q, h)
             q.network_fee = self.estimate_network_fee(q, *coins)
         finally:
             svc.write_lock.release()
-        return self.describe(q)
+        return q
 
     # A stand-in key for the fee estimate: the creator's and router's spends are sized by their
     # shape (a standard puzzle, these conditions), never by whose key it is.
@@ -619,115 +756,20 @@ class CampaignIntake:
 
     # --- create ---------------------------------------------------------------------------
 
-    def _run(self, clvm: Clvm, puzzle, solution) -> List[list]:
-        out = []
-        for cond in to_list(puzzle.run(solution, MAX_COST, False).value):
-            items = to_list(cond) if cond.is_pair() else []
-            if items and items[0].is_atom():
-                out.append(items)
-        return out
-
     def check_bundle(self, q: Quote, spends: List[CoinSpend], sig: Signature) -> Tuple[List[CoinSpend], List[CatSpend], int, int]:
         """(the creator's XCH spends, their CAT deposit spends, mojos the deposit leaves, mojos they RESERVE_FEE);
         raises on any fault."""
-        svc, c = self.service, q.campaign
-        clvm = Clvm()
-        if not spends:
-            raise ValueError("the spend bundle has no coin spends")
-        is_cat = c.reward_asset != XCH
-        try:  # the gate may have changed since the quote, and the NFT that opened it may have moved
-            self.check_creator(c.creator, q.gate_proof, c.kind)
-        except NotRoutable as e:
-            raise ValueError(f"not routable: {e}") from e
-        xch, cats = [], []
-        messages, agg = [], []
-        inputs = outputs = reserved = paid = 0
-        cat_in = cat_out = 0
-        for s in spends:
-            puzzle, solution = clvm.deserialize(s.puzzle_reveal), clvm.deserialize(s.solution)
-            if puzzle.tree_hash() != s.coin.puzzle_hash:
-                raise ValueError(f"coin {s.coin.coin_id().hex()[:12]}…: the puzzle reveal is not its puzzle")
-            parsed = puzzle.puzzle().parse_cat(s.coin, solution)
-            if parsed is not None:
-                if not is_cat:
-                    raise ValueError("this distributor pays XCH: the deposit is XCH, not a CAT spend")
-                if parsed.cat.info.asset_id != c.reward_asset:
-                    raise ValueError("a CAT spend of another asset than the reward")
-                conds = self._run(clvm, parsed.p2_puzzle.program, parsed.p2_solution)
-                dc = svc.d.clvm  # the driver's allocator: the ring is built there
-                cats.append(CatSpend(parsed.cat, Spend(dc.deserialize(parsed.p2_puzzle.program.serialize()),
-                                                       dc.deserialize(parsed.p2_solution.serialize()))))
-                cat_in += s.coin.amount
-                for it in conds:
-                    if to_int(it[0]) == 51:
-                        amt = to_int(it[2])
-                        if amt < 0:
-                            raise ValueError("a CAT spend may not melt")
-                        cat_out += amt
-                    elif to_int(it[0]) == 52:
-                        raise ValueError("a CAT spend cannot reserve a fee; pay it from XCH")
-            else:
-                conds = self._run(clvm, puzzle, solution)
-                xch.append(s)
-                inputs += s.coin.amount
-                for it in conds:
-                    op = to_int(it[0])
-                    if op == 51:
-                        outputs += to_int(it[2])
-                        if q.operator_fee and to_bytes(it[1]) == q.operator_ph:
-                            paid += to_int(it[2])
-                    elif op == 52:
-                        reserved += to_int(it[1])
-            for it in conds:
-                op = to_int(it[0])
-                if op == 66:
-                    messages.append((to_int(it[1]), to_bytes(it[2]), to_bytes(it[3]) if len(it) > 3 else None,
-                                     s.coin.puzzle_hash if parsed is None else None))
-                elif op in (AGG_SIG_ME, AGG_SIG_UNSAFE):
-                    msg = to_bytes(it[2])
-                    agg.append((to_bytes(it[1]), msg + s.coin.coin_id() + ADDITIONAL_DATA[svc.network] if op == AGG_SIG_ME else msg))
-        want = (MODE_CREATE, b"k" + c.id, q.coin_id, c.creator)
-        if want not in messages:
-            if any(m[1] == b"k" + c.id for m in messages):
-                raise ValueError("the creator's message names another coin than the quoted singleton coin")
-            raise ValueError("no spend at the creator's address sends \"k\" + campaign id (mode 23) to the quoted singleton coin")
-        if len(messages) != 1:
-            raise ValueError("the creator's spends must send exactly one message: \"k\" + campaign id")
-        if agg:
-            if not PublicKey.aggregate_verify([PublicKey.from_bytes(pk) for pk, _ in agg], [m for _, m in agg], sig):
-                raise ValueError("the spend bundle's signature does not verify over exactly the signatures its spends need")
-        elif not sig.is_infinity():
-            raise ValueError("the spend bundle carries a signature its spends do not ask for")
-        if paid < q.operator_fee:
-            raise ValueError(f"the creator's XCH spends pay the operator {paid:,} mojos for this campaign's roots; "
-                             f"the quote asks {q.operator_fee:,} at {q.operator_ph.hex()[:12]}…")
-        ids = [s.coin.coin_id() for s in spends]
-        if len(set(ids)) != len(ids):
-            raise ValueError("a coin is spent twice")
-        for cid in ids:
-            state = svc.chain.reader.coin_state(cid)
-            if state is None or state.spent_height is not None:
-                raise ValueError(f"coin {cid.hex()[:12]}… is not an unspent coin on chain")
-        if is_cat:
-            left = cat_in - cat_out
-            if left < c.amount:
-                raise ValueError(f"the CAT deposit leaves {left:,}; the campaign needs {c.amount:,}")
-            if left > c.amount:
-                raise ValueError(f"the CAT deposit leaves {left:,}, more than {c.amount:,}: a CAT ring cannot burn the rest; "
-                                 "send it back as change")
-            if inputs - outputs - reserved < 0:
-                raise ValueError("the creator's XCH spends create more than they spend")
-            return xch, cats, left, reserved
-        left = inputs - outputs - reserved
-        if left < c.amount:
-            raise ValueError(f"the creator's spends leave {left:,} mojos for the deposit; the campaign needs {c.amount:,}")
-        return xch, cats, left, reserved
+        svc = self.service
+        xch, cats, left, reserved = check_creator_spends(self, [(q, svc.d.clvm)], q.operator_ph, q.operator_fee, spends, sig)
+        return xch, cats[0], left[0], reserved
 
-    def _router_spend(self, coin: Coin, coin_id: bytes, cid: bytes) -> List[CoinSpend]:
-        """The router's consent: "c" + id, and the coin back at its own address, whole. It pays nothing."""
+    def _router_spend(self, coin: Coin, *consents: Tuple[bytes, bytes]) -> List[CoinSpend]:
+        """The router's consent: "c" + id to each (singleton coin id, campaign id), and the coin back at
+        its own address, whole. It pays nothing. Several consents stand or fall together: the chain
+        refuses a message nobody receives."""
         clvm = Clvm()
         ph = self.router_ph
-        conds = [[66, MODE_CREATE, b"c" + cid, coin_id], [51, ph, coin.amount, [ph]]]
+        conds = [*([66, MODE_CREATE, b"c" + cid, coin_id] for coin_id, cid in consents), [51, ph, coin.amount, [ph]]]
         clvm.spend_standard_coin(coin, self.router_public_key(),
                                  clvm.delegated_spend([to_program(clvm, x) for x in conds]))
         return list(clvm.coin_spends())
@@ -781,7 +823,7 @@ class CampaignIntake:
             if not coins:
                 raise ValueError("the router address holds no coin; the host must send it one (any amount: it is recreated whole)")
             router_coin = self.router_coins.take(coins)
-            router = self._router_spend(router_coin, q.coin_id, c.id)
+            router = self._router_spend(router_coin, (q.coin_id, c.id))
             all_spends = list(prepared.spends) + xch + router
             need = max(MIN_FEE, FEE_PER_COST * d.spend_cost(all_spends))
             fee = reserved
@@ -813,16 +855,21 @@ class CampaignIntake:
             svc.boot()  # it may still land; rebuild from chain either way (boot takes its own locks)
             raise ValueError(f"the create was pushed but not confirmed: {e}") from e
         self.router_coins.release(router_coin)
+        self.record(q, prepared, at, fee)
+        return {"quote": q.id, "campaign": c.id.hex(), "status": q.status, "height": at, "network_fee": fee,
+                "budget": c.budget, "fee": c.fee}
+
+    def record(self, q: Quote, prepared, at: int, fee: int) -> None:
+        """A create that confirmed at `at`: the service's state moves with it, and the lease ends."""
+        svc, c = self.service, q.campaign
         with svc.lock:
-            d.apply(prepared)
+            svc.d.apply(prepared)
             svc.s.campaigns[c.id] = c
             if svc.s.engine.root_id == 0:  # no root yet: accrual starts where boot would start it
-                svc.s.engine = EngineState(d.launcher_id, height=min(x.start for x in svc.s.campaigns.values()))
+                svc.s.engine = EngineState(svc.d.launcher_id, height=min(x.start for x in svc.s.campaigns.values()))
             svc.s.log.append({"step": "create", "campaign": c.id.hex(), "time": int(time.time()), "fee": fee, "height": at})
             self.lease.release(q.id)
         q.status, q.height = "created", at
-        return {"quote": q.id, "campaign": c.id.hex(), "status": q.status, "height": at, "network_fee": fee,
-                "budget": c.budget, "fee": c.fee}
 
     # --- reads ----------------------------------------------------------------------------
 
