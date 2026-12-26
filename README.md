@@ -81,14 +81,18 @@ The engine on its own needs only the standard library (Python 3.10+). The chain 
 - **Phase 3 (testnet, 2026-11-10):**
   - Distributors: the hosted service lists every one it serves at `/flpcr/api/v1/fleet`. Since December 2026
     new XCH campaigns go to `14a81b5f…` (revision 2). The November test distributors are retired.
-  - The launch checklist (kept with the operations notes, outside this repository), rechecked 2026-12-24:
+  - The launch checklist (kept with the operations notes, outside this repository), rechecked 2026-12-25:
     - **Done, with on-chain evidence:** reclaim, delegate, create and dispute signed by a wallet (A3 to A5), CAT
-      rewards (B1), rotating the operator to the service (C2), following spends made elsewhere (C6), the registry (C7).
+      rewards (B1), rotating the operator to the service (C2), following spends made elsewhere (C6), the registry (C7),
+      the watcher catching a wrong root and preparing the dispute that stopped it (C4), a multisig lock as admin
+      rejecting a dispute and reclaiming for a creator (D2).
     - **Run live, with part of the check not recorded:** the service booting from the chain and paying claims (C1);
       two addresses paid in one batch (C3), without a bad request in it; campaigns created through the hosted
-      service (C5), without a lapsed quote; claims from the 🪎 tab (A2), without a record of which wallet connection.
+      service (C5), without a lapsed quote; claims from the 🪎 tab (A2), without a record of which wallet connection; a multisig lock
+      as guardian vetoing a root and upholding a dispute (D1), without an operator rotation. The locks needed one
+      of two signatures, so how long two owners take to sign was not measured.
     - **Not run live:** address links (A1; built and tested, and not served by the hosted service), a claim by a
-      multisig lock (B2), a fee-weighted campaign (B3), the watcher catching a deliberately wrong root (C4).
+      multisig lock (B2), a fee-weighted campaign (B3).
   - The service answers reads while an operator post waits to confirm, takes one request for every
     address of a wallet (`POST /api/v1/claimable`), and accepts one combined signature over the claim
     leaves and the fee spend, which is what one wallet prompt returns.
