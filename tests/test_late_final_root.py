@@ -374,6 +374,18 @@ class TestReadBack(LateRoot):
         w.advance_to(at + WINDOW)
         self.assertEqual(ready().id, c.id)
 
+    def test_the_early_refusal_names_the_height_a_late_root_moved_it_to(self):
+        w, c = self.w, self.camp
+        ready = lambda: CampaignService.reclaim_ready(w.state(), w.h, c.id, GRACE)  # noqa: E731
+        with self.assertRaisesRegex(ValueError, f"claim window is open until at least height {self.window_end:,}$"):
+            ready()  # no root covers the end yet, so a later one may still move it
+        w.advance_to(c.end + 40)  # late, but inside the window counted from the end
+        at = self.post_raw(c.end, {c.id: 1000})
+        self.assertLess(w.h, self.window_end)
+        self.assertGreater(at + WINDOW, self.window_end)
+        with self.assertRaisesRegex(ValueError, f"claim window is open until height {at + WINDOW:,}$"):
+            ready()
+
 
 for _name, _cls in list(globals().items()):
     if isinstance(_cls, type) and issubclass(_cls, LateRoot) and _cls is not LateRoot:
