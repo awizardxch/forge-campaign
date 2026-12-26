@@ -1004,6 +1004,30 @@ class TestFleetLoop(unittest.TestCase):
         self.assertEqual((cold.canonical(ASSET_A), cold.canonical(ASSET_B)), (la, lb))
         self.assertTrue(all(h.build_pinned for h in cold.hosted.values()))
 
+    def test_a_primary_and_the_others_each_serve_their_watcher(self):
+        """The guardian lock's tab reads /d/<launcher>/api/v1/watch, the primary's included."""
+        from flpcr.service.main import watcher_factory
+
+        def make(lid):
+            report = types.SimpleNamespace(alert=lambda: {"launcher_id": lid.hex(), "status": "MATCH"})
+            return types.SimpleNamespace(launcher_id=lid, last=report)
+
+        fx = FleetWorld()
+        fx.launch(fx.creator(), ASSET_A)
+        la, home = fx.fleet.canonical(ASSET_A), fx.w.launcher_id
+        primary = make(home)
+        fleet = fx.new_fleet()
+        fleet.watcher_factory = watcher_factory(primary, make)
+        fleet.boot()
+        server = serve(None, 0, None, None, primary, fleet=fleet)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for path, lid in ((f"/d/{home.hex()}", home), (f"/d/{la.hex()}", la), ("", home)):
+                with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}/api/v1/watch") as r:
+                    self.assertEqual(json.loads(r.read())["launcher_id"], lid.hex(), path)
+        finally:
+            server.shutdown()
+
     def test_http_routes(self):
         fx = FleetWorld()
         qa, _ = fx.launch(fx.creator(), ASSET_A)

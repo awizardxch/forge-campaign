@@ -324,6 +324,18 @@ def template_from_env(network: str, env, operator, router_sk, operators=()) -> B
                              **(MAINNET_TEMPLATE if network == "mainnet" else {}))
 
 
+def watcher_factory(primary, make):
+    """fleet.watcher_factory: a watcher for every hosted distributor, in both modes. A named primary
+    keeps the one it has (`primary`), so no distributor is checked, or alerted on, twice."""
+    return lambda lid: primary if primary is not None and lid == primary.launcher_id else make(lid)
+
+
+def every_watcher(primary, hosted) -> list:
+    """The primary's watcher, there before the primary is hosted, and each hosted distributor's, once each."""
+    found = [w for w in [primary, *(h.watcher for h in hosted)] if w is not None]
+    return list({id(w): w for w in found}.values())
+
+
 def watch_all(watchers, sink) -> None:
     """One watcher pass over every distributor. One that cannot be checked never keeps the others
     from it: a wrong root on them would go unseen."""
@@ -419,12 +431,10 @@ def main() -> int:
     if env.get("FLPCR_WATCH", "0").strip() == "1":  # an observer: the service holds no guardian key or bond
         manifests = manifest_lookup(env.get("FLPCR_MANIFESTS", "").strip() or str(manifests_dir))
         sink = AlertSink(env.get("FLPCR_WATCH_WEBHOOK", "").strip() or None)
-        if launcher:
-            watcher = Watcher(chain, bytes.fromhex(launcher), source_for, network=network, manifests=manifests,
-                              adoptions=adoptions)
-        else:  # template mode: one watcher per hosted distributor, made as each is hosted
-            fleet.watcher_factory = lambda lid: Watcher(chain, lid, source_for, network=network, manifests=manifests,
-                                                        adoptions=adoptions)
+        make = lambda lid: Watcher(chain, lid, source_for, network=network, manifests=manifests, adoptions=adoptions)  # noqa: E731
+        if launcher:  # made before the boot, so a boot that never finishes is overdue too
+            watcher = make(bytes.fromhex(launcher))
+        fleet.watcher_factory = watcher_factory(watcher, make)
     server = serve(None, port, None, None, watcher, fleet=fleet)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     where = f"primary distributor {launcher[:12]}…" if launcher else f"template mode (hint {template.hint.hex()[:12]}…)"
@@ -448,7 +458,7 @@ def main() -> int:
             time.sleep(30)
 
     def watchers():
-        return [w for w in [watcher, *(h.watcher for h in list(fleet.hosted.values()))] if w is not None]
+        return every_watcher(watcher, list(fleet.hosted.values()))
 
     def overdue_loop():  # its own thread: the loop below may be what is stuck
         while True:
