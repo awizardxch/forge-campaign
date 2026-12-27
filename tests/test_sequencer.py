@@ -12,6 +12,8 @@ import urllib.request
 try:
     from chia_wallet_sdk import Clvm, SecretKey, Signature
 
+    from test_guardian_gate import coin_spends
+
     from flpcr.chain.driver import HEIGHT_WINDOW
     from flpcr.chain.signer import KeySigner
     from flpcr.chain.sim import SimWorld
@@ -105,6 +107,47 @@ class TestSequencer(unittest.TestCase):
         for ph, amount in owed.items():
             self.assertEqual(self.balance(ph) - before[ph], amount + change.get(ph, 0), ph.hex()[:8])
         self.assertEqual(self.leaf(self.holders[0].puzzle_hash)["claimable"], 0)
+
+    def reclaimed(self):
+        """Holder 0 is paid, the claim window passes, and the admin returns the rest to the creator."""
+        w, svc, cid = self.w, self.svc, self.c.id
+        svc.refresh_preview(force=True)
+        self.seq.submit(self.key_request(self.holders[:1]))
+        self.assertTrue(self.seq.run_batch(wait=5, poll=0)["pushed"])
+        w.advance_to(max(w.h, self.c.end + 160) + 1)
+        svc.follow()
+        late = self.seq.submit(self.key_request(self.holders[1:2]))  # still queued when the reclaim lands
+        half = svc.lock_action("reclaim", svc.d.cfg.admin_ph, campaign_id=cid)
+        cond = half["condition"]
+        coin = w.sim.new_coin(svc.d.cfg.admin_ph, 1)
+        lock = w.keys.spend(coin, w.keys.label_of(svc.d.cfg.admin_ph),
+                            [[cond[0], cond[1], bytes.fromhex(cond[2][2:]), bytes.fromhex(cond[3][2:])]])
+        svc.chain.push(coin_spends(half["spends"]) + [lock], Signature.infinity())
+        self.assertTrue(svc.follow())
+        self.assertIsNone(svc.d.chain_state.campaign(cid))
+        return late
+
+    def test_a_reclaimed_campaign_offers_nothing_to_claim(self):
+        """Seen on testnet, 2026-12-26: `claimable` still listed what a reclaim had returned to the creator."""
+        paid = self.leaf(self.holders[0].puzzle_hash)["claimable"]
+        stale = self.key_request(self.holders[2:])
+        self.reclaimed()
+        first, second = (x.puzzle_hash for x in self.holders[:2])
+        self.assertEqual([(x["claimable"], x["claimed"]) for x in self.svc.claimable(first)["claims"]], [(0, paid)])
+        self.assertEqual([(x["claimable"], x["claimed"]) for x in self.svc.claimable(second)["claims"]], [(0, 0)])
+        self.assertEqual([x["unclaimed"] for x in self.svc.claimable(second)["accrued"]], [0])
+        # A whole wallet's read: who was paid stays listed, who never claimed is not.
+        holders = self.svc.claimable_many([first, second])["holders"]
+        self.assertEqual([x["puzzle_hash"] for x in holders], [first.hex()])
+        with self.assertRaisesRegex(ValueError, "nothing to claim"):
+            self.seq.submit(stale)
+
+    def test_a_claim_queued_before_the_reclaim_is_refused_and_costs_nothing(self):
+        late = self.reclaimed()
+        coins = [s.coin.coin_id() for s in self.seq.queue[late["request"]].spends]
+        self.assertIsNone(self.seq.run_batch(wait=5, poll=0))
+        self.assertEqual(self.seq.status_of(late["request"])["status"], "refused")
+        self.assertTrue(coins and all(self.svc.chain.unspent(c) for c in coins), "its fee coin is not spent")
 
     def test_a_claim_pays_the_root_fee_to_the_operator(self):
         """Owner, 2026-11-28: "have claims deposit a small root fee on top of the network fee as a
