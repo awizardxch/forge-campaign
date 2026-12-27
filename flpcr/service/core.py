@@ -899,7 +899,8 @@ class CampaignService:
         for cid, amount in prev["by"].get(puzzle_hash, []):
             slot = self.d.claims.get(self.d.claim_key(cid, puzzle_hash))
             claimed = slot.claimed if slot else 0
-            out.append({"campaign": cid.hex(), "accrued": amount, "unclaimed": max(amount - claimed, 0),
+            left = amount - claimed if self.d.chain_state.campaign(cid) is not None else 0  # reclaimed since the preview
+            out.append({"campaign": cid.hex(), "accrued": amount, "unclaimed": max(left, 0),
                         "through": prev["through"]})
         return out
 
@@ -939,7 +940,9 @@ class CampaignService:
             for cl in self._leaves_of(root, puzzle_hash):
                 slot = d.claims.get(d.claim_key(cl.campaign_id, puzzle_hash))
                 claimed = slot.claimed if slot else 0
-                owed = cl.cumulative - claimed
+                # A reclaimed campaign's leaves stay in the root until a later one posts, and its claim leaf
+                # refuses them: what was left went back to the creator, so nothing is owed.
+                owed = cl.cumulative - claimed if st.campaign(cl.campaign_id) is not None else 0
                 out.append({"campaign": cl.campaign_id.hex(), "cumulative": cl.cumulative, "claimable": max(owed, 0),
                             "claimed": claimed,
                             "leaf": claim_leaf(d.launcher_id, cl.campaign_id, puzzle_hash, cl.cumulative).hex(),
