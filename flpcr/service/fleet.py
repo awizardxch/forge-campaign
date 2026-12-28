@@ -70,6 +70,8 @@ from .sequencer import ClaimSequencer
 MAX_NEW_PER_PASS = 16  # discovered launchers tried per pass: hinting coins is free, booting is not
 RETRY_FIRST, RETRY_MAX = 60.0, 3600.0  # seconds until a ReadsDisagree refusal is read again: doubling, capped
 QUICK_TRIES = 10  # passes in a row that look for launches again because a read failed, not on the clock
+TURN_WAIT_SECONDS = 30  # how long a due root waits for its distributor's own claim or create, a pass: more each time
+MAX_TURN_WAIT = 600  # and at most this: a claim's own wait for its block (sequencer.CLAIM_WAIT_SECONDS)
 BOOT_WORKERS = 4  # distributors booted at once (main: FLPCR_BOOT_WORKERS); each is a stream of node reads
 
 
@@ -128,6 +130,7 @@ class Fleet:
         self.unread = 0  # discovery passes in a row that a read failed in; 0 once one is whole
         self.pin: Optional[BuildPin] = None
         self.pins_by_revision: Dict[int, BuildPin] = {}  # `pin` is the highest one
+        self.misses: Dict[bytes, int] = {}  # passes in a row a due root was held by its distributor's own claims or creates
         self.joint_roots = JointRoots()  # the roots due together, in one bundle
         self.lock = threading.RLock()
         self.launches = LaunchIntake(self, self.lease_seconds)
@@ -468,41 +471,89 @@ class Fleet:
                 traceback.print_exc()
         with self.lock:
             hosted = list(self.hosted.values())
-        together: Dict[bytes, dict] = {}
-        try:
-            together = self.joint_roots.post([h.service for h in hosted], log=log)
-        except Exception:  # noqa: BLE001 -- each posts alone below
-            traceback.print_exc()
-        for h in hosted:
-            key = h.launcher_id.hex()
+        services = [h.service for h in hosted]
+        posted: Dict[bytes, dict] = {}  # every root posted this pass, whoever's turn it was
+
+        def post_together() -> None:
             try:
-                svc = h.service
+                got = self.joint_roots.post([s for s in services if s.launcher_id not in posted], log=log)
+            except Exception:  # noqa: BLE001 -- each posts alone, at its turn
+                traceback.print_exc()
+                return
+            posted.update(got)
+            for lid, entry in got.items():
+                self._say_posted(lid, entry, log)
+
+        post_together()
+        held = [h for h in hosted if not self._turn(h, services, posted, post_together, out, log)]
+        for h in held:  # its own claim or create was landing: the others went first
+            wait = 0
+            if self._root_due(h.service):
+                self.misses[h.launcher_id] = self.misses.get(h.launcher_id, 0) + 1
+                wait = min(MAX_TURN_WAIT, TURN_WAIT_SECONDS * self.misses[h.launcher_id])
+            if not self._turn(h, services, posted, post_together, out, log, wait):
+                out[h.launcher_id.hex()] = {"posted": None, "claims": None, "busy": True}
+        for lid, entry in posted.items():  # posted with others after its own turn
+            out.setdefault(lid.hex(), {"claims": None})["posted"] = entry
+        return out
+
+    @staticmethod
+    def _say_posted(lid: bytes, entry: dict, log) -> None:
+        log(f"{lid.hex()[:12]}…: posted root {entry['root_id']} [{entry['start']}, {entry['end']}) fee {entry['fee']:,}"
+            + (f" ({entry['joint']} roots in one bundle)" if entry.get("joint") else ""))
+
+    @staticmethod
+    def _root_due(svc) -> bool:
+        try:
+            return bool(svc.operators) and svc.post_height() is not None
+        except Exception:  # noqa: BLE001 -- its own turn says what is wrong
+            return False
+
+    def _turn(self, h: Hosted, services, posted: Dict[bytes, dict], post_together: Callable[[], None], out: Dict[str, object],
+              log, wait: float = 0) -> bool:
+        """One distributor's follow, root and claims. False when another of its spends holds it for longer than
+        `wait` seconds: a claim lands in minutes, and every other distributor's root would wait with it.
+
+        A post waits for its block, and more roots come due meanwhile. Each used to be posted alone, one block
+        after another: six took 25 minutes on a full mempool (owner, 2026-12-28), and with more campaigns the
+        last would come later still. So whenever one is due and it is not the only one, all of them go together."""
+        lid, svc = h.launcher_id, h.service
+        key = lid.hex()
+        if not svc.write_lock.acquire(timeout=wait):
+            return False
+        self.misses.pop(lid, None)
+        try:
+            try:
                 if svc.follow():
                     log(f"{key[:12]}…: resynced after another builder's spend")
                 elif svc.s.mismatch and int(time.time()) % 10 == 0:
                     svc.boot()
-                posted = together.get(h.launcher_id) or svc.operator_step()
-                if posted:
-                    log(f"{key[:12]}…: posted root {posted['root_id']} [{posted['start']}, {posted['end']}) fee {posted['fee']:,}"
-                        + (f" ({posted['joint']} roots in one bundle)" if posted.get('joint') else ""))
-                try:  # the live view between roots; a failure here never stops roots or claims
-                    svc.refresh_preview()
-                except NodeTrails:  # not read that far yet: the last view stands
-                    pass
-                except Exception:  # noqa: BLE001
-                    traceback.print_exc()
-                paid = h.sequencer.run_batch()
-                if paid:
-                    log(f"{key[:12]}…: claims {paid}")
-                out[key] = {"posted": posted, "claims": paid}
-            except NodeTrails as e:  # the state held stands; the next pass reads the node again
-                log(f"{key[:12]}…: waiting for the node: {e}")
-                out[key] = {"error": f"{type(e).__name__}: {e}"}
-            except Exception as e:  # noqa: BLE001
+                if lid not in posted and self._root_due(svc):
+                    if any(s is not svc and s.launcher_id not in posted and self._root_due(s) for s in services):
+                        post_together()
+                    if lid not in posted:
+                        entry = svc.operator_step()
+                        if entry:
+                            posted[lid] = entry
+                            self._say_posted(lid, entry, log)
+            finally:
+                svc.write_lock.release()
+            try:  # the live view between roots; a failure here never stops roots or claims
+                svc.refresh_preview()
+            except NodeTrails:  # not read that far yet: the last view stands
+                pass
+            except Exception:  # noqa: BLE001
                 traceback.print_exc()
-                out[key] = {"error": f"{type(e).__name__}: {e}"}
-                try:
-                    h.service.boot()
-                except Exception:  # noqa: BLE001
-                    traceback.print_exc()
-        return out
+            # What waited for the root: on a thread of its own, since it holds only this distributor.
+            out[key] = {"posted": posted.get(lid), "claims": h.sequencer.kick() if h.sequencer.waiting() else None}
+        except NodeTrails as e:  # the state held stands; the next pass reads the node again
+            log(f"{key[:12]}…: waiting for the node: {e}")
+            out[key] = {"error": f"{type(e).__name__}: {e}"}
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            out[key] = {"error": f"{type(e).__name__}: {e}"}
+            try:
+                svc.boot()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+        return True

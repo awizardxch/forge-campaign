@@ -649,7 +649,10 @@ def discord_message(payload: dict) -> dict:
         title = ("⚠️ An earlier rewards root does not replay" if payload.get("earlier") else "⚠️ A rewards root is disputed" if dispute
                  else "🔑 A rewards operator key change is waiting" if rotation else "Rewards watcher")
     lines = [f"**{title}**", str(payload.get("text", "")),
-             f"Network: {payload.get('network')}", f"Distributor: `{payload.get('launcher_id')}`"]
+             f"Network: {payload.get('network')}"]
+    many = payload.get("launcher_ids")
+    lines.append(f"Distributors: {', '.join(f'`{x[:8]}`' for x in many[:40])}{'…' if len(many) > 40 else ''}" if many
+                 else f"Distributor: `{payload.get('launcher_id')}`")
     left = payload.get("blocks_remaining")
     if status in (MISMATCH, UNVERIFIABLE, UNCHECKED) and dispute is None and left is not None:
         lines.append(f"Time left to veto: about {left * BLOCK_SECONDS / 60:.0f} minutes ({left} blocks)" if left > 0
@@ -688,8 +691,22 @@ class AlertSink:
     def __call__(self, report: Report) -> bool:
         if not report.should_alert or report.key() in self.sent:
             return False
-        self.sent.add(report.key())
-        payload = report.alert()
+        return self._send([report], report.alert())
+
+    def together(self, reports: Sequence[Report]) -> bool:
+        """`UNCHECKED` reports as one message, for those not sent yet: checks mostly stop for one reason."""
+        new = [r for r in reports if r.should_alert and r.key() not in self.sent]
+        if len(new) < 2:
+            return bool(new) and self(new[0])
+        soonest = min((r for r in new if r.blocks_remaining is not None), key=lambda r: r.blocks_remaining, default=None)
+        payload = {**(soonest or new[0]).alert(), "launcher_ids": [r.launcher_id for r in new],
+                   "text": f"new roots are not being checked on {len(new)} distributors"
+                           + (f"; the first one waiting activates in {soonest.blocks_remaining} blocks" if soonest else "")}
+        return self._send(new, payload)
+
+    def _send(self, reports: Sequence[Report], payload: dict) -> bool:
+        keys = {r.key() for r in reports}
+        self.sent |= keys
         print(f"flpcr-watch: {payload['text']}", file=self.out, flush=True)
         if self.webhook:
             try:
@@ -698,7 +715,7 @@ class AlertSink:
                 # The address is a secret (whoever has it can post): a bad one is quoted in the error's text.
                 why = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
                 print(f"flpcr-watch: the alert was not delivered ({why}); it is sent again next pass", file=self.out, flush=True)
-                self.sent.discard(report.key())  # retried next pass
+                self.sent -= keys  # retried next pass
         return True
 
 

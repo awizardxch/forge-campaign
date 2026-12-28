@@ -1,6 +1,9 @@
 """Roots due together go in one bundle, and never cost anyone a root when that bundle cannot land
 (flpcr.service.joint_roots, Forge issue 741)."""
 
+import contextlib
+import threading
+import time
 import unittest
 from dataclasses import replace
 from unittest import mock
@@ -163,6 +166,94 @@ class TestJointRoots(unittest.TestCase):
         svc = fx.fleet.get(self.lids[0]).service
         posted = svc.operator_step(wait=5, poll=0)
         self.assertLess(posted["fee"], 1_900_000_000)
+
+
+@unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")
+class TestManyAtOnce(TestJointRoots):
+    """Any wizard NFT holder may launch a campaign now: a pass must not take longer for every one more
+    (owner, 2026-12-28: six roots posted one after another took 25 minutes)."""
+
+    for _name in [n for n in vars(TestJointRoots) if n.startswith("test_")]:
+        locals()[_name] = None  # run once, above
+    del _name
+
+    def campaigns(self):
+        """The distributors with a root due, in the order the pass takes them."""
+        return [h for h in self.fx.fleet.hosted.values() if h.launcher_id in self.lids]
+
+    def test_roots_that_come_due_during_a_post_go_together(self):
+        first, *others = [h.service for h in self.campaigns()]
+        late = {"on": False}
+        real_step = first.operator_step
+
+        def step():  # the others come due while this one waits for its block
+            got = real_step()
+            late["on"] = True
+            return got
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(first, "operator_step", step))
+            for svc in others:
+                due = svc.due
+                stack.enter_context(mock.patch.object(svc, "due", lambda h, due=due: due(h) if late["on"] else None))
+            out, logs = self.step()
+        self.assert_all_posted(out)
+        self.assertEqual(len(self.pushed), 2, logs)  # one alone, then the two together
+        self.assertEqual(sorted(out[x.hex()]["posted"].get("joint", 1) for x in self.lids), [1, 2, 2])
+
+    def test_more_than_a_bundle_holds_are_posted_in_the_same_pass(self):
+        with mock.patch("flpcr.service.joint_roots.MAX_ROOTS", 2):
+            out, _ = self.step()
+        self.assert_all_posted(out)
+        self.assertEqual(len(self.pushed), 2)
+
+    def hold(self, svc):
+        """Another thread spends `svc`'s distributor until the returned event is set."""
+        held, release = threading.Event(), threading.Event()
+
+        def run():
+            with svc.write_lock:
+                held.set()
+                release.wait(30)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 30)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(10))
+        return release
+
+    def test_a_distributor_busy_with_a_claim_does_not_hold_the_others(self):
+        order = self.campaigns()
+        busy = order[0].launcher_id  # its turn comes first
+        release = self.hold(order[0].service)
+        with mock.patch("flpcr.service.fleet.TURN_WAIT_SECONDS", 0.1):
+            out, _ = self.step()
+            self.assertTrue(out[busy.hex()]["busy"])
+            self.assertEqual({x: out[x.hex()]["posted"]["root_id"] for x in self.lids if x != busy},
+                             {x: 1 for x in self.lids if x != busy})
+            self.step()
+            self.assertEqual(self.fx.fleet.misses, {busy: 2})  # its root is owed: each pass waits longer
+        release.set()
+        out, _ = self.step()
+        self.assertEqual((out[busy.hex()]["posted"]["root_id"], self.fx.fleet.misses), (1, {}))
+
+    def test_a_root_waits_for_its_own_claim_to_land(self):
+        order = self.campaigns()
+        release = self.hold(order[0].service)
+        threading.Timer(0.5, release.set).start()
+        out, _ = self.step()  # TURN_WAIT_SECONDS is ample
+        self.assert_all_posted(out)
+
+    def test_a_claim_batch_waiting_for_its_block_does_not_hold_the_pass(self):
+        landed, started = threading.Event(), threading.Event()
+        self.addCleanup(landed.set)
+        seq = self.campaigns()[0].sequencer
+        with mock.patch.object(seq, "waiting", lambda: True), \
+                mock.patch.object(seq, "run_batch", lambda **kw: (started.set(), landed.wait(30)) and None):
+            began = time.time()
+            out, _ = self.step()
+            self.assertTrue(started.wait(10))
+            self.assertLess(time.time() - began, 25)
+        self.assert_all_posted(out)
 
 
 @unittest.skipUnless(HAVE_CHAIN, "chia-wallet-sdk or compiled puzzles missing")

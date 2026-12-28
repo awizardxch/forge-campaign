@@ -84,38 +84,52 @@ class NodeReader:
         return below is not None and state.spent_height <= below
 
     def coin_state(self, coin_id: bytes) -> Optional[CoinState]:
-        if coin_id not in self._states and self.settled is not None:
+        # The answer is held here, never read back from `_states`: another thread's `refresh` may have
+        # dropped it meanwhile (the watcher checks while a root post waits, 2026-12-28).
+        try:
+            return self._states[coin_id]
+        except KeyError:
+            pass
+        if self.settled is not None:
             kept = self.settled.state(coin_id)
             if kept is not None:
                 self.from_store += 1
                 self._states[coin_id] = kept
-        if coin_id not in self._states:
-            try:
-                rec = self._call("get_coin_record_by_name", {"name": "0x" + coin_id.hex()}).get("coin_record")
-            except RuntimeError:  # coinset answers "not found" as an error
-                rec = None
-            self._states[coin_id] = _state(rec) if rec else None
-            if self._is_settled(self._states[coin_id]):
-                self.settled.put_state(self._states[coin_id])
-        return self._states[coin_id]
+                return kept
+        try:
+            rec = self._call("get_coin_record_by_name", {"name": "0x" + coin_id.hex()}).get("coin_record")
+        except RuntimeError:  # coinset answers "not found" as an error
+            rec = None
+        state = self._states[coin_id] = _state(rec) if rec else None
+        if self._is_settled(state):
+            self.settled.put_state(state)
+        return state
 
     def coin_states(self, coin_ids: List[bytes], batch: int = 100) -> Dict[bytes, Optional[CoinState]]:
         """Many coins' records, a batch a read; None for one the node does not know."""
-        todo = [k for k in dict.fromkeys(coin_ids) if k not in self._states]
+        wanted = list(dict.fromkeys(coin_ids))
+        found: Dict[bytes, Optional[CoinState]] = {}  # held here, as in `coin_state`
+        todo = []
+        for k in wanted:
+            try:
+                found[k] = self._states[k]
+            except KeyError:
+                todo.append(k)
         for i in range(0, len(todo), batch):
             out = self._call("get_coin_records_by_names", {"names": ["0x" + k.hex() for k in todo[i:i + batch]],
                                                             "include_spent_coins": True})
             for state in (_state(r) for r in out.get("coin_records") or []):
-                self._states[state.coin.coin_id()] = state
-        return {k: self._states.get(k) for k in coin_ids}
+                found[state.coin.coin_id()] = self._states[state.coin.coin_id()] = state
+        return {k: found.get(k) for k in coin_ids}
 
     def children(self, coin_id: bytes) -> List[CoinState]:
-        if coin_id not in self._children and self.settled is not None:
-            kept = self.settled.children(coin_id)
-            if kept is not None:
+        kids = self._children.get(coin_id)  # held here, as in `coin_state`
+        if kids is None and self.settled is not None:
+            kids = self.settled.children(coin_id)
+            if kids is not None:
                 self.from_store += 1
-                self._children[coin_id] = kept
-        if coin_id not in self._children:
+                self._children[coin_id] = kids
+        if kids is None:
             # Read whether the parent is settled before its children: a child list is final only
             # once the parent's spend (which made every child) can no longer be undone.
             parent_settled = self.settled is not None and self._is_settled(self.coin_state(coin_id))
@@ -136,7 +150,7 @@ class NodeReader:
                 for k in kids:  # a child list carries each child's record: keep the settled ones too
                     if self._is_settled(k):
                         self.settled.put_state(k)
-        return self._children[coin_id]
+        return kids
 
     def coin_spend(self, coin_id: bytes) -> Optional[CoinSpend]:
         if coin_id not in self._spends:
@@ -151,7 +165,8 @@ class NodeReader:
                     return kept
             sol = self._call("get_puzzle_and_solution",
                              {"coin_id": "0x" + coin_id.hex(), "height": state.spent_height})["coin_solution"]
-            self._spends[coin_id] = CoinSpend(state.coin, _hex(sol["puzzle_reveal"]), _hex(sol["solution"]))
+            spend = self._spends[coin_id] = CoinSpend(state.coin, _hex(sol["puzzle_reveal"]), _hex(sol["solution"]))
             if self._is_settled(state):
-                self.settled.put_spend(self._spends[coin_id])
+                self.settled.put_spend(spend)
+            return spend
         return self._spends[coin_id]

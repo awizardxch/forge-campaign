@@ -2,6 +2,7 @@
 the same proofs the engine posted, and its operator posts roots signed with
 its own key, exactly as it will when hosted."""
 
+import contextlib
 import types
 import unittest
 
@@ -272,7 +273,7 @@ class TestLiveSourceRefresh(unittest.TestCase):
         import flpcr.service.main as main
 
         self.refreshed = []
-        fake = types.SimpleNamespace(lp_asset=lambda pool: LP,
+        fake = types.SimpleNamespace(lp_asset=lambda pool: LP, lock=contextlib.nullcontext(),
                                      refresh=lambda assets: self.refreshed.append(list(assets)))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

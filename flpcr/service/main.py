@@ -95,7 +95,7 @@ Environment (the host's service variables):
                          <dir>/manifests/<hash>.json, served at GET /api/v1/manifests/<hash>;
                          settled reads: <dir>/settled-<network>.sqlite (flpcr.chain.settled; safe
                          to delete, it refills from the node)
-    FLPCR_WATCH          1: also run the watcher (flpcr.service.watcher) as an observer each loop,
+    FLPCR_WATCH          1: also run the watcher (flpcr.service.watcher) as an observer, on its own thread,
                          alerting on a pending root that does not replay, and when no check has
                          finished for 15 minutes (default 0: off)
     FLPCR_WATCH_WEBHOOK  POST each watcher alert here (with FLPCR_WATCH=1); a Discord webhook gets a message
@@ -131,6 +131,7 @@ import time
 import traceback
 import types
 import urllib.request
+from typing import Callable
 
 from chia_wallet_sdk import SecretKey, standard_puzzle_hash
 
@@ -214,11 +215,12 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
                     since = time.time() - fresh_seconds
                 stale = [a for a in assets if refreshed.get(a, 0.0) < since]
                 if stale:
-                    began = time.time()  # before the reads: the crawl holds at least what the chain held then
-                    lp_reads.begin()
-                    lp.refresh(stale)
-                    for a in stale:
-                        refreshed[a], proved[a] = began, lp_reads.through
+                    with lp.lock:  # `lp_reads` proves one round at a time: a fee walk reads through it too
+                        began = time.time()  # before the reads: the crawl holds at least what the chain held then
+                        lp_reads.begin()
+                        lp.refresh(stale)
+                        for a in stale:
+                            refreshed[a], proved[a] = began, lp_reads.through
             collections = {c.holders_key: (c.params.collection, c.params.traits) for c in campaigns
                            if c.kind == Kind.NFT_HOLD and c.params.collection}
             def named(key, before, counted):
@@ -351,14 +353,44 @@ def watch_all(watchers, sink) -> None:
 
 def alert_overdue(watchers, sink) -> None:
     """Alerts on each distributor no check has finished on for too long (`Watcher.overdue`)."""
+    found = []
     for w in watchers:
         try:
             w.start()
             late = w.overdue()
             if late is not None:
-                sink(late)
+                found.append(late)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+    if len(found) > 1 and hasattr(sink, "together"):  # one cause, most likely: one message
+        sink.together(found)
+        return
+    for late in found:
+        sink(late)
+
+
+def keep_doing(name: str, what: Callable[[], None], every: float) -> threading.Thread:
+    """`what` on a thread of its own, `every` seconds apart. Nothing it raises ends it, a panic in the
+    chain library included (a BaseException): a watcher that stopped quietly would look like a healthy one."""
+    def loop():
+        while True:
+            try:
+                what()
+            except BaseException:  # noqa: BLE001
+                traceback.print_exc()
+            time.sleep(every)
+
+    thread = threading.Thread(target=loop, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def start_watching(watchers: Callable[[], list], sink, every: float) -> None:
+    """The checks, and the alert for when they stop, each on its own thread. Checks used to follow the
+    fleet's pass, which waits for each root it posts: six roots due close together on a full mempool
+    held them past UNCHECKED_AFTER, and every distributor raised an alert (owner, 2026-12-28)."""
+    keep_doing("watch", lambda: watch_all(watchers(), sink), every)
+    keep_doing("watch-overdue", lambda: alert_overdue(watchers(), sink), 60)
 
 
 def main() -> int:
@@ -460,16 +492,8 @@ def main() -> int:
     def watchers():
         return every_watcher(watcher, list(fleet.hosted.values()))
 
-    def overdue_loop():  # its own thread: the loop below may be what is stuck
-        while True:
-            try:
-                alert_overdue(watchers(), sink)
-            except Exception:  # noqa: BLE001
-                traceback.print_exc()
-            time.sleep(60)
-
     if sink is not None:
-        threading.Thread(target=overdue_loop, daemon=True).start()
+        start_watching(watchers, sink, loop_seconds)
     passes = 0
     while True:
         passes += 1
@@ -477,8 +501,6 @@ def main() -> int:
             fleet.step(discover=passes % discover_every == 0, log=lambda m: print(m, flush=True))
         except Exception:  # noqa: BLE001
             traceback.print_exc()
-        if sink is not None:  # also after a pass that failed: the roots posted before it still need checking
-            watch_all(watchers(), sink)
         time.sleep(loop_seconds)
 
 

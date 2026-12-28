@@ -160,6 +160,11 @@ class ClaimSequencer:
         threading.Thread(target=run, daemon=True, name="flpcr-claim-kick").start()
         return True
 
+    def waiting(self) -> bool:
+        """Whether a request is queued: a root was due, or a create was quoted, when it came."""
+        with self.lock:
+            return any(p.status == "queued" for p in self.queue.values())
+
     # --- intake ---------------------------------------------------------------------------
 
     def _busy(self) -> bool:
