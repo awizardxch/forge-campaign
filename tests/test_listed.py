@@ -8,7 +8,7 @@ import unittest
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parent), str(pathlib.Path(__file__).resolve().parents[1])]
 
-from chia_wallet_sdk import Address  # noqa: E402
+from chia_wallet_sdk import Address, Constants, NftMetadata, NftMint, TransferNft  # noqa: E402
 from flpcr.chain.nfts import collection_id  # noqa: E402
 from flpcr.holders import MAX_NFTS, HolderIndex, NotReady  # noqa: E402
 from flpcr.model import Kind  # noqa: E402
@@ -108,6 +108,47 @@ class TestListed(holders.Base):
         copy, _ = self.mint(self.kit.create_did(self.minter), json.dumps({"collection": {"id": WIZARDS}}).encode())
         self.pages = [[(copy, [])]]
         self.refused(self.of())
+
+    def announced(self, announce=True):
+        """The reference wallet's mint: the launcher comes from an ordinary coin, and its first spend names the DID owner."""
+        body, uri = holders.chip7(WIZARDS, nonce=9), "https://meta.invalid/announced"
+        self.files[uri] = body
+        meta = self.clvm.nft_metadata(NftMetadata(1, 1, [], None, [uri], hashlib.sha256(body).digest(), [], None))
+        c, me = self.clvm, self.minter
+        fund = self.sim.new_coin(me.puzzle_hash, 1)
+        m = c.mint_nfts(fund.coin_id(), [NftMint(meta, Constants.nft_metadata_updater_default_hash(), self.bob.puzzle_hash,
+                                                 me.puzzle_hash, 300, TransferNft(self.did_id, [], self.did.info.inner_puzzle_hash()))])
+        c.spend_standard_coin(fund, me.pk, c.delegated_spend(m.parent_conditions))
+        launcher = m.nfts[0].info.launcher_id
+        says = [c.create_puzzle_announcement(launcher)] if announce else []
+        c.spend_did(self.did, c.standard_spend(me.pk, c.delegated_spend([
+            c.create_coin(self.did.info.inner_puzzle_hash(), 1, c.alloc([me.puzzle_hash])), *says])))
+        self.sim.spend_coins(c.coin_spends(), [me.sk])
+        return launcher
+
+    def test_a_mint_the_did_only_announced_is_taken(self):
+        launcher = self.announced()
+        self.assertIn(launcher, self.ids(self.did_id))  # as the full read has it
+        self.pages = [[(launcher, [])]]
+        self.index().check(self.of())
+
+    def test_a_mint_by_the_did_that_names_no_owner_is_taken(self):
+        body, uri, c, me = holders.chip7(WIZARDS, nonce=8), "https://meta.invalid/ownerless", self.clvm, self.minter
+        self.files[uri] = body
+        meta = c.nft_metadata(NftMetadata(1, 1, [], None, [uri], hashlib.sha256(body).digest(), [], None))
+        m = c.mint_nfts(self.did.coin.coin_id(), [NftMint(meta, Constants.nft_metadata_updater_default_hash(), self.bob.puzzle_hash,
+                                                          me.puzzle_hash, 300, None)])
+        c.spend_did(self.did, c.standard_spend(me.pk, c.delegated_spend([
+            c.create_coin(self.did.info.inner_puzzle_hash(), 1, c.alloc([me.puzzle_hash])), *m.parent_conditions])))
+        c.spend_standard_coin(self.sim.new_coin(me.puzzle_hash, 3), me.pk, c.delegated_spend([]))
+        self.sim.spend_coins(c.coin_spends(), [me.sk])
+        self.assertIsNone(m.nfts[0].info.current_owner)
+        self.pages = [[(m.nfts[0].info.launcher_id, [])]]
+        self.index().check(self.of())
+
+    def test_nobody_names_a_did_as_the_owner_without_its_announcement(self):
+        with self.assertRaises(Exception):  # the chain refuses the mint
+            self.announced(announce=False)
 
     def test_a_file_that_is_not_the_one_on_chain_is_not_taken(self):
         self.files["https://meta.invalid/w"] += b" "

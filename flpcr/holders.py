@@ -50,7 +50,7 @@ LOCK_SECONDS = 5.0  # how long an answer waits for a read of its target under wa
 SAVE_EVERY = 30.0
 KEEP_REFUSAL = 600.0
 KEEP_LISTED = 3600.0  # an NFT proved to be of a collection stays one
-KEEP_UNLISTED = 60.0  # a page that waits asks again every 20 s
+KEEP_UNLISTED = 300.0  # a page that waits asks again every 20 s, and each look holds the distributor
 SWEEP_EVERY = 60.0  # looks for files due to be asked for again
 KEEP_ASKING = 45 * 86400.0  # after the last quote or campaign that needed them (a campaign starts at most 30 days ahead)
 

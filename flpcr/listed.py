@@ -27,7 +27,7 @@ EXPLORERS = {"mainnet": "https://api.mintgarden.io", "testnet11": "https://api.t
 PAGE = 50  # NFTs a request: with their metadata, well under fetch.MAX_BYTES
 PAGES = 20  # looked through for the traits asked for
 LOOK_AT = 3  # NFTs proved at most: one is enough, and another collection's never pass
-SECONDS = 20.0  # for all of it: a quote holds the distributor meanwhile
+SECONDS = 15.0  # nothing more is begun after: a quote holds the distributor meanwhile
 FETCH_SECONDS = 6.0
 
 Fetch = Callable[..., Optional[bytes]]
@@ -84,20 +84,26 @@ class Explorer:
             if looked >= LOOK_AT or self.clock() > until:
                 return False
             looked += 1
-            if self._proved(reader, launcher, did, named, traits, limit):
+            if self._proved(reader, launcher, did, named, traits, limit, until):
                 return True
         return False
 
-    def _proved(self, reader, launcher_id: bytes, did: bytes, named: str, traits: Traits, limit: int) -> bool:
+    def _proved(self, reader, launcher_id: bytes, did: bytes, named: str, traits: Traits, limit: int, until: float) -> bool:
         clvm = Clvm()
         state = reader.coin_state(launcher_id)
-        if not _spent(state, limit) or not _is_launcher(state.coin) or not _minted_by(reader, clvm, state, did, limit):
+        if not _spent(state, limit) or not _is_launcher(state.coin):
             return False
         found = _eve(reader, clvm, state.coin)
-        if found is None:
+        if found is None or not _spent(found[0], limit):
+            return False
+        # Its first spend made the DID its owner, which the DID has to announce in the same block (the second
+        # evidence of flpcr.chain.nfts), or a spend of the DID made it (the first).
+        if found[1].info.current_owner != did and not _minted_by(reader, clvm, state, did, limit):
             return False
         file_hash, uris = _file_of(found[1])
-        for uri in uris[:2] if file_hash else ():
+        for uri in uris[:3] if file_hash else ():
+            if self.clock() > until:
+                break
             body = self.fetch(uri)
             if body is not None and hashlib.sha256(body).digest() == file_hash:
                 collection, pairs = read_file(body)
@@ -116,7 +122,7 @@ def _spent(state, limit: int) -> bool:
 
 def _minted_by(reader, clvm: Clvm, launcher, did: bytes, limit: int) -> bool:
     """Whether a spend of the DID made the launcher, directly or through the coins flpcr.chain.nfts allows between
-    them. A mint the DID only announced (its launcher's parent is an ordinary coin) is not looked for here."""
+    them."""
     def up(state):
         parent = reader.coin_state(state.coin.parent_coin_info)
         return parent if _spent(parent, limit) else None
