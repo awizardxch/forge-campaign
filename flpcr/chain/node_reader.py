@@ -152,6 +152,35 @@ class NodeReader:
                         self.settled.put_state(k)
         return kids
 
+    def read_children(self, coin_ids: List[bytes], batch: int = 50, most: int = 2000) -> None:
+        """Read many coins' child lists together, for `children` to answer from. Only what is sure to be
+        whole is kept: an empty list, or an answer longer than `most`, is left for `children` to read alone."""
+        if self.settled is not None:  # its rules for what to keep are `children`'s
+            return
+        todo = [k for k in dict.fromkeys(coin_ids) if k not in self._children]
+        for i in range(0, len(todo), batch):
+            asked = todo[i:i + batch]
+            out = self._call("get_coin_records_by_parent_ids",
+                             {"parent_ids": ["0x" + k.hex() for k in asked], "include_spent_coins": True})
+            records = out.get("coin_records") or []
+            if len(records) > most:
+                continue
+            found: Dict[bytes, List[CoinState]] = {}
+            for kid in map(_state, records):
+                found.setdefault(kid.coin.parent_coin_info, []).append(kid)
+            for k in asked:
+                if k not in found:
+                    continue
+                for kid in found[k]:
+                    if kid.spent_height is not None or not self.two_sources:
+                        self._states.setdefault(kid.coin.coin_id(), kid)
+                self._children[k] = found[k]
+
+    def coins_at(self, puzzle_hash: bytes) -> List[CoinState]:
+        """Every coin ever made at one puzzle hash. Not kept: a list to look ahead by."""
+        out = self._call("get_coin_records_by_puzzle_hash", {"puzzle_hash": "0x" + puzzle_hash.hex(), "include_spent_coins": True})
+        return [_state(r) for r in out.get("coin_records") or []]
+
     def coin_spend(self, coin_id: bytes) -> Optional[CoinSpend]:
         if coin_id not in self._spends:
             state = self.coin_state(coin_id)

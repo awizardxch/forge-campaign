@@ -142,6 +142,7 @@ from ..registry import pins_fingerprint
 from ..chain.nfts import Combined
 from ..chain.node_reader import NodeTrails
 from ..holders import HolderIndex
+from ..listed import EXPLORERS
 from ..live_source import LiveLpSource
 from ..lp_crawl import node_rpc
 from ..model import Kind
@@ -191,14 +192,16 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     """source_for(campaigns): every LP holder of the LP campaigns' pools, crawled from chain,
     and every holder of the CAT and NFT campaigns' targets (flpcr.holders; a col1 collection's DID
     and metadata id come from the campaign's own params, committed on chain).
-    `source_for.check(campaign)` raises until a new campaign's holders can all be read.
+    `source_for.check(campaign)` raises until a new campaign's holders can all be read, or one NFT of the
+    collection it names is proved (flpcr.listed).
 
     Every coin record is proved to be as new as the node's height (flpcr.proven_reads). A CAT's or
     collection's holders are not read at all from records that trail. An LP crawl goes on, for the live
     view and a boot, and `source_for.proven(campaigns)` is the block it is known to hold everything up to:
     a root that ends later is not posted (CampaignService.plan_post)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    index = HolderIndex(CurrentReads(node_rpc(node), root_margin), cache_dir / f"holders-{network}", root_margin, cat_issuance_hints(api))
+    index = HolderIndex(CurrentReads(node_rpc(node), root_margin), cache_dir / f"holders-{network}", root_margin, cat_issuance_hints(api),
+                        explorer=EXPLORERS.get(network))
     index.start()
     lp = LiveLpSource.connect(api, node, cache_dir / f"lp-crawl-{network}.json")
     lp.rpc = lp_reads = CurrentReads(node_rpc(node), root_margin, strict=False)
