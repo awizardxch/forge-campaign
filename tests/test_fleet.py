@@ -1067,6 +1067,9 @@ class TestFleetLoop(unittest.TestCase):
                 "spend_bundle": bundle_json(spends, KeySigner([funder.sk], EXTRA).sign(spends))}
         hosted.sequencer.submit(body)
         fx.fleet.step(discover=False, log=lambda m: None)
+        deadline = time.time() + 20  # the pass starts the batch on a thread of its own
+        while hosted.sequencer._kicking and time.time() < deadline:
+            time.sleep(0.05)
         paid = sum(c.amount for c in fx.w.sim.unspent_coins(cat_puzzle_hash(ASSET_A, fx.alice.puzzle_hash), False))
         self.assertEqual(paid, leaf["claimable"])
         # The status names where the reserve sits: the CAT reserve coin is at CAT(asset, that hash).

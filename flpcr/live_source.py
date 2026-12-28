@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import threading
 import urllib.request
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -71,6 +72,8 @@ class LiveLpSource:
     # pool launcher id -> the protocol the responder lists it at (`poolVersion`)
     versions: Dict[bytes, int] = field(default_factory=dict)
     fee_walks: Dict[bytes, PoolFeeWalk] = field(default_factory=dict)
+    # Held while a crawl or fee walk is read or changed: root posts, the watcher and the HTTP threads share them.
+    lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     _walked: Set[bytes] = field(default_factory=set, init=False, repr=False)  # fee walks brought to the tip in this process
 
     @classmethod
@@ -98,21 +101,23 @@ class LiveLpSource:
 
     def refresh(self, assets) -> None:
         """Bring the crawl of each asset up to the chain's tip, then save the cache."""
-        for asset in assets:
-            crawl = self.crawls.setdefault(asset, LpCrawl(asset))
-            crawl.update(self.rpc)
-        self.save_cache()
+        with self.lock:
+            for asset in assets:
+                crawl = self.crawls.setdefault(asset, LpCrawl(asset))
+                crawl.update(self.rpc)
+            self.save_cache()
 
     def refresh_fees(self, pools) -> None:
         """Bring the fee walk of each pool up to the chain's tip, then save the cache."""
-        for pool in pools:
-            protocol = self.protocol(pool)  # refuses any revision the fee reader does not pin
-            walk = self.fee_walks.setdefault(pool, PoolFeeWalk(pool, protocol))
-            if walk.protocol is None:
-                walk.protocol = protocol
-            walk.update(self.rpc)
-            self._walked.add(pool)
-        self.save_cache()
+        with self.lock:
+            for pool in pools:
+                protocol = self.protocol(pool)  # refuses any revision the fee reader does not pin
+                walk = self.fee_walks.setdefault(pool, PoolFeeWalk(pool, protocol))
+                if walk.protocol is None:
+                    walk.protocol = protocol
+                walk.update(self.rpc)
+                self._walked.add(pool)
+            self.save_cache()
 
     # --- Source ---------------------------------------------------------------------------
 
@@ -128,14 +133,16 @@ class LiveLpSource:
         return check_protocol(pool_launcher, self.lp_assets[pool_launcher], self.versions.get(pool_launcher))
 
     def holder_events(self, asset_id: bytes, before: int) -> List[HolderEvent]:
-        if asset_id not in self.crawls:
-            self.refresh([asset_id])
-        return self.crawls[asset_id].events(before)
+        with self.lock:
+            if asset_id not in self.crawls:
+                self.refresh([asset_id])
+            return self.crawls[asset_id].events(before)
 
     def fee_events(self, pool_launcher: bytes, start: int, end: int) -> List[Tuple[int, Fraction]]:
-        if pool_launcher not in self._walked:
-            self.refresh_fees([pool_launcher])
-        return sorted((h, fee_weight(w)) for h, w in self.fee_walks[pool_launcher].events(start, end))
+        with self.lock:
+            if pool_launcher not in self._walked:
+                self.refresh_fees([pool_launcher])
+            return sorted((h, fee_weight(w)) for h, w in self.fee_walks[pool_launcher].events(start, end))
 
     def nft_events(self, collection_id: bytes, before: int) -> List[HolderEvent]:
         return []

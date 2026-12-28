@@ -4,6 +4,7 @@
 records as they were at `frozen`: what coinset answers when one of its servers, or its index of coins,
 is behind. Before this, a root counted such records as if they were current."""
 
+import threading
 import pathlib
 import sys
 import tempfile
@@ -263,7 +264,7 @@ class TestLiveSourceProof(unittest.TestCase):
         for _ in range(60):
             self.sim.create_block()
         self.node = TrailingNode(self.sim)
-        self.lp = types.SimpleNamespace(lp_asset=lambda pool: pool, rpc=None, refresh=lambda assets: [
+        self.lp = types.SimpleNamespace(lp_asset=lambda pool: pool, rpc=None, lock=threading.RLock(), refresh=lambda assets: [
             self.lp.rpc("get_coin_records_by_names", {"names": [hx(a) for a in assets], "include_spent_coins": True})])
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -272,6 +273,13 @@ class TestLiveSourceProof(unittest.TestCase):
             self.source_for = main.live_source_factory("testnet11", "node", "api", pathlib.Path(tmp.name))
         self.lp.rpc.sleep = lambda s: None
         self.camp = lambda pool, kind=Kind.LP_HOLD: types.SimpleNamespace(kind=kind, target=pool, params=Params(), start=1)
+
+    def test_a_round_is_proved_with_the_crawls_held(self):
+        """A fee walk on another thread reads through the same proof: it must wait for the round to end."""
+        held, begin = [], self.lp.rpc.begin
+        self.lp.rpc.begin = lambda: (held.append(self.lp.lock._is_owned()), begin())
+        self.source_for.replay([self.camp(b"\x01" * 32)], time.time())
+        self.assertEqual(held, [True])
 
     def test_proven_follows_the_refresh(self):
         a, b, tip = self.camp(b"\x01" * 32), self.camp(b"\x02" * 32), self.sim.height() - 1
