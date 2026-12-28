@@ -288,6 +288,53 @@ class TestCollectionCrawl(Base):
             c.update(reader, self.tip(), workers=workers)
             self.assertEqual(c.to_json(), plain.to_json())
 
+    def test_a_dids_history_is_read_together_and_the_list_decides_nothing(self):
+        for i in range(12):
+            nfts, _ = self.mint(WIZARDS, self.alice)
+            if i % 3 == 0:
+                self.kit.transfer(self.alice, nfts[0], self.bob.puzzle_hash)
+        plain = self.fresh().to_json()
+
+        def read(lists):
+            """The crawl, and how often one coin's children were asked for alone."""
+            rpc, alone = SimRpc(self.sim), [0]
+
+            def node(endpoint, body):
+                if endpoint == "get_coin_records_by_puzzle_hash":
+                    out = rpc(endpoint, body)
+                    return {**out, "coin_records": lists(out["coin_records"])}
+                alone[0] += endpoint == "get_coin_records_by_parent_ids" and len(body["parent_ids"]) == 1
+                return rpc(endpoint, body)
+
+            c = CollectionCrawl(self.did_id)
+            c.update(NodeReader(node), self.tip(), workers=4)
+            return c.to_json(), alone[0]
+
+        def broken(_records):
+            raise RuntimeError("the node does not list them")
+
+        whole, together = read(lambda records: records)
+        none, alone = read(lambda records: [])
+        self.assertEqual((whole, none), (plain, plain))
+        self.assertLess(together, alone / 2)
+        for lists in (lambda r: r[::2], lambda r: r[:3], broken):  # a list with holes, cut short, or refused
+            self.assertEqual(read(lists)[0], plain)
+
+    def test_children_read_together_are_kept_only_when_whole(self):
+        nfts, _ = self.mint(WIZARDS, self.alice, 3)
+        parents = [self.did_id, nfts[0].info.launcher_id]
+        for most, calls in ((2000, 1), (1, 3)):  # past `most` the answer may be cut short: each is read alone
+            rpc = SimRpc(self.sim)
+            reader = NodeReader(rpc)
+            reader.read_children(parents, most=most)
+            got = [[k.coin.coin_id() for k in reader.children(p)] for p in parents]
+            self.assertEqual(got, [[k.coin.coin_id() for k in self.sim.children(p)] for p in parents])
+            self.assertEqual(rpc.calls.count("get_coin_records_by_parent_ids"), calls)
+        rpc = SimRpc(self.sim)
+        reader = NodeReader(rpc)
+        reader.read_children([bytes(32)])
+        self.assertEqual(reader._children, {})  # "made nothing" may be a node that trails
+
     def test_a_node_failing_part_way_loses_no_mint(self):
         for _ in range(3):
             self.mint(WIZARDS, self.alice)
@@ -409,9 +456,10 @@ class TestCollectionCrawl(Base):
         launchers = list(plain.nfts)
         for hidden in [self.did_id, *spent, *launchers]:
             def trailing(endpoint, body, hidden=hidden):
-                if endpoint == "get_coin_records_by_parent_ids" and body["parent_ids"] == ["0x" + hidden.hex()]:
-                    return {"success": True, "coin_records": []}
-                return rpc(endpoint, body)
+                out = rpc(endpoint, body)
+                if endpoint == "get_coin_records_by_parent_ids":  # alone or among others
+                    out["coin_records"] = [r for r in out["coin_records"] if r["coin"]["parent_coin_info"] != "0x" + hidden.hex()]
+                return out
 
             c = CollectionCrawl(self.did_id)
             with self.assertRaises(NodeTrails):

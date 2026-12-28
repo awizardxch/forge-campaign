@@ -3,7 +3,9 @@ flpcr.nft_crawl), kept on disk, brought up to date when an answer needs it, and 
 their own when that takes long: a collection or a CAT with years of history takes minutes to hours.
 
   * `check(campaign)` is asked at quote time. It starts the first read and refuses the campaign, saying
-    how far it is, until every holder is known. So no campaign is created that cannot be scored;
+    how far it is, until every holder is known. So no campaign is created that cannot be scored. One for a
+    collection by its `col1` id need not wait: one of its NFTs is proved (flpcr.listed), and the read goes
+    on, for the first root;
   * `events` is asked for a campaign that exists. It answers only up to the height read. An answer that
     would need more than the node can show, or a long read, raises `NotReady` at once, and the caller
     tries again on its next pass: a root is late, never wrong, and nobody else's waits for it.
@@ -29,6 +31,7 @@ from .cat_crawl import CatCrawl, Incomplete, NotSingleIssuance, TooMany, find_is
 from .chain.nfts import _is_launcher
 from .chain.node_reader import NodeReader, NodeTrails
 from .fetch import fetch_public
+from .listed import FETCH_SECONDS, Explorer
 from .lp_crawl import Rpc
 from .model import Campaign, Kind
 from .nft_files import NftFiles, Prior, check, record
@@ -46,6 +49,8 @@ INLINE_BLOCKS = 384  # about two hours: the most the caller's own thread catches
 LOCK_SECONDS = 5.0  # how long an answer waits for a read of its target under way
 SAVE_EVERY = 30.0
 KEEP_REFUSAL = 600.0
+KEEP_LISTED = 3600.0  # an NFT proved to be of a collection stays one
+KEEP_UNLISTED = 60.0  # a page that waits asks again every 20 s
 SWEEP_EVERY = 60.0  # looks for files due to be asked for again
 KEEP_ASKING = 45 * 86400.0  # after the last quote or campaign that needed them (a campaign starts at most 30 days ahead)
 
@@ -69,15 +74,19 @@ class _Job:
 
 class HolderIndex:
     def __init__(self, rpc: Rpc, cache_dir: pathlib.Path, margin: int = 32, hints: Optional[Callable[[bytes], Optional[bytes]]] = None,
-                 fetch=fetch_public, background: bool = True, workers: int = 4, lists: pathlib.Path = LISTS):
+                 fetch=fetch_public, background: bool = True, workers: int = 4, lists: pathlib.Path = LISTS,
+                 explorer: Optional[str] = None):
         """`margin`: blocks behind the node's tip that are read (roots end at least as far back).
         `hints`: asset id -> a coin to look for its issuance from; it need not be right.
-        `background`: False reads everything on the caller's thread, however long it takes."""
+        `background`: False reads everything on the caller's thread, however long it takes.
+        `explorer`: MintGarden's address, for a quote that need not wait (flpcr.listed). None: every one waits."""
         self.rpc, self.dir, self.margin, self.hints = rpc, pathlib.Path(cache_dir), max(0, margin), hints
         self.fetch, self.background, self.workers = fetch, background, workers
         self.clock, self.sleep = time.time, time.sleep
         self.lists, self._whole = pathlib.Path(lists), set()  # `_whole`: CATs whose whole history is wanted
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.explorer = Explorer(explorer, lambda uri: self.fetch(uri, FETCH_SECONDS)) if explorer else None
+        self._listed: Dict[bytes, Tuple[bool, float]] = {}  # holders key -> whether one was proved, and when
         self._crawls: Dict[Tuple[str, bytes], object] = {}
         # A target's lock is held while its crawl is read or changed. `_guard` is for the maps here, is
         # held briefly, and is only ever taken after a target's lock, never before one.
@@ -449,7 +458,12 @@ class HolderIndex:
             else:
                 did, named = campaign.params.collection or (campaign.target, None)
                 key = ("nft", did)
-                crawl = self._for_quote(key, named is not None)
+                try:
+                    crawl = self._for_quote(key, named is not None)
+                except NotReady:  # the read has begun, or is queued: it is for the first root
+                    if named is not None and self._is_listed(campaign, did, named):
+                        return
+                    raise
                 with self._held(key):
                     crawl.asked_at = self.clock()
                     found, whole = crawl.members(named, campaign.params.traits), crawl.members(named)
@@ -464,13 +478,31 @@ class HolderIndex:
                 raise
             raise NotReady(f"the node did not answer ({type(e).__name__}); try again shortly") from e
 
+    def _is_listed(self, campaign: Campaign, did: bytes, named: str) -> bool:
+        """Whether an NFT this campaign would pay was found by its collection id and proved on chain."""
+        if self.explorer is None:
+            return False
+        now, key = time.monotonic(), campaign.holders_key
+        found, at = self._listed.get(key, (False, -KEEP_LISTED))
+        if now - at < (KEEP_LISTED if found else KEEP_UNLISTED):
+            return found
+        try:
+            found = self.explorer.shows(_Whole(NodeReader(self.rpc)), campaign.target, did, named, campaign.params.traits,
+                                        self.settled(), MAX_NFTS)
+        except Exception as e:  # noqa: BLE001 -- the node or the explorer: the quote waits for the read, as without it
+            print(f"flpcr: collection {campaign.target.hex()[:12]} by its id: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            found = False
+        self._listed = {k: v for k, v in self._listed.items() if now - v[1] < KEEP_LISTED}
+        self._listed[key] = (found, time.monotonic())
+        return found
+
     def undecided_files(self, campaign: Campaign) -> int:
         """How many of the DID's NFTs have a metadata file nobody serves: whether they are of the campaign's
         collection is not known, and they earn nothing until it is."""
         if campaign.kind != Kind.NFT_HOLD or not campaign.params.collection:
             return 0
         crawl = self._crawls.get(("nft", campaign.params.collection[0]))
-        return crawl.undecided if crawl is not None else 0
+        return crawl.undecided if crawl is not None and crawl.files_ready else 0  # until then most are only not asked for yet
 
 
 __all__ = ["HolderIndex", "NotReady", "NotSingleIssuance"]

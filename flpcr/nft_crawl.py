@@ -146,7 +146,10 @@ class CollectionCrawl:
             if not eve:
                 return
             self.did_tip = eve[0].coin.coin_id()
+        long = self.through < 0  # much to read: worth listing the DID's coins for
         while not self.did_ended:
+            if long:
+                ahead.line(self.did_tip, DID_BATCH)
             # The DID one spend after another, then what those spends minted, many reads at once.
             # The place in the DID's history moves only once their mints are in.
             spends, tip, ended = [], self.did_tip, False
@@ -163,6 +166,7 @@ class CollectionCrawl:
             for did_coin, nxt in spends:
                 self._mints(reader, Clvm(), did_coin, limit, nxt)  # an allocator keeps everything it ever parsed
             self.did_tip, self.did_ended = tip, ended
+            long = long or len(spends) == DID_BATCH
             if max_nfts is not None and len(self.nfts) > max_nfts:
                 raise TooMany(f"this DID has minted more than {max_nfts:,} NFTs, too many to follow")
             if progress is not None:
@@ -205,7 +209,9 @@ class CollectionCrawl:
         launchers += [m for m in messages if known[m] is not None and _is_launcher(known[m].coin)]
         launchers = [x for x in launchers if x not in self.nfts]
         ahead.children(launchers)
-        ahead.spends([e.coin.coin_id() for x in launchers for e in reader.children(x) if e.coin.amount % 2 == 1])
+        eves = [e.coin.coin_id() for x in launchers for e in reader.children(x) if e.coin.amount % 2 == 1 and e.spent_height is not None]
+        ahead.children(eves)  # each NFT's first coin: its record says when it was made
+        ahead.spends(eves)
 
     def _mints(self, reader, clvm: Clvm, did_coin: bytes, limit: int, successor: Optional[bytes] = None) -> None:
         """The NFTs one DID spend minted (the two kinds of evidence in flpcr.chain.nfts), and what it
@@ -445,6 +451,31 @@ class _Ahead:
 
     def __init__(self, reader, pool: Optional[ThreadPoolExecutor]):
         self.reader, self.pool = reader, pool
+        self._next: Dict[bytes, bytes] = {}  # coin -> the coin it made at a puzzle hash looked at
+        self._looked: Set[bytes] = set()
+
+    def line(self, tip: bytes, count: int) -> None:
+        """The next `count` generations of a singleton, read together. Each names only the one before it, so
+        finding them one by one takes a read after another: 1,150 for a DID that minted as often (2026-12-28).
+        While its puzzle stays the same they all have one puzzle hash, and the node lists those at once. The
+        list decides nothing: the walk still checks each generation, and reads what this did not."""
+        if self.pool is None:
+            return
+        try:
+            state = self.reader.coin_state(tip)
+            if state is None or state.spent_height is None:
+                return
+            if state.coin.puzzle_hash not in self._looked:
+                self._looked.add(state.coin.puzzle_hash)
+                self._next.update((s.coin.parent_coin_info, s.coin.coin_id()) for s in self.reader.coins_at(state.coin.puzzle_hash)
+                                  if s.coin.amount % 2 == 1)
+        except RuntimeError:  # the walk reads for itself, and says what is wrong
+            return
+        ids = [tip]
+        while len(ids) < count and ids[-1] in self._next:
+            ids.append(self._next[ids[-1]])
+        self.children(ids)  # and with them the records of all but the first
+        self.spends(ids)
 
     def _all(self, read, coin_ids: List[bytes]) -> None:
         if self.pool is not None:
@@ -452,7 +483,9 @@ class _Ahead:
                 pass
 
     def children(self, coin_ids: List[bytes]) -> None:
-        self._all(self.reader.children, coin_ids)
+        if self.pool is not None:
+            self.reader.read_children(coin_ids)
+            self._all(self.reader.children, coin_ids)
 
     def spends(self, coin_ids: List[bytes]) -> None:
         self._all(self.reader.coin_spend, coin_ids)
