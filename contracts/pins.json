@@ -44,5 +44,9 @@
     "resolve": "cd475ec5c87497c6ecbee0098e6cb8557d8f82dcda6786e728ac17fe42ef8a1a",
     "refund_stray": "3485240aa7413daa800f4ac15660da1139a26dea9d75f0fd8e89c251efc4e7c7",
     "sweep_stray": "011379bb38f4d7aabea75de4a2501a438c20238736f1be053afaa06ffa96bbaf"
+  },
+  "leaves_v3": {
+    "init": "9fc67f6abc9ac9982e4e81b0e95f4ed26f925869e22a3315c84c3d726d38b086",
+    "claim_nfts": "224a1178c30ed91209552436b49fa2d53689d0913b4f37a5482f9e288d314f52"
   }
 }

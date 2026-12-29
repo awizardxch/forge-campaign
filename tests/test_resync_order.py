@@ -111,6 +111,16 @@ class TestListedBackwards(unittest.TestCase):
             self.skipTest(str(e))
         self.reads_back(*left)
 
+    def test_a_standing_grant_taken_back_and_given_again(self):
+        """On again, but a grant counts its uses, so it is never the record the spend began with."""
+        w, (who, *_) = self.w, self.people
+        h = w.h
+        grant = lambda on: lambda: w.d.delegate(h, who.puzzle_hash, b"\x42" * 32, on)  # noqa: E731
+        push_listed_backwards(w, [grant(1)], [who])
+        w.d = resync(w.sim, Puzzles(Clvm()), w.launcher_id).distributor
+        w.clvm = w.d.clvm
+        self.reads_back(*push_listed_backwards(w, [grant(0), grant(1)], [who]))
+
 
 class TestListedBackwardsV2(TestListedBackwards):
     GRACE = 200

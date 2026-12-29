@@ -17,7 +17,9 @@ CAMPAIGN_TAG = "flpcr-campaign-v1"
 
 def campaign_tag(revision: int) -> str:
     """The first item a campaign id commits to: which puzzle revision's terms the campaign has."""
-    return CAMPAIGN_TAG if revision == 1 else f"flpcr-campaign-v{revision}"
+    return CAMPAIGN_TAG if revision == 1 else "flpcr-campaign-v2"  # revision 3 keeps revision 2's create leaf
+
+
 BPS = 10_000
 # Creation fee, taken out of the deposit: a creator who deposits
 # 1,000 funds a 970 budget. The distributor curries the same number.
@@ -140,6 +142,10 @@ class Params:
     collection: Optional[Tuple[bytes, str]] = None
     # With a collection only: the traits an NFT must have to earn (flpcr.nft_traits). Empty: all of it.
     traits: Traits = ()
+    # NFT_HOLD only, PROTOTYPE: each NFT earns under its launcher id (flpcr.nft_rewards), and whoever
+    # holds it claims, instead of the address that held it. Unclaimed rewards then go with the NFT
+    # when it is sold or sent.
+    per_nft: bool = False
 
     def __post_init__(self) -> None:
         if self.collection is not None:
@@ -151,6 +157,8 @@ class Params:
                 raise ValueError("traits need a collection: they narrow one")
             if canonical(self.traits) != self.traits:
                 raise ValueError("traits are not in their one order (nft_traits.canonical)")
+        if self.per_nft and (self.gates or self.boosts or self.whitelist or self.min_balance):
+            raise ValueError("rewards that go with the NFT take no gates, boosts, whitelist or minimum: those are about a holder")
         if not BPS <= self.boost_cap_bps <= MAX_BOOST_CAP_BPS:
             raise ValueError("boost_cap_bps must be between 10000 (1x) and 100000 (10x)")
         if isinstance(self.fee_window, bool) or not isinstance(self.fee_window, int):
@@ -178,8 +186,11 @@ class Params:
             self.boost_cap_bps,
             self.fee_window,
             # Appended only when set, so campaigns without one keep their ids.
-            *([[self.collection[0], self.collection[1].encode()]] if self.collection else []),
-            *([traits_clvm(self.traits)] if self.traits else []),
+            # Positional: a later field set alone leaves the ones before it empty.
+            *([[self.collection[0], self.collection[1].encode()] if self.collection else []]
+              if self.collection or self.per_nft else []),
+            *([traits_clvm(self.traits)] if self.traits or self.per_nft else []),
+            *([1] if self.per_nft else []),
         ]
 
     def hash(self) -> bytes:
@@ -201,7 +212,7 @@ class Params:
         traits = canonical([(s(name), [s(x) for x in values]) for name, values in v[11]]) if len(v) > 11 else ()
         return cls(time_bps=v[0], fees_bps=v[1], min_balance=v[2], blacklist=frozenset(h(x) for x in v[3]),
                    whitelist=frozenset(h(x) for x in v[4]), forward=bool(v[5]), boost_cap_bps=v[8], fee_window=v[9],
-                   collection=collection, traits=traits)
+                   collection=collection, traits=traits, per_nft=bool(v[12]) if len(v) > 12 else False)
 
 
 @dataclass(frozen=True)
@@ -245,6 +256,8 @@ class Campaign:
             did, uuid = p.collection
             if hashlib.sha256((did.hex() + uuid).encode()).digest() != self.target:
                 raise ValueError("an NFT campaign naming a collection must target its col1 id (sha256 of DID hex + id)")
+        if p.per_nft and self.kind != Kind.NFT_HOLD:
+            raise ValueError("only an NFT_HOLD campaign pays per NFT")
         if self.kind in (Kind.CAT_HOLD, Kind.NFT_HOLD) and p.fees_bps:
             raise ValueError(f"fee weighting needs a pool; {self.kind.name} is time only")
         if p.min_balance < 0:

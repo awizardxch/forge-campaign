@@ -78,12 +78,12 @@ class SimWorld:
                  reward_asset: bytes = bytes(32), rotate_delay: int = 24, delegate_fee: int = 0,
                  init: bool = True, raw_config: Optional[dict] = None, raw_bond: Optional[dict] = None,
                  engine_ph: Optional[bytes] = None, finalizer: Optional[str] = None,
-                 reclaim_grace: Optional[int] = None):
+                 reclaim_grace: Optional[int] = None, pays_nfts: bool = False):
         """`reward_asset` bytes(32) pays rewards in XCH; anything else is a CAT
         asset id, minted here with a fabricated lineage (test setup only).
         `delegate_fee` defaults to 0 here so most tests need no fee coin; the
         fee's own tests set it. `raw_config` overwrites Config fields after
-        its own validation (`reclaim_grace` makes a revision 2 distributor), so a probe can hand the init leaf a Config the
+        its own validation (`reclaim_grace` makes a revision 2 distributor, with `pays_nfts` a revision 3 one), so a probe can hand the init leaf a Config the
         Python side would refuse; `init=False` leaves the distributor
         uninitialized."""
         self.clvm = Clvm()
@@ -98,7 +98,7 @@ class SimWorld:
             self.launcher_id, reward_asset, k.ph("dev"), k.ph("admin"), k.ph("guardian"), k.ph("router"),
             fee_bps=fee_bps, dispute_blocks=dispute_blocks, rotate_delay=rotate_delay, delegate_fee=delegate_fee,
             min_campaign_length=min_campaign_length, max_campaign_length=max_campaign_length,
-            max_campaigns=max_campaigns, reclaim_grace=reclaim_grace,
+            max_campaigns=max_campaigns, reclaim_grace=reclaim_grace, pays_nfts=pays_nfts,
         )
         for name, value in (raw_config or {}).items():
             object.__setattr__(self.cfg, name, value)

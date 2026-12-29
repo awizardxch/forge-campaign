@@ -70,8 +70,8 @@ from ..chain.driver import HEIGHT_WINDOW, Prepared, Puzzles
 from ..chain.node_reader import NodeTrails
 from ..chain.resync import Resynced, resync
 from ..engine import EngineState, Root, needs_files, run_epoch
-from ..manifest import committed_files, manifest_hash, publish_manifest, root_to_json  # noqa: F401 (publish_manifest: re-exported)
-from ..merkle import build_tree, claim_leaf
+from ..manifest import committed_files, manifest_hash, publish_manifest, root_to_json, row_of  # noqa: F401 (publish_manifest: re-exported)
+from ..merkle import build_tree, row_leaf
 from ..model import Campaign
 from ..nft_files import FilesDiffer
 from .core import campaigns_from, chain_root_ids
@@ -206,15 +206,15 @@ def _totals_diff(posted: Dict[str, int], expected: Dict[str, int]) -> List[dict]
 
 
 def _holders_diff(manifest: dict, expected: Root) -> List[dict]:
-    posted = {(c["campaign_id"], c["puzzle_hash"]): c["cumulative"] for c in manifest.get("claims", [])}
+    posted = {(c["campaign_id"], row_of(c)[0].hex()): c["cumulative"] for c in manifest.get("claims", [])}
     want = {(c.campaign_id.hex(), c.puzzle_hash.hex()): c.cumulative for c in expected.claims}
     return [{"campaign": cid, "puzzle_hash": ph, "posted": posted.get((cid, ph)), "expected": want.get((cid, ph))}
             for cid, ph in sorted(set(posted) | set(want)) if posted.get((cid, ph)) != want.get((cid, ph))]
 
 
 def _manifest_tree_root(distributor_id: bytes, manifest: dict) -> Optional[str]:
-    leaves = [claim_leaf(distributor_id, bytes.fromhex(c["campaign_id"]), bytes.fromhex(c["puzzle_hash"]), c["cumulative"])
-              for c in manifest.get("claims", [])]
+    rows = [(bytes.fromhex(c["campaign_id"]), *row_of(c), c["cumulative"]) for c in manifest.get("claims", [])]
+    leaves = [row_leaf(distributor_id, cid, who, cumulative, nft) for cid, who, nft, cumulative in rows]
     if not leaves:  # a revision 2 root that pays no one (engine.run_epoch)
         return bytes(32).hex()
     root, _ = build_tree(leaves)

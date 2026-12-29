@@ -78,6 +78,17 @@ def puzzle_hash_of(text: str) -> bytes:
     return raw
 
 
+def nft_id_of(text: str) -> bytes:
+    """An NFT's launcher id, as nft1… or 32 bytes of hex."""
+    text = text.strip()
+    if text.startswith("nft1"):
+        return Address.decode(text).puzzle_hash
+    raw = bytes.fromhex(text.removeprefix("0x"))
+    if len(raw) != 32:
+        raise ValueError("an NFT is named by its nft1… id or its 32-byte launcher id")
+    return raw
+
+
 class PostLimit:
     """At most `per_minute` POSTs a minute from one client (audit 2026-11-10, CS-01, CS-09).
     Every POST costs the service real work (a resync check and a fee estimate for a quote,
@@ -292,8 +303,17 @@ def make_handler(service, sequencer=None, intake=None, watcher=None, post_limit:
                     raw = body.get("addresses") or body.get("puzzle_hashes") or []
                     if not isinstance(raw, list):
                         raise ValueError("addresses is a list")
-                    many = service.claimable_many if path == "/api/v1/claimable" else service.claimed_many
-                    return self.send_json(200, {"success": True, **many([puzzle_hash_of(str(x)) for x in raw])})
+                    held = body.get("nfts") or []
+                    if not isinstance(held, list):
+                        raise ValueError("nfts is a list of launcher ids")
+                    addresses = [puzzle_hash_of(str(x)) for x in raw]
+                    if path == "/api/v1/claimed":
+                        return self.send_json(200, {"success": True, **service.claimed_many(addresses)})
+                    return self.send_json(200, {"success": True, **service.claimable_many(addresses, [nft_id_of(str(x)) for x in held])})
+                if path == "/api/v1/claims/nfts/terms" and sequencer is not None:
+                    if service.s is None:
+                        return self.send_json(503, {"success": False, "error": "booting: resyncing from chain"})
+                    return self.send_json(200, {"success": True, **sequencer.nft_terms(body)})
                 # A 🔐 lock's actions as the distributor's guardian or admin (owner, 2026-11-25 veto;
                 # 2026-11-26 resolve, rotate, cancel-rotation, reclaim; 2026-12-22 sweep). The Forge router calls these
                 # over the compose network when a lock proposes and executes one; Caddy refuses

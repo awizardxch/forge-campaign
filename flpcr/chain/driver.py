@@ -54,7 +54,7 @@ from chia_wallet_sdk import (
 
 from ..clvm import sha256tree
 from ..distributor import HEIGHT_WINDOW, Config
-from ..leaves import LEAVES, V2, leaves_of
+from ..leaves import LEAVES, V2, V3, leaf_source, leaves_of
 from ..model import campaign_tag
 from ..merkle import build_tree, claim_leaf
 from .auth import (
@@ -122,9 +122,10 @@ class Puzzles:
         self.mods: Dict[str, Program] = {}
         for path in COMPILED.glob("*.hex"):
             self.mods[path.stem] = clvm.deserialize(bytes.fromhex(path.read_text().strip()))
-        # Revision 2's leaves, compiled beside revision 1's (contracts/build.py hex_path).
-        for path in COMPILED.with_name(COMPILED.name + "_v2").glob("*.hex"):
-            self.mods[V2 + path.stem] = clvm.deserialize(bytes.fromhex(path.read_text().strip()))
+        # The later revisions' own leaves, compiled beside revision 1's (contracts/build.py hex_path).
+        for prefix, folder in ((V2, "_v2"), (V3, "_v3")):
+            for path in COMPILED.with_name(COMPILED.name + folder).glob("*.hex"):
+                self.mods[prefix + path.stem] = clvm.deserialize(bytes.fromhex(path.read_text().strip()))
         missing = {"action", "reserve_finalizer", "slot", "p2_delegated_by_singleton", "bond_launcher", *LEAVES} - set(self.mods)
         if missing:
             raise FileNotFoundError(f"compiled puzzles missing {sorted(missing)}; run contracts/build.py")
@@ -133,7 +134,7 @@ class Puzzles:
 
     def leaf(self, name: str, revision: int = 1) -> Program:
         """The uncurried leaf `name` of a puzzle revision (`Config.revision`)."""
-        key = V2 + name if revision == 2 else name
+        key = leaf_source(name, revision)
         if key not in self.mods:
             raise FileNotFoundError(f"compiled puzzles missing {key}; run contracts/build.py")
         return self.mods[key]
@@ -175,6 +176,20 @@ class DelegationRecord:
         return (key, (self.active, (self.uses, (self.left, self.right))))
 
 
+@dataclass
+class NftRecord:
+    """PROTOTYPE: an NFT's claim slot (nft_slot.rue) and its creator. One link, to the next key."""
+
+    claimed: int
+    next: bytes
+    creator_parent: bytes
+    creator_inner_ph: bytes
+
+    def value(self, key: bytes):
+        return (key, (self.claimed, self.next))
+
+
+NftUpdate = Tuple[int, bytes]  # (claimed, next)
 ClaimUpdate = Optional[Tuple[int, bytes, bytes]]  # (claimed, left, right); None removes
 DelegationUpdate = Tuple[int, int, bytes, bytes]  # (active, uses, left, right)
 
@@ -204,6 +219,7 @@ class LeafCall:
     fee: int = 0  # network fee the leaf reserves (RESERVE_FEE)
     claim_updates: Dict[bytes, ClaimUpdate] = field(default_factory=dict)
     delegation_updates: Dict[bytes, DelegationUpdate] = field(default_factory=dict)
+    nft_updates: Dict[bytes, NftUpdate] = field(default_factory=dict)
     # Coins the caller's own spend must create: (puzzle hash, amount, memo).
     # A dispute's bond launcher is one.
     creations: List[Tuple[bytes, int, bytes]] = field(default_factory=list)
@@ -212,7 +228,8 @@ class LeafCall:
 
     @property
     def touched(self) -> Set[Tuple[str, bytes]]:
-        return {("claim", k) for k in self.claim_updates} | {("delegation", k) for k in self.delegation_updates}
+        return {("claim", k) for k in self.claim_updates} | {("delegation", k) for k in self.delegation_updates} | {
+            ("nft", k) for k in self.nft_updates}
 
 
 @dataclass
@@ -236,6 +253,7 @@ class Prepared:
     # receiver, which is the refusal a probe observes. A real builder should
     # treat a non-empty list as "resync first".
     unresolved: List[bytes] = field(default_factory=list)
+    nft_updates: Dict[bytes, NftUpdate] = field(default_factory=dict)
 
     @property
     def state(self) -> ChainState:
@@ -253,6 +271,23 @@ class ClaimRequest:
     cumulative: int
     proof: tuple
     auth: Auth = ByMessage()
+
+    @property
+    def key(self) -> tuple:
+        return (self.campaign_id, self.puzzle_hash)
+
+
+LATER = "later"  # Distributor._join_group: not in this generation
+KEY_CLAIM_COST = 140_000_000  # one ordinary claim in a bundle that also has NFT claims (measured: 137.6M with its fee spend)
+
+
+@dataclass
+class NftGroup:
+    """The NFT claims on one campaign that share an action (`Distributor.sequence`)."""
+
+    requests: list = field(default_factory=list)
+    nfts: Set[bytes] = field(default_factory=set)
+    touched: Set[Tuple[str, bytes]] = field(default_factory=set)
 
 
 @dataclass
@@ -329,6 +364,7 @@ class Distributor:
         self.leaves = {name: puzzles.leaf(name, cfg.revision).curry([config_program]) for name in leaves_of(cfg.revision)}
         self.leaf_hashes = {name: prog.tree_hash() for name, prog in self.leaves.items()}
         self.merkle_root, self.leaf_proofs = build_tree(list(self.leaf_hashes.values()))
+        self.has_nft_list = cfg.revision >= 3
 
         if finalizer is None:
             finalizer = FINALIZER_PINNED if FINALIZER_PINNED in puzzles.mods else FINALIZER_UPSTREAM
@@ -355,6 +391,7 @@ class Distributor:
         self.reserve_cat: Optional[Cat] = None  # set for a CAT reserve
         self.claims: Dict[bytes, ClaimRecord] = {}
         self.delegations: Dict[bytes, DelegationRecord] = {}
+        self.nft_claims: Dict[bytes, NftRecord] = {}  # revision 3's list of paid NFTs; empty before it
         # campaign id -> the addresses its creator excluded (params' blacklist),
         # which every claim on that campaign reveals.
         self.excluded: Dict[bytes, List[bytes]] = {}
@@ -381,7 +418,7 @@ class Distributor:
             cfg.dispute_bond,
             self.bond_ph,
             self.bond_launcher_hash,
-            *([cfg.reclaim_grace] if cfg.revision == 2 else []),
+            *([cfg.reclaim_grace] if cfg.revision >= 2 else []),
         ]
 
     # --- puzzles -------------------------------------------------------------------
@@ -441,6 +478,9 @@ class Distributor:
 
     def delegation_slot_puzzle(self, key: bytes, rec: DelegationRecord) -> Program:
         return self.delegation_1st.curry([self.clvm.atom(sha256tree(rec.value(key)))])
+
+    def nft_slot_puzzle(self, key: bytes, rec: NftRecord) -> Program:
+        return self.slot_1st.curry([self.clvm.atom(sha256tree(rec.value(key)))])
 
     @property
     def chain_state(self) -> ChainState:
@@ -563,6 +603,7 @@ class Distributor:
             Action("init", [h]),
             claim_updates={LOW: (0, LOW, HIGH), HIGH: (0, LOW, HIGH)},
             delegation_updates={LOW: (0, 0, LOW, HIGH), HIGH: (0, 0, LOW, HIGH)},
+            nft_updates={LOW: (0, HIGH)} if self.has_nft_list else {},
         )
 
     def campaign_id(self, creator: bytes, amount: int, start: int, end: int, kind: int, target: bytes,
@@ -855,6 +896,10 @@ class Distributor:
                 if only is None or ("delegation", key) in only:
                     puzzle = self.delegation_slot_puzzle(key, rec)
                     by_ph[puzzle.tree_hash()] = (puzzle, rec.creator_parent, rec.creator_inner_ph)
+            for key, rec in self.nft_claims.items():
+                if only is None or ("nft", key) in only:
+                    puzzle = self.nft_slot_puzzle(key, rec)
+                    by_ph[puzzle.tree_hash()] = (puzzle, rec.creator_parent, rec.creator_inner_ph)
 
         index(touched)
         if touched is not None:
@@ -917,6 +962,7 @@ class Distributor:
             claim_updates=claim_updates,
             delegation_updates=delegation_updates,
             unresolved=unresolved,
+            nft_updates={k: v for call in calls for k, v in call.nft_updates.items()},
         )
 
     def apply(self, prepared: Prepared) -> None:
@@ -932,6 +978,8 @@ class Distributor:
                 self.claims[key] = ClaimRecord(claimed, left, right, parent, old_inner_ph)
         for key, (active, uses, left, right) in prepared.delegation_updates.items():
             self.delegations[key] = DelegationRecord(active, uses, left, right, parent, old_inner_ph)
+        for key, (claimed, nxt) in prepared.nft_updates.items():
+            self.nft_claims[key] = NftRecord(claimed, nxt, parent, old_inner_ph)
         self.lineage = [parent, old_inner_ph, 1]
         self.state = prepared.new_state
         self.coin = Coin(old_coin.coin_id(), self.successor_puzzle_hash(prepared.new_state), 1)
@@ -946,13 +994,14 @@ class Distributor:
 
     def _mark(self):
         return (self.state, self.coin, self.lineage, self.reserve_coin, getattr(self, "reserve_cat", None),
-                dict(self.claims), dict(self.delegations))
+                dict(self.claims), dict(self.delegations), dict(self.nft_claims))
 
     def _rewind(self, mark) -> None:
         (self.state, self.coin, self.lineage, self.reserve_coin, reserve_cat,
          self.claims, self.delegations) = mark[0], mark[1], mark[2], mark[3], mark[4], dict(mark[5]), dict(mark[6])
         if reserve_cat is not None:
             self.reserve_cat = reserve_cat
+        self.nft_claims = dict(mark[7])
 
     def spend_cost(self, spends: Sequence[CoinSpend]) -> int:
         """What consensus charges these spends: CLVM execution, 12,000 per
@@ -982,13 +1031,22 @@ class Distributor:
         up to `per_generation`. Generations are added while the bundle's
         cost (`spend_cost`) stays under `max_cost`; the rest is `deferred`. One request
         per (campaign, holder): the highest cumulative wins. The driver is left
-        where it was: apply the batch with `apply_batch` once it confirms."""
-        best: Dict[bytes, ClaimRequest] = {}
+        where it was: apply the batch with `apply_batch` once it confirms.
+
+        PROTOTYPE: a request may also be an `NftClaimRequest`. A generation makes one action of every such
+        claim on one campaign; `max_cost` then counts the spends they bring too, and requests take their
+        share of it in the order given, so a claim for many NFTs is not passed over for later ones."""
+        from .nft_batch import NftClaimRequest
+        best: Dict[object, ClaimRequest] = {}
         for r in requests:
+            if isinstance(r, NftClaimRequest):
+                best[id(r)] = r  # each stands alone: its signature covers its NFTs together
+                continue
             key = self.claim_key(r.campaign_id, r.puzzle_hash)
             if key not in best or r.cumulative > best[key].cumulative:
                 best[key] = r
         queue = list(best.values())
+        limit = max_cost if any(isinstance(r, NftClaimRequest) for r in queue) else None
         mark = self._mark()
         generations: List[Prepared] = []
         placed: List[ClaimRequest] = []
@@ -1000,9 +1058,20 @@ class Distributor:
                 truth = self.clvm.pair(self.clvm.nil(), self.state)  # run each claim once, on the one before
                 seen: Set[Tuple[str, bytes]] = set()
                 payments: Set[Tuple[bytes, int]] = set()
+                groups: Dict[bytes, NftGroup] = {}  # campaign -> the NFT claims this generation makes one action of
+                room = 0
                 for r in queue:
-                    if len(calls) >= per_generation:
+                    is_nft = isinstance(r, NftClaimRequest)
+                    weight = r.cost if is_nft else KEY_CLAIM_COST
+                    if (len(calls) >= per_generation and not is_nft) or (limit is not None and room and room + weight > limit):
                         later.append(r)
+                        continue
+                    if is_nft:
+                        why = self._join_group(h, r, groups, payments)
+                        if why is None:
+                            room += weight
+                        else:
+                            (later if why == LATER else rejected).append(r if why == LATER else (r, why))
                         continue
                     try:
                         call = self.claim(h, r.campaign_id, r.puzzle_hash, r.cumulative, r.proof, r.auth)
@@ -1023,10 +1092,19 @@ class Distributor:
                     taken.append(r)
                     seen |= call.touched
                     payments.add(payment)
+                    room += weight
+                for campaign_id, group in groups.items():
+                    truth, call = self._group_call(h, campaign_id, group, truth, rejected)
+                    if call is not None:
+                        calls.append(call)
+                        taken += group.requests
                 if not calls:
+                    if later and len(later) < len(queue):  # some were refused: the others may still go
+                        queue = later
+                        continue
                     break
                 prepared = self.prepare(calls)
-                step = self.spend_cost(prepared.spends)
+                step = self.spend_cost(prepared.spends) + sum(r.own_cost for r in taken if isinstance(r, NftClaimRequest))
                 if generations and cost + step > max_cost:
                     later = taken + later
                     queue = later
@@ -1039,6 +1117,55 @@ class Distributor:
         finally:
             self._rewind(mark)
         return ClaimBatch(generations, placed, queue, rejected, cost)
+
+    def _join_group(self, h: int, r, groups, payments) -> Optional[str]:
+        """Take NFT claim `r` into this generation's action for its campaign: None if taken, LATER if it needs
+        a generation of its own, else why it cannot be built. The leaf's verdict comes in `_group_call`."""
+        from .nft_batch import claim_together
+        group = groups.get(r.campaign_id) or NftGroup()
+        nfts = {i.nft for i in r.items}
+        others = {k for cid, g in groups.items() if cid != r.campaign_id for k in g.touched}
+        try:
+            call = claim_together(self, h, r.campaign_id, [r])
+        except (ValueError, KeyError) as e:
+            return str(e)
+        if nfts & group.nfts or call.touched & others:
+            return LATER
+        amount = 0
+        for i in r.items:
+            rec = self.nft_claims.get(self.claim_key(r.campaign_id, i.nft))
+            amount += i.cumulative - (rec.claimed if rec else 0)
+        # Two payments of one amount to one address would be one coin. Anybody can sign for another's address,
+        # so such a claim waits for the next generation instead of holding the first one up.
+        if (r.to, amount) in payments:
+            return LATER
+        payments.add((r.to, amount))
+        group.requests.append(r)
+        group.nfts |= nfts
+        group.touched |= call.touched
+        groups[r.campaign_id] = group
+        return None
+
+    def _group_call(self, h: int, campaign_id: bytes, group, truth: Program, rejected: list):
+        """(the truth after it, the action) for a generation's NFT claims on one campaign. If the leaf
+        refuses them together, they are added one at a time, and those it then refuses are rejected."""
+        from .nft_batch import claim_together
+        try:
+            call = claim_together(self, h, campaign_id, group.requests)
+            return self.run_leaf(call.action.leaf, truth, call.action.solution)[0], call
+        except ValueError:
+            pass
+        kept, best = [], (truth, None)
+        for r in group.requests:
+            call = claim_together(self, h, campaign_id, [*kept, r])
+            try:
+                best = self.run_leaf(call.action.leaf, truth, call.action.solution)[0], call
+            except ValueError as e:
+                rejected.append((r, str(e)))
+                continue
+            kept.append(r)
+        group.requests = kept
+        return best
 
     def reloaded(self) -> "Distributor":
         """The same distributor in a fresh allocator. The SDK's allocator never
@@ -1078,6 +1205,7 @@ class Distributor:
             "claims": {k.hex(): record(v) for k, v in self.claims.items()},
             "delegations": {k.hex(): record(v) for k, v in self.delegations.items()},
             "excluded": {k.hex(): [x.hex() for x in v] for k, v in self.excluded.items()},
+            **({"nft_claims": {k.hex(): record(v) for k, v in self.nft_claims.items()}} if self.has_nft_list else {}),
             **({"reserve_lineage": _lineage_json(self.reserve_cat.lineage_proof)} if self.is_cat else {}),
         }
 
@@ -1097,6 +1225,9 @@ class Distributor:
         self.reserve_coin = coin(snap["reserve_coin"])
         self.claims = {bytes.fromhex(k): ClaimRecord(**unhex(v)) for k, v in snap["claims"].items()}
         self.delegations = {bytes.fromhex(k): DelegationRecord(**unhex(v)) for k, v in snap["delegations"].items()}
+        if self.has_nft_list != ("nft_claims" in snap):
+            raise ValueError("snapshot is of a distributor with other leaves")
+        self.nft_claims = {bytes.fromhex(k): NftRecord(**unhex(v)) for k, v in snap.get("nft_claims", {}).items()}
         self.excluded = {bytes.fromhex(k): [bytes.fromhex(x) for x in v] for k, v in snap.get("excluded", {}).items()}
         if self.is_cat:
             if "reserve_lineage" not in snap:

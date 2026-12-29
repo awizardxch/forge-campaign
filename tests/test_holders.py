@@ -24,6 +24,7 @@ from flpcr.lp_crawl import BURN_PUZZLE_HASH  # noqa: E402
 from flpcr.model import BLOCKS_PER_DAY  # noqa: E402
 from flpcr.chain.node_reader import NodeReader, NodeTrails  # noqa: E402
 from flpcr.lp_crawl import LpCrawl
+from flpcr.service import main  # noqa: E402
 from flpcr.nft_crawl import READY_TRIES, TRY_PAUSE, CollectionCrawl, _Whole  # noqa: E402
 from flpcr.sources import FixtureSource  # noqa: E402
 from sim_rpc import SimRpc, issue_cat, send_cat  # noqa: E402
@@ -541,8 +542,8 @@ class TestHolderIndex(Base):
         self.did = self.kit.create_did(self.minter)
         body = chip7(WIZARDS)
         self.files["https://meta.invalid/w"] = body
-        _, self.did = self.kit.mint(self.minter, self.did, 2, to_ph=self.bob.puzzle_hash,
-                                    metadata_uris=["https://meta.invalid/w"], metadata_hash=hashlib.sha256(body).digest())
+        self.minted, self.did = self.kit.mint(self.minter, self.did, 2, to_ph=self.bob.puzzle_hash,
+                                              metadata_uris=["https://meta.invalid/w"], metadata_hash=hashlib.sha256(body).digest())
         self.did_id = self.did.info.launcher_id
 
     def campaign(self, kind, target, **params):
@@ -561,6 +562,26 @@ class TestHolderIndex(Base):
         src = Combined(FixtureSource(), nfts, [self.asset], ix.cat_events)
         self.assertEqual(set(accrue(cat, src, 1, 11)), {self.alice.puzzle_hash})
         self.assertEqual(set(accrue(nft, src, 1, 11)), {self.bob.puzzle_hash})
+
+    def test_a_campaign_that_pays_each_nft_through_the_hosts_own_source(self):
+        """The reader the hosted service makes (flpcr.service.main), not a test's: it once could not say who held
+        which NFT, and a root of such a campaign would have failed there alone."""
+        named = (self.did_id, WIZARDS)
+        ix = self.index()
+        nft = self.campaign(Kind.NFT_HOLD, collection_id(*named), collection=named, per_nft=True)
+        whole = self.campaign(Kind.NFT_HOLD, self.did_id, per_nft=True)
+        ix.check(nft)
+        self.blocks(12)
+        with mock.patch.object(main, "HolderIndex", return_value=ix), mock.patch.object(ix, "start"), \
+                mock.patch.object(main, "LiveLpSource"):
+            source_for = main.live_source_factory("testnet11", "http://127.0.0.1:1", "http://127.0.0.1:1", self.dir)
+        ids = {n.info.launcher_id for n in self.minted}
+        for c in (nft, whole):
+            src = source_for([c])
+            self.assertEqual(set(accrue(c, src, 1, 11)), ids)
+            self.assertEqual({(s.launcher_id, s.owner) for s in src.nft_spans(c.holders_key, 11)}, {(x, self.bob.puzzle_hash) for x in ids})
+        counted, *_ = ix.nft_files(named, 11)
+        self.assertEqual({s.launcher_id for s in source_for([nft]).nft_spans(nft.holders_key, 11, counted.counted)}, ids)
 
     def test_a_root_says_which_nfts_it_counted_and_is_scored_again_from_that(self):
         named = (self.did_id, WIZARDS)
