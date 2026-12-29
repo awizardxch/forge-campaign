@@ -16,6 +16,10 @@ A request is everything one claimant brings:
 * Message claims (locks, multisigs, vaults): no `public_key`; `spend_bundle`'s spends send
   "k" + leaf in mode 16 from the claimed address and pay the fee. A lock's executed proposal
   is exactly such a bundle.
+* NFT claims (PROTOTYPE: campaigns that pay each NFT, Params.per_nft): {"campaign", "to", "nfts": [launcher
+  ids]}, and `spend_bundle` spends each of those NFTs itself, sending "n" + claim id in mode 16 and asserting
+  the reserve's payment (`nft_claim_terms`, flpcr.chain.nft_batch). They are paid together or not at all.
+  What is owed is read when the batch is built, so a new root or another claim landing first costs nothing.
 
 Everything the service can check is checked before a request is queued: the key hashes to
 the address, the signatures verify, the messages are there, the coins are unspent and not
@@ -41,22 +45,24 @@ else has already spent.
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import threading
 import traceback
 import time
-from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from dataclasses import dataclass, field, replace
+from typing import Callable, Dict, List, Optional, Tuple
 
-from chia_wallet_sdk import Clvm, Coin, CoinSpend, PublicKey, Signature, standard_puzzle_hash
+from chia_wallet_sdk import Clvm, Coin, CoinSpend, Constants, PublicKey, Signature, standard_puzzle_hash
 
 from ..chain.auth import BySignature, ByMessage
 from ..chain.driver import ClaimRequest
+from ..chain.nft_batch import CLAIM_COST as NFT_CLAIM_COST, ITEM_COST as NFT_ITEM_COST, Item, NftClaimRequest, consent_conditions
 from ..chain.signer import ADDITIONAL_DATA, AGG_SIG_ME, AGG_SIG_UNSAFE, MAX_COST
 from ..chain.values import to_bytes, to_int, to_list
 from ..chain.node_reader import NodeTrails
 from .chain import NodeBusy, PushRefused
-from .http import puzzle_hash_of
+from .http import nft_id_of, puzzle_hash_of
 
 # What a claim costs the chain, with its fee spend (measured 2026-11-28 on the simulator, the SDK's
 # consensus cost: 137.6M for a key claim alone, 137.6M more for each one beside it; bytes at 12,000
@@ -76,13 +82,20 @@ CLAIM_WAIT_SECONDS = 600
 BUSY_FILL = 0.7  # `terms` says busy from here (the router's api/_feeFloor.js)
 FEE_PER_CLAIM = MIN_FEE_PER_COST * CLAIM_COST  # the least a claim may pay: 0.0008 XCH
 MAX_REQUEST_CLAIMS = 32
+# NFTs one request claims for, over all its claims: 40 with their own spends are about 3.6B cost, and the batch
+# they ride in stops at 5B.
+MAX_REQUEST_NFTS = 40
+MAX_REQUEST_COST = 4_800_000_000  # by its own estimate; one over a batch's 5B would wait for good
+NFT_SPEND_COST = 62_000_000  # an NFT's own spend, for a page to size the fee (measured: 61.8M)
+SINGLETON_MOD = Constants.singleton_top_layer_v1_1_hash()
+NO_PROOFS = "waiting: this service has no proofs for the root that is claimable now"
 SOLO_TRIES = 2  # a suspect refused alone this many times is refused for good
 
 
 @dataclass
 class Pending:
     id: str
-    claims: List[ClaimRequest]
+    claims: list  # ClaimRequest or NftClaimRequest
     signature: Signature  # key claims' leaf signatures, aggregated with the bundle's
     spends: List[CoinSpend]
     fee: int
@@ -92,6 +105,12 @@ class Pending:
     at: float = field(default_factory=time.time)
     suspect: bool = False  # it rode in a batch the chain refused: pushed alone from now on
     solo_refusals: int = 0
+    expires: Optional[int] = None  # an NFT claim's own limit: the chain refuses it from this height
+
+    @property
+    def weight(self) -> int:
+        """Its share of a batch's cost, against the others'."""
+        return sum(c.cost if isinstance(c, NftClaimRequest) else CLAIM_COST for c in self.claims)
 
 
 def _bundle(clvm: Clvm, body: Optional[dict]):
@@ -184,6 +203,12 @@ class ClaimSequencer:
                 "max_request_claims": MAX_REQUEST_CLAIMS,
                 # Distributors one joint claim takes (flpcr.service.joint MAX_PARTS): the page splits past it.
                 "max_joint_parts": MAX_REQUEST_CLAIMS,
+                **({"nft": {"cost_per_claim": NFT_CLAIM_COST, "cost_per_nft": NFT_ITEM_COST + NFT_SPEND_COST,
+                            "cost_per_nft_spend": NFT_SPEND_COST,  # of that, once however many coins it claims
+                            "max_request_nfts": MAX_REQUEST_NFTS,
+                            # Over one request, joint or not: claims * cost_per_claim, and each NFT's one
+                            # spend and cost_per_nft less that for every claim it is in.
+                            "max_request_cost": MAX_REQUEST_COST}} if self.service.s and self.service.d.has_nft_list else {}),
                 # Per request (not per claim): a CREATE_COIN of at least this to `root_fee_ph`.
                 "root_fee": self.root_fee if to is not None else 0,
                 "root_fee_ph": to.hex() if to is not None and self.root_fee else None}
@@ -214,6 +239,8 @@ class ClaimSequencer:
         requests: List[ClaimRequest] = []
         seen = set()
         for item in claims:
+            if "nfts" in item:
+                raise ValueError("claims for NFTs and claims for addresses are separate requests")
             ph = puzzle_hash_of(item.get("address") or item.get("puzzle_hash") or "")
             cid = bytes.fromhex(str(item.get("campaign", "")).removeprefix("0x"))
             if (cid, ph) in seen:
@@ -239,6 +266,167 @@ class ClaimSequencer:
             requests.append(ClaimRequest(cid, ph, leaf["cumulative"], proof, auth))
         return requests, pks, msgs
 
+    # --- claims for NFTs (PROTOTYPE) ------------------------------------------------------------
+
+    @staticmethod
+    def _nft_claim(item: dict) -> tuple:
+        """(campaign id, launcher ids, the address to pay) as a request names them."""
+        cid = bytes.fromhex(str(item.get("campaign", "")).removeprefix("0x"))
+        raw = item.get("nfts")
+        if len(cid) != 32 or not isinstance(raw, list) or not raw or len(raw) > MAX_REQUEST_NFTS:
+            raise ValueError(f"a claim for NFTs names a campaign and 1 to {MAX_REQUEST_NFTS} NFTs")
+        nfts = [nft_id_of(str(x)) for x in raw]
+        if len(set(nfts)) != len(nfts):
+            raise ValueError("an NFT is named twice in one claim")
+        return cid, nfts, puzzle_hash_of(str(item.get("to") or ""))
+
+    def nft_terms(self, body: dict) -> dict:
+        return self.service.nft_claim_terms(*self._nft_claim(body))
+
+    def _items(self, cid: bytes, nfts: List[bytes], inner: Dict[bytes, bytes], h: int) -> Optional[tuple]:
+        """What the claimable root owes each NFT now; None if this host has no proofs for that root."""
+        rows = self.service.nft_rows(cid, nfts, h)
+        if rows is None:
+            return None
+        for n, row in zip(nfts, rows):
+            if row is None:
+                raise ValueError(f"nothing to claim for NFT {n.hex()[:12]}… in campaign {cid.hex()[:12]}…")
+        return tuple(Item(n, inner[n], row.cumulative, row.proof) for n, row in zip(nfts, rows))
+
+    @staticmethod
+    def nfts_spent(conds: List[tuple], spends: List[CoinSpend], clvm: Clvm) -> Dict[bytes, Tuple[bytes, bytes]]:
+        """The NFTs a request spends: launcher id -> (coin id, inner puzzle hash)."""
+        singles: Dict[bytes, Tuple[bytes, bytes]] = {}
+        for s in spends:
+            puzzle = clvm.deserialize(s.puzzle_reveal)
+            if bytes(puzzle.tree_hash()) != s.coin.puzzle_hash:
+                raise ValueError("a spend reveals a puzzle that is not its coin's")
+            # A coin anybody makes at an NFT's puzzle hash is not that NFT: the singleton proves its parent was
+            # one, and says which parent (71). That has to be this coin's.
+            mine = {70: s.coin.coin_id(), 71: s.coin.parent_coin_info, 72: s.coin.puzzle_hash}
+            for c in conds:
+                if c[4] == s.coin.coin_id() and ((c[0] in mine and c[1] != mine[c[0]]) or (c[0] == 73 and c[2] != s.coin.amount)):
+                    raise ValueError("a spend is not good for the coin it names")
+            top = puzzle.uncurry()
+            if top is not None and bytes(top.program.tree_hash()) == SINGLETON_MOD and len(top.args) == 2:
+                singles[to_bytes(top.args[0].rest().first())] = (s.coin.coin_id(), bytes(top.args[1].tree_hash()))
+        return singles
+
+    def parse_nft_claims(self, claims: list, conds: List[tuple], singles: Dict[bytes, Tuple[bytes, bytes]], h: int) -> tuple:
+        """A request's claims for NFTs on this distributor, each checked: the NFTs' own coins are spent with it
+        (`nfts_spent`), and each consents to exactly this claim and asserts that the reserve pays it. Returns
+        (the claims, the messages they use, the announcements they wait for); `settle_nft_claims` then checks
+        the request as a whole, over every distributor it claims on."""
+        svc = self.service
+        d = svc.d
+        if not d.has_nft_list:
+            raise ValueError("this distributor pays addresses, not NFTs")
+        out, says, checks, named = [], set(), set(), set()
+        for item in claims:
+            cid, nfts, to = self._nft_claim(item)
+            if to == d.reserve_ph:  # lost there, and with the right amount it is the reserve's own next coin
+                raise ValueError("a claim cannot pay the distributor's own reserve")
+            send, check = consent_conditions(d, cid, nfts, to)
+            for n in nfts:
+                if (cid, n) in named:
+                    raise ValueError("an NFT is claimed for twice in one request")
+                named.add((cid, n))
+                if n not in singles:
+                    raise ValueError(f"no spend of NFT {n.hex()[:12]}… comes with the claim: only its holder can claim")
+                coin_id = singles[n][0]
+                if not any(c[0] == 66 and c[1] == 16 and c[2] == send[2] and c[4] == coin_id for c in conds):
+                    raise ValueError(f"NFT {n.hex()[:12]}…'s spend does not agree to this claim")
+                if not any(c[0] == 63 and c[1] == check[1] and c[4] == coin_id for c in conds):
+                    # Without it the message could be used up by somebody else's coin, and the claim not paid.
+                    raise ValueError(f"NFT {n.hex()[:12]}…'s spend does not assert that the reserve pays the claim")
+                says.add((coin_id, send[2]))
+            checks.add(check[1])
+            items = self._items(cid, nfts, {n: singles[n][1] for n in nfts}, h)
+            if items is None:
+                raise ValueError(svc.s.mismatch or "no proofs for this root")
+            out.append(NftClaimRequest(to, items, cid))
+        if len(named) > MAX_REQUEST_NFTS:
+            raise ValueError(f"a request claims for at most {MAX_REQUEST_NFTS} NFTs")
+        return out, says, checks
+
+    def settle_nft_claims(self, parts: List[tuple], conds: List[tuple], spends: List[CoinSpend], h: int) -> tuple:
+        """(each part's claims, the height the request expires at or None). `parts` is what `parse_nft_claims`
+        returned on each distributor. An NFT is spent once however many claims it agrees to, so what the spends
+        cost counts once, on the first claim."""
+        says, checks = {x for _, s, _ in parts for x in s}, {x for _, _, c in parts for x in c}
+        expires = self._stands_alone(conds, says, checks, h)
+        claims = [list(c) for c, _, _ in parts]
+        claims[0][0] = replace(claims[0][0], own_cost=self.service.d.spend_cost(spends))
+        if sum(c.cost for part in claims for c in part) > MAX_REQUEST_COST:
+            raise ValueError("the request is more than one transaction holds: claim for fewer campaigns or NFTs at once")
+        return claims, expires
+
+    @staticmethod
+    def _stands_alone(conds: List[tuple], says: set, checks: set, h: int) -> Optional[int]:
+        """What the request's own spends ask of the bundle is in the bundle: a claim that waits for something
+        else would be refused by the chain, and hold up everyone it was sent with. Returns the height it
+        expires at, if it names one: `run_batch` drops it then, before it is sent with others."""
+        coins, puzzles = {c[4] for c in conds}, {c[3] for c in conds if c[0] not in (51, AGG_SIG_ME, AGG_SIG_UNSAFE)}
+        expires = None
+        made = {hashlib.sha256(c[3] + c[1]).digest() for c in conds if c[0] == 62}
+        made_by_coin = {hashlib.sha256(c[4] + c[1]).digest() for c in conds if c[0] == 60}
+        for c in conds:
+            if c[0] == 66 and (c[1] != 16 or (c[4], c[2]) not in says):
+                raise ValueError("a spend sends a message this claim does not use")
+            if c[0] == 67:
+                raise ValueError("a spend waits for a message that does not come with the claim")
+            if (c[0] == 63 and c[1] not in made | checks) or (c[0] == 61 and c[1] not in made_by_coin):
+                raise ValueError("a spend asserts an announcement that does not come with the claim")
+            if (c[0] == 64 and c[1] not in coins) or (c[0] == 65 and c[1] not in puzzles):
+                raise ValueError("a spend needs another spend that does not come with the claim")
+            if 43 <= c[0] <= 48:
+                raise ValueError("a spend asks for a kind of signature this service does not check")
+            if 80 <= c[0] <= 82 or 84 <= c[0] <= 86:
+                raise ValueError("a claim's time limit is a block height (ASSERT_BEFORE_HEIGHT_ABSOLUTE)")
+            if c[0] == 83 and int.from_bytes(c[1], "big", signed=True) >= h:
+                raise ValueError("the claim is not good yet")
+            if c[0] == 87:
+                limit = int.from_bytes(c[1], "big", signed=True)
+                expires = limit if expires is None else min(expires, limit)
+        if expires is not None and expires <= h + 1:
+            raise ValueError("the claim has expired; claim again")
+        return expires
+
+    def _refresh(self, p: Pending, h: int) -> bool:
+        """An NFT claim names no root or amount: give it the claimable root's now. False: not in this batch."""
+        try:
+            fresh = self.refreshed(p.claims, h)
+        except ValueError as e:
+            p.status, p.detail = "refused", str(e)
+            return False
+        if fresh is None:
+            p.detail = NO_PROOFS
+            return False
+        p.claims = fresh
+        return True
+
+    def refreshed(self, claims: list, h: int) -> Optional[list]:
+        """The claims with what the root claimable at `h` owes; None if this host has no proofs for it."""
+        fresh = []
+        for c in claims:
+            if isinstance(c, NftClaimRequest):
+                items = self._items(c.campaign_id, [i.nft for i in c.items], {i.nft: i.inner for i in c.items}, h)
+                if items is None:
+                    return None
+                c = replace(c, items=items)
+            fresh.append(c)
+        return fresh
+
+    def least_fee(self, claims: list) -> int:
+        return sum(MIN_FEE_PER_COST * c.cost if isinstance(c, NftClaimRequest) else self.fee_per_claim for c in claims)
+
+    @staticmethod
+    def claim_row(c) -> dict:
+        """A claim as a request's status shows it."""
+        if isinstance(c, NftClaimRequest):
+            return {"campaign": c.campaign_id.hex(), "to": c.to.hex(), "nfts": [i.nft.hex() for i in c.items]}
+        return {"campaign": c.campaign_id.hex(), "puzzle_hash": c.puzzle_hash.hex(), "cumulative": c.cumulative}
+
     @staticmethod
     def bundle_signers(conds: List[tuple], network: str):
         """The bundle's own signatures: every AGG_SIG its spends require, and nothing else."""
@@ -258,7 +446,15 @@ class ClaimSequencer:
         spends, bundle_sig = _bundle(clvm, body.get("spend_bundle"))
         combined = bundle_sig is None  # the leaves' and the fee spend's signatures in one aggregate
         conds = self._conditions(clvm, spends)
-        requests, pks, msgs = self.parse_claims(claims, conds)
+        expires = None
+        if any("nfts" in c for c in claims):
+            if not all("nfts" in c for c in claims):
+                raise ValueError("claims for NFTs and claims for addresses are separate requests")
+            h, pks, msgs = svc.chain.peak(), [], []
+            part = self.parse_nft_claims(claims, conds, self.nfts_spent(conds, spends, clvm), h)
+            (requests,), expires = self.settle_nft_claims([part], conds, spends, h)
+        else:
+            requests, pks, msgs = self.parse_claims(claims, conds)
         req_pks, req_msgs = self.bundle_signers(conds, svc.network)
         claim_sig = Signature.infinity()
         if combined:
@@ -287,7 +483,7 @@ class ClaimSequencer:
         if any(c[0] == 51 and c[2] < 0 for c in conds):
             raise ValueError("a spend creates a coin with a negative amount")
         fee = sum(s.coin.amount for s in spends) - sum(c[2] for c in conds if c[0] == 51)
-        need = self.fee_per_claim * len(requests)
+        need = self.least_fee(requests)
         if fee < need:
             raise ValueError(f"the bundle pays a fee of {fee:,} mojos; {len(requests)} claim(s) need {need:,}")
         to = self.root_fee_to() if self.root_fee else None
@@ -296,7 +492,7 @@ class ClaimSequencer:
             if paid < self.root_fee:
                 raise ValueError(f"a claim pays a root fee of {self.root_fee:,} mojos to the operator "
                                  f"({to.hex()[:12]}…) beside the network fee; this one pays {paid:,}")
-        pending = Pending(secrets.token_hex(8), requests, Signature.aggregate([claim_sig, bundle_sig]), spends, fee)
+        pending = Pending(secrets.token_hex(8), requests, Signature.aggregate([claim_sig, bundle_sig]), spends, fee, expires=expires)
         with self.lock:
             taken = {s.coin.coin_id() for p in self.queue.values() if p.status == "queued" for s in p.spends}
             taken |= set(self.extra_taken()) if self.extra_taken is not None else set()
@@ -321,6 +517,14 @@ class ClaimSequencer:
                     out.append((66, to_int(items[1]), to_bytes(items[2]), s.coin.puzzle_hash, s.coin.coin_id()))
                 elif op == 51 and len(items) >= 3:
                     out.append((51, to_bytes(items[1]), to_int(items[2]), None, s.coin.coin_id()))
+                elif op in (60, 61, 62, 63) and len(items) >= 2:  # announcements: (op, message or id, None, ph, coin id)
+                    out.append((op, to_bytes(items[1]), None, s.coin.puzzle_hash, s.coin.coin_id()))
+                elif op == 73 and len(items) >= 2:
+                    out.append((op, None, to_int(items[1]), s.coin.puzzle_hash, s.coin.coin_id()))
+                elif op in (64, 65, 70, 71, 72, 83, 87) and len(items) >= 2:  # a spend beside it, its own coin, or a height
+                    out.append((op, to_bytes(items[1]), None, s.coin.puzzle_hash, s.coin.coin_id()))
+                elif op == 67 or 43 <= op <= 48 or 80 <= op <= 86:
+                    out.append((op, None, None, s.coin.puzzle_hash, s.coin.coin_id()))
                 elif op in (AGG_SIG_ME, AGG_SIG_UNSAFE) and len(items) >= 3:
                     out.append((op, to_bytes(items[1]), to_bytes(items[2]), None, s.coin.coin_id()))
         return out
@@ -330,8 +534,7 @@ class ClaimSequencer:
         if p is None:
             return None
         return {"request": p.id, "status": p.status, "detail": p.detail, "height": p.height,
-                "claims": [{"campaign": c.campaign_id.hex(), "puzzle_hash": c.puzzle_hash.hex(), "cumulative": c.cumulative}
-                           for c in p.claims]}
+                "claims": [self.claim_row(c) for c in p.claims]}
 
     # --- batching -----------------------------------------------------------------------
 
@@ -366,18 +569,20 @@ class ClaimSequencer:
                 gone = next((s.coin.coin_id() for s in p.spends if svc.chain.spent(s.coin.coin_id())), None)
                 if gone is not None:
                     p.status, p.detail = "refused", f"coin {gone.hex()[:12]}… was spent after the request was queued"
-            queued = [p for p in queued if p.status == "queued"]
+                elif p.expires is not None and h >= p.expires:
+                    p.status, p.detail = "refused", f"the claim expired at height {p.expires:,}; claim again"
+            queued = [p for p in queued if p.status == "queued" and self._refresh(p, h)]
             fresh = [p for p in queued if not p.suspect]
             # Suspects go alone, oldest first, so the chain's verdict names one request.
             take = fresh if fresh else sorted((p for p in queued if p.suspect), key=lambda p: p.at)[:1]
             while take:
                 batch = d.sequence(h, [c for p in take for c in p.claims])
-                placed = set((c.campaign_id, c.puzzle_hash) for c in batch.placed)
-                bad = {(r.campaign_id, r.puzzle_hash) for r, _ in batch.rejected}
+                placed = {c.key for c in batch.placed}
+                bad = {r.key for r, _ in batch.rejected}
                 for p in take:
-                    if any((c.campaign_id, c.puzzle_hash) in bad for c in p.claims):
+                    if any(c.key in bad for c in p.claims):
                         p.status, p.detail = "refused", "the claim leaf refused it (already claimed, or the root moved on)"
-                partial = [p for p in take if p.status == "queued" and not all((c.campaign_id, c.puzzle_hash) in placed for c in p.claims)]
+                partial = [p for p in take if p.status == "queued" and not all(c.key in placed for c in p.claims)]
                 if not partial and not bad:
                     break
                 take = [p for p in take if p.status == "queued" and p not in partial]  # the rest wait for the next batch
@@ -390,9 +595,9 @@ class ClaimSequencer:
             # claim covers a wallet's; a request with costlier spends (a lock's) meets it here.
             cost = d.spend_cost(spends)
             if sum(p.fee for p in take) < MIN_FEE_PER_COST * cost:
-                count = sum(len(p.claims) for p in take)
+                count = sum(p.weight for p in take)
                 for p in take:
-                    share = -(-cost * len(p.claims) // count)
+                    share = -(-cost * p.weight // count)
                     if p.fee < MIN_FEE_PER_COST * share:
                         p.status, p.detail = "refused", (
                             f"its fee of {p.fee:,} mojos is under the network's floor of {MIN_FEE_PER_COST} mojos "

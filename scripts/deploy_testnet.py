@@ -385,7 +385,8 @@ def config_from(state: dict, launcher_id: bytes) -> Config:
                   fee_bps=c["fee_bps"], dispute_blocks=c["dispute_blocks"], rotate_delay=c["rotate_delay"],
                   delegate_fee=c["delegate_fee"], min_campaign_length=c["min_campaign_length"],
                   max_campaign_length=c["max_campaign_length"], max_campaigns=c["max_campaigns"],
-                  dispute_bond=c["dispute_bond"], reclaim_grace=c.get("reclaim_grace"))
+                  dispute_bond=c["dispute_bond"], reclaim_grace=c.get("reclaim_grace"),
+                  pays_nfts=c.get("pays_nfts", False))
 
 
 def distributor_from(state: dict, puzzles: Puzzles) -> Distributor:
@@ -591,7 +592,7 @@ def cmd_launch(args, wallet: Wallet, state: dict, puzzles: Puzzles) -> None:
                    "fee_bps": cfg.fee_bps, "dispute_blocks": cfg.dispute_blocks, "rotate_delay": cfg.rotate_delay,
                    "delegate_fee": cfg.delegate_fee, "dispute_bond": cfg.dispute_bond,
                    "min_campaign_length": cfg.min_campaign_length,
-                   **({"reclaim_grace": cfg.reclaim_grace} if cfg.revision == 2 else {}),
+                   **({"reclaim_grace": cfg.reclaim_grace} if cfg.revision >= 2 else {}),
                    "max_campaign_length": cfg.max_campaign_length, "max_campaigns": cfg.max_campaigns,
                    "dev_fee_address": net.dev_fee_address, "admin_address": net.admin_address},
     })
@@ -814,7 +815,7 @@ def reclaim_blockers(state: dict, d: Distributor, c: Campaign, h: int) -> List[s
     if st.pending is not None and dict((k.hex(), v) for k, v in st.pending.totals).get(cid, 0):
         reasons.append(f"root {st.pending.root_id} is still pending (claimable from block {st.pending.activates_at:,})")
     opens = st.reclaim_opens(c.id, d.cfg.reclaim_grace)
-    if d.cfg.revision == 2 and (opens is None or h < opens):  # revision 2's own rule, which the puzzle enforces
+    if d.cfg.revision >= 2 and (opens is None or h < opens):  # revision 2's own rule, which the puzzle enforces
         reasons.append("a dispute is open" if opens is None else f"the puzzle allows it from block {opens:,}")
     final = next((r for _, r in sorted(covering, key=lambda kr: kr[0]) if r["end"] >= c.end), None)
     if final is not None:
@@ -1055,8 +1056,10 @@ def cmd_resync(args, wallet, state: dict, puzzles: Puzzles) -> None:
     for name in ("fee_bps", "dispute_blocks", "rotate_delay", "delegate_fee", "min_campaign_length",
                  "max_campaign_length", "max_campaigns", "dispute_bond"):
         config[name] = getattr(cfg, name)
-    if cfg.revision == 2:
+    if cfg.revision >= 2:
         config["reclaim_grace"] = cfg.reclaim_grace
+    if cfg.pays_nfts:
+        config["pays_nfts"] = True
     state["driver"] = snap
     records = state.setdefault("campaigns", {})
     for cid, fields in got.campaigns.items():

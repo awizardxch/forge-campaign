@@ -1,0 +1,27 @@
+// nft_slot.rue: what each NFT has been paid, in a sorted list that links one way only.
+// PROTOTYPE for a later puzzle revision.
+//
+// A slot (key, claimed . next) covers the keys from its own up to `next`: no other key between them has a
+// slot. The first slot's key is LOW_KEY, made once by init; the last slot's `next` is HIGH_KEY. So every key
+// lies in exactly one slot's range, and a first claim splits that range: it touches one slot, not two.
+//
+// These are coins of the ordinary claim slots' puzzle, but never the same coin: a ClaimSlot ends in a pair
+// (left . right) where this ends in an atom. claim.rue always writes a pair, and claim_nfts.rue
+// refuses a `next` that is not 32 bytes.
+
+import super::flpcr_v2::shared::*;
+import super::upstream::slot::*;
+
+export struct NftSlot {
+    key: Bytes32,  // tree_hash((campaign_id . launcher id))
+    claimed: Int,
+    ...next: Bytes32,
+}
+
+export fn spend_nft_slot(config: Config, slot: NftSlot) -> Condition {
+    spend_slot(config.slot_1st_curry_hash, tree_hash(slot))
+}
+
+export fn create_nft_slot(config: Config, slot: NftSlot) -> Condition {
+    create_slot_with_hint(config.slot_1st_curry_hash, tree_hash(slot), slot.key)
+}

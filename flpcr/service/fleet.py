@@ -25,7 +25,7 @@ launches use the latest). `pins_by_revision` holds a build pin for each revision
 highest one is `pin`, which launches new distributors and takes every new campaign. The distributors
 of the others stay hosted until their campaigns end (roots, claims, reclaims) and take no creates: a
 launched distributor's puzzles cannot change. `reclaim_grace` (FLPCR_RECLAIM_GRACE) adds revision 2;
-unset, everything is revision 1.
+unset, everything is revision 1. `nft_claims` (FLPCR_NFT_CLAIMS) adds revision 3 to those two.
 
 Which takes creates (the race rule, flpcr.build_pin.canonical_order): per reward asset, the
 build-pinned distributor whose launcher confirmed first. Every hosted distributor gets roots,
@@ -120,6 +120,7 @@ class Fleet:
     claim_root_fee: int = 0  # mojos each claim request pays the operator toward roots (FLPCR_CLAIM_ROOT_FEE)
     boot_workers: int = BOOT_WORKERS  # distributors adopted at once (FLPCR_BOOT_WORKERS); 1: one after another
     reclaim_grace: Optional[int] = None  # launch revision 2 distributors with this grace (FLPCR_RECLAIM_GRACE)
+    nft_claims: bool = False  # launch revision 3 distributors, whose NFT rewards go with the NFT (FLPCR_NFT_CLAIMS)
     adoptions: object = None  # posted roots the owner named for adoption (flpcr.service.adopt; FLPCR_ADOPT_ROOTS)
 
     def __post_init__(self) -> None:
@@ -187,6 +188,7 @@ class Fleet:
                                 lease_seconds=self.lease_seconds, cat_policies=self.cat_policies,
                                 create_gate=self.create_gate)
         intake.every_default = self.every
+        intake.nft_default = self.pin is not None and self.pin.pays_nfts
         intake.prepay_every = self.prepay_every
         return intake.terms(asset)
 
@@ -234,8 +236,12 @@ class Fleet:
         revision this host is set to run. A later revision adds its entry here; the rest stay as they are."""
         pins = {pin.revision: pin}
         if self.reclaim_grace is not None:
-            pins[1] = replace(pin, reclaim_grace=None, pins=self._pins_of(1))
-            pins[2] = replace(pin, reclaim_grace=self.reclaim_grace, pins=self._pins_of(2))
+            pins[1] = replace(pin, reclaim_grace=None, pays_nfts=False, pins=self._pins_of(1))
+            pins[2] = replace(pin, reclaim_grace=self.reclaim_grace, pays_nfts=False, pins=self._pins_of(2))
+        if self.nft_claims:
+            if self.reclaim_grace is None:
+                raise ValueError("NFT claims (revision 3) need reclaim_grace: without it revision 2's distributors are not this host's")
+            pins[3] = replace(pin, reclaim_grace=self.reclaim_grace, pays_nfts=True, pins=self._pins_of(3))
         for p in pins.values():
             p.config_for(bytes(32), bytes(32))  # Config refuses a grace under its floor
         with self.lock:

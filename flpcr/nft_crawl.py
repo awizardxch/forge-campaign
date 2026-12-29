@@ -35,7 +35,7 @@ from .chain.node_reader import NodeTrails
 from .fetch import fetch_public
 from .model import is_burned
 from .nft_traits import Pairs, Traits, matches, pairs_of
-from .sources import HolderEvent
+from .sources import HolderEvent, NftSpan
 
 # 2: each NFT's traits. 3: mints on demand. An older crawl is read again: it lacks them, and is past their DID spends
 CACHE_VERSION = 3
@@ -369,25 +369,34 @@ class CollectionCrawl:
         return [(k, t.history[0][0], t.collection if not t.collection or matches(traits, t.traits) else "", t.counts_from)
                 for k, t in self.nfts.items()]
 
-    def events(self, named: Optional[str], before: int, excluded: Iterable[bytes] = (),
-               counted: Optional[Dict[bytes, int]] = None, traits: Traits = ()) -> List[HolderEvent]:
+    def spans(self, named: Optional[str], before: int, excluded: Iterable[bytes] = (),
+              counted: Optional[Dict[bytes, int]] = None, traits: Traits = ()) -> List[NftSpan]:
         """`counted`: the NFTs of a root's record and the heights they count from (flpcr.nft_files), in place
         of what the files say here."""
-        out: List[HolderEvent] = []
+        out: List[NftSpan] = []
         skip = NOT_HOLDERS | set(excluded)
         if counted is not None:
-            tracks = [(self.nfts[k], since) for k, since in counted.items()]
+            tracks = [(k, self.nfts[k], since) for k, since in counted.items()]
         else:
-            tracks = [(t, t.counts_from if named is not None else 0) for t in self.members(named, traits)]
-        for t, since in tracks:
+            wanted = {id(t) for t in self.members(named, traits)}
+            tracks = [(k, t, t.counts_from if named is not None else 0) for k, t in self.nfts.items() if id(t) in wanted]
+        for k, t, since in tracks:
             for i, (height, owner) in enumerate(t.history):
                 start = max(height, since)
                 end = t.history[i + 1][0] if i + 1 < len(t.history) else None
                 if owner is None or owner in skip or is_burned(owner) or start >= before or (end is not None and end <= start):
                     continue
-                out.append(HolderEvent(start, owner, +1))
-                if end is not None and end < before:
-                    out.append(HolderEvent(end, owner, -1))
+                out.append(NftSpan(k, owner, start, end))
+        return out
+
+    def events(self, named: Optional[str], before: int, excluded: Iterable[bytes] = (),
+               counted: Optional[Dict[bytes, int]] = None, traits: Traits = ()) -> List[HolderEvent]:
+        """How many each owner holds: `spans`, counted."""
+        out: List[HolderEvent] = []
+        for s in self.spans(named, before, excluded, counted, traits):
+            out.append(HolderEvent(s.start, s.owner, +1))
+            if s.end is not None and s.end < before:
+                out.append(HolderEvent(s.end, s.owner, -1))
         return sorted(out, key=lambda e: (e.height, e.puzzle_hash, e.delta))
 
     def to_json(self) -> dict:

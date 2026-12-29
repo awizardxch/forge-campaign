@@ -19,9 +19,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Dict, List, Protocol, Set, Tuple
+from typing import Dict, List, Optional, Protocol, Set, Tuple
 
 from .links import Link, link_from_json
+
+
+@dataclass(frozen=True)
+class NftSpan:
+    """One NFT held by one owner over [start, end); `end` None: still, as far as was read."""
+
+    launcher_id: bytes
+    owner: bytes
+    start: int
+    end: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +78,10 @@ class Source(Protocol):
         A source with `nft_files(collection_id, before, prior, given)` also takes `counted`,
         the NFTs of a root's record (flpcr.nft_files), for collections that need one."""
 
+    def nft_spans(self, collection_id: bytes, before: int) -> List[NftSpan]:
+        """What `nft_events` counts, NFT by NFT: who held each one, from when to when. Only a
+        campaign that pays per NFT reads it."""
+
     def links(self) -> List[Link]:
         """The operator's address link log, in log order (append-only,
         heights non-decreasing). Empty when nobody has linked."""
@@ -91,6 +105,10 @@ class FixtureSource:
     wrappers: Dict[bytes, Dict[bytes, bytes]] = field(default_factory=dict)
     nfts: Dict[bytes, List[HolderEvent]] = field(default_factory=dict)
     address_links: List[Link] = field(default_factory=list)
+    spans: Dict[bytes, List[NftSpan]] = field(default_factory=dict)
+
+    def nft_spans(self, collection_id: bytes, before: int) -> List[NftSpan]:
+        return [s for s in self.spans.get(collection_id, []) if s.start < before]
 
     def links(self) -> List[Link]:
         return list(self.address_links)

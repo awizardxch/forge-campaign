@@ -103,13 +103,13 @@ def run_mutant(baseline: pathlib.Path, folder: str, name: str, index: int) -> st
     """"killed", "SURVIVED" or "NO BUILD" for the revision `folder` with one line of `name` deleted."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
-        shutil.copytree(CONTRACTS, tmp / "contracts", ignore=shutil.ignore_patterns("compiled", "compiled_v2"))
+        shutil.copytree(CONTRACTS, tmp / "contracts", ignore=shutil.ignore_patterns("compiled", "compiled_v2", "compiled_v3"))
         target = tmp / "contracts" / "puzzles" / folder / name
         lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
         target.write_text("".join(lines[:index] + lines[index + 1:]), encoding="utf-8")
         # Only what the line can change is compiled again: its own puzzle, or every puzzle of the
         # revision for a SHARED file. The rest is the baseline's.
-        for out in ("compiled", "compiled_v2"):
+        for out in ("compiled", "compiled_v2", "compiled_v3"):
             shutil.copytree(baseline / out, tmp / out)
         names = {n for n, rel in build.sources().items() if rel.startswith(folder + "/")
                  and (name in SHARED or name == rel.split("/")[-1])}

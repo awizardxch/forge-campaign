@@ -4,7 +4,8 @@
 forge-ui recomputes claim leaves, campaign ids and the claim stand-in spend in TypeScript
 (docs/FORGE_SITE_TAB.md §7). These vectors are the reference it checks against; a wallet is
 never asked to sign a leaf the page cannot reproduce. fixtures/vectors_v2.json holds what differs
-for a revision 2 distributor (docs/PUZZLES.md): the campaign ids, the leaves, the Config and a launch.
+for a revision 2 distributor (docs/PUZZLES.md): the campaign ids, the leaves, the Config and a launch, and
+fixtures/vectors_v3.json the same for revision 3, with the claims that go with the NFT.
 
     python scripts/make_vectors.py          # rewrite the file
     python scripts/make_vectors.py --check  # exit 1 if the file is stale (tests/test_vectors.py)
@@ -32,6 +33,7 @@ from flpcr.nft_traits import canonical, to_json as traits_json  # noqa: E402
 
 OUT = ROOT / "fixtures" / "vectors.json"
 OUT_V2 = ROOT / "fixtures" / "vectors_v2.json"
+OUT_V3 = ROOT / "fixtures" / "vectors_v3.json"
 RECLAIM_GRACE = 160  # testnet11's floor; the pin of a revision 2 host carries it
 STAND_IN_PARENT_TAG = b"flpcr-claim-proof"  # Wallet.sign_claims in scripts/deploy_testnet.py
 
@@ -55,6 +57,7 @@ def campaign_row(c: Campaign) -> dict:
             "boost_cap_bps": c.params.boost_cap_bps,
             "collection": [c.params.collection[0].hex(), c.params.collection[1]] if c.params.collection else None,
             **({"traits": traits_json(c.params.traits)} if c.params.traits else {}),
+            **({"per_nft": True} if c.params.per_nft else {}),
         },
         "params_hash": c.params.hash().hex(),
         "excluded_hash": sha256tree(sorted(c.params.blacklist)).hex(),
@@ -121,22 +124,89 @@ def vectors() -> dict:
     }
 
 
-def vectors_v2() -> dict:
-    """The same campaigns, build pin and launches as `vectors`, on revision 2."""
+def campaigns_on(revision: int) -> list:
+    """`vectors`' campaigns on a later revision. From revision 3 an NFT campaign's rewards go with the NFT."""
     ids = []
     for row in vectors()["campaigns"]:
         f, p = row["fields"], row["params"]
         c = Campaign(*(bytes.fromhex(f[k]) for k in ("distributor_id", "creator", "reward_asset")), f["amount"], f["start"],
                      f["end"], Kind(f["kind"]), bytes.fromhex(f["target"]), nonce=f["nonce"], fee_bps=f["fee_bps"],
-                     claim_window=f["claim_window"], revision=2,
+                     claim_window=f["claim_window"], revision=revision,
                      params=Params(blacklist=frozenset(bytes.fromhex(x) for x in p["blacklist"]),
                                    collection=p["collection"] and (bytes.fromhex(p["collection"][0]), p["collection"][1]),
-                                   traits=canonical(p.get("traits") or {})))
+                                   traits=canonical(p.get("traits") or {}),
+                                   per_nft=revision >= 3 and f["kind"] == Kind.NFT_HOLD))
         ids.append(campaign_row(c))
+    return ids
+
+
+def vectors_v2() -> dict:
+    """The same campaigns, build pin and launches as `vectors`, on revision 2."""
     return {
         "about": "What differs from vectors.json on a revision 2 distributor. Regenerate with scripts/make_vectors.py.",
-        "campaign_tag": campaign_tag(2), "campaigns": ids, "build_pin": build_pin_vector(RECLAIM_GRACE),
+        "campaign_tag": campaign_tag(2), "campaigns": campaigns_on(2), "build_pin": build_pin_vector(RECLAIM_GRACE),
         "launches": [launch_vector(ZERO_32, RECLAIM_GRACE), launch_vector(CAT_ASSET, RECLAIM_GRACE)],
+    }
+
+
+def vectors_v3() -> dict:
+    """The same on revision 3."""
+    return {
+        "about": "What differs from vectors.json on a revision 3 distributor. Regenerate with scripts/make_vectors.py.",
+        "campaign_tag": campaign_tag(3), "campaigns": campaigns_on(3),
+        "build_pin": build_pin_vector(RECLAIM_GRACE, pays_nfts=True),
+        "launches": [launch_vector(a, RECLAIM_GRACE, pays_nfts=True) for a in (ZERO_32, CAT_ASSET)],
+        "nft_claims": [nft_claim_vector(a, n) for a, n in ((ZERO_32, 1), (CAT_ASSET, 3))],
+    }
+
+
+def nft_claim_vector(asset: bytes, count: int) -> dict:
+    """A holder's claim for `count` NFTs on a revision 3 distributor, and an offer to sell one of them with
+    the seller's own claim in its spend. `nfts` is what a wallet lists; each NFT's spend must come out as the
+    SDK's `spend_nft` makes it, saying flpcr.chain.nft_batch.consent_conditions."""
+    from chia_wallet_sdk import Coin, Constants, LineageProof, Nft, NftInfo, NftMetadata, Proof, encode_offer, Signature, SpendBundle
+
+    from flpcr.chain.driver import Distributor, Puzzles
+    from flpcr.chain.nft_batch import claim_id, consent_conditions
+    from flpcr.chain.values import to_program
+
+    clvm = Clvm()
+    pin = testnet_pin(RECLAIM_GRACE, True)
+    d = Distributor(Puzzles(clvm), pin.config_for(hashlib.sha256(b"nft-claim-distributor" + asset).digest(), asset), pin.operator_ph)
+    pk, ph = key(26)
+    campaign, to = hashlib.sha256(b"nft-claim-campaign").digest(), key(27)[1]
+    meta = clvm.nft_metadata(NftMetadata(1, 1, ["https://example.invalid/nft.png"], b"\x01" * 32, [], None, [], None))
+    nfts = []
+    for i in range(count):
+        launcher = Coin(hashlib.sha256(b"nft-claim-launcher" + bytes([i])).digest(), Constants.singleton_launcher_hash(), 1)
+        info = NftInfo(launcher.coin_id(), meta, Constants.nft_metadata_updater_default_hash(), b"\xd1" * 32 if i else None, ph, 300, ph)
+        grand = hashlib.sha256(b"nft-claim-grandparent" + bytes([i])).digest()
+        parent = Coin(grand, info.puzzle_hash(), 1)
+        nfts.append(Nft(Coin(parent.coin_id(), info.puzzle_hash(), 1), Proof(grand, info.inner_puzzle_hash(), 1), info))
+    ids = [n.info.launcher_id for n in nfts]
+    conds = consent_conditions(d, campaign, ids, to)
+    again = [51, ph, 1, [ph]]
+    for n in nfts:
+        clvm.spend_nft(n, clvm.standard_spend(pk, clvm.delegated_spend([to_program(clvm, c) for c in [again, *conds]])))
+    spends = list(clvm.coin_spends())
+
+    def offer(extra):
+        settle = Constants.settlement_payment_hash()
+        clvm.spend_nft(nfts[0], clvm.standard_spend(pk, clvm.delegated_spend(
+            [to_program(clvm, c) for c in [[51, settle, 1, [settle]], [63, hashlib.sha256(b"paid").digest()], *extra]])))
+        return encode_offer(SpendBundle(list(clvm.coin_spends()), Signature.infinity()))
+
+    alone = consent_conditions(d, campaign, ids[:1], to)
+    return {
+        "distributor_id": d.launcher_id.hex(), "asset_id": asset.hex(), "campaign_id": campaign.hex(), "to": to.hex(),
+        "nft_ids": [x.hex() for x in ids], "claim_id": claim_id(d, campaign, ids, to).hex(),
+        "conditions": [[op, *(x.hex() if isinstance(x, bytes) else x for x in rest)] for op, *rest in conds],
+        "nfts": [{"coin": _coin_json(n.coin), "puzzle": s.puzzle_reveal.hex(),
+                  "lineageProof": {"parentName": n.proof.parent_parent_coin_info.hex(),
+                                   "innerPuzzleHash": n.proof.parent_inner_puzzle_hash.hex(), "amount": 1}}
+                 for n, s in zip(nfts, spends)],
+        "owner_key": pk.to_bytes().hex(), "coin_spends": [_spend_json(s) for s in spends],
+        "sale_with_claim": offer(alone), "sale": offer([]),
     }
 
 
@@ -203,15 +273,16 @@ TESTNET_PIN = {
 }
 
 
-def testnet_pin(grace=None):
+def testnet_pin(grace=None, pays_nfts=False):
     from flpcr.build_pin import BuildPin
     from flpcr.registry import pins_fingerprint
 
-    return BuildPin("testnet11", pins=pins_fingerprint(revision=1 if grace is None else 2), reclaim_grace=grace,
+    revision = 1 if grace is None else 3 if pays_nfts else 2
+    return BuildPin("testnet11", pins=pins_fingerprint(revision=revision), reclaim_grace=grace, pays_nfts=pays_nfts,
                     **{k: (bytes.fromhex(v) if isinstance(v, str) else v) for k, v in TESTNET_PIN.items()})
 
 
-def build_pin_vector(grace=None) -> dict:
+def build_pin_vector(grace=None, pays_nfts=False) -> dict:
     """The mod hashes a page needs to rebuild a distributor's puzzle hashes from its own pins."""
     from chia_wallet_sdk import Constants
 
@@ -219,9 +290,10 @@ def build_pin_vector(grace=None) -> dict:
     from flpcr.leaves import leaves_of
 
     p = Puzzles(Clvm())
-    pin = testnet_pin(grace)
+    pin = testnet_pin(grace, pays_nfts)
     return {
-        "pin": {**TESTNET_PIN, "hint": pin.hint.hex(), **({} if grace is None else {"reclaim_grace": grace})},
+        "pin": {**TESTNET_PIN, "hint": pin.hint.hex(), **({} if grace is None else {"reclaim_grace": grace}),
+                **({"pays_nfts": True} if pays_nfts else {})},
         "leaves": [[n, p.leaf(n, pin.revision).tree_hash().hex()] for n in leaves_of(pin.revision)],
         "action": p.hash("action").hex(), "pinned_reserve_finalizer": p.hash("pinned_reserve_finalizer").hex(),
         "p2_delegated_by_singleton": p.hash("p2_delegated_by_singleton").hex(), "slot": p.hash("slot").hex(),
@@ -231,7 +303,7 @@ def build_pin_vector(grace=None) -> dict:
     }
 
 
-def launch_vector(asset: bytes, grace=None) -> dict:
+def launch_vector(asset: bytes, grace=None, pays_nfts=False) -> dict:
     """A first-use launch's eve coin, from the pin and the creator's coins: what the page must rebuild
     before it signs a launch (flpcr.service.launch). The eve's full puzzle is what the chain reveals
     when the eve is spent, so the page's on-chain check of a later create reads the same bytes."""
@@ -240,7 +312,7 @@ def launch_vector(asset: bytes, grace=None) -> dict:
     from flpcr.chain.driver import Distributor, Puzzles
     from flpcr.service.launch import launcher_announcement
 
-    pin = testnet_pin(grace)
+    pin = testnet_pin(grace, pays_nfts)
     _, creator = key(25)
     funding = Coin(hashlib.sha256(b"launch-funding" + asset).digest(), creator, 5_000_000_000)
     launcher_id = Coin(funding.coin_id(), Constants.singleton_launcher_hash(), 1).coin_id()
@@ -315,7 +387,7 @@ def render(data: dict) -> str:
 
 
 def main(argv) -> int:
-    for out, build in ((OUT, vectors), (OUT_V2, vectors_v2)):
+    for out, build in ((OUT, vectors), (OUT_V2, vectors_v2), (OUT_V3, vectors_v3)):
         text = render(build())
         if "--check" in argv:
             if not out.exists() or out.read_text() != text:

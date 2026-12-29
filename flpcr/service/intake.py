@@ -28,6 +28,9 @@ Quote request (JSON):
      "target": pool launcher id | DID ("did:chia:1..." or hex) | "col1..." | CAT asset id,
      "collection": {"did": "did:chia:1..." | hex, "id": metadata collection id}, (NFT_HOLD by col1)
      "traits": {trait: [value, ...]}, (with a collection: only its NFTs with them; flpcr.nft_traits)
+     "per_nft": true | false (optional; NFT_HOLD: rewards go with the NFT, claimed by whoever holds it. The
+                distributor decides: one that can pay NFTs always does, an earlier one never. Naming
+                the other is refused, so a page can insist on what it told the creator),
      "claim_window": blocks (optional; default the router's RouterRules.min_claim_window, 48 h;
                      at most RouterRules.max_claim_window, 30 days),
      "excluded": [address, ...] (at most 16),
@@ -409,6 +412,7 @@ class CampaignIntake:
         # -> (allowed, why not). None: anyone. router_create_gate reads the Forge router's own
         # creation gate, the one its Operator tab edits for pool deployment.
         self.create_gate = create_gate
+        self.nft_default = False  # whether a distributor not launched yet will pay NFTs (the fleet sets it)
         self.every_default = 180  # posting interval when there is no service yet (the fleet sets its own)
         # The interval a create prepays roots at, when it is not the one roots post at (owner,
         # 2026-11-28: roots go hourly on mainnet while creators keep prepaying the 8-hour cadence;
@@ -440,6 +444,25 @@ class CampaignIntake:
             raise Moved(f"this distributor takes no new campaigns; its reward asset's distributor is {other.hex()}", other)
 
     # --- quote ----------------------------------------------------------------------------
+
+    @property
+    def pays_nfts(self) -> bool:
+        """Whether an NFT campaign's rewards go with the NFT here (owner, 2026-12-28). A property of the
+        distributor's puzzles, never a creator's choice: the two rules side by side would leave a buyer
+        guessing which campaigns an NFT still brings rewards from."""
+        return self.service.d.has_nft_list if self.service is not None else self.nft_default
+
+    def per_nft(self, body: dict, kind: Kind) -> bool:
+        asked = body.get("per_nft")
+        if asked is not None and not isinstance(asked, bool):
+            raise ValueError("per_nft is true or false")
+        pays = kind == Kind.NFT_HOLD and self.pays_nfts
+        if asked and kind != Kind.NFT_HOLD:
+            raise ValueError("only an NFT_HOLD campaign's rewards go with the NFT")
+        if asked is not None and asked != pays:
+            raise ValueError("this distributor's NFT rewards go with the NFT, to whoever holds it" if pays else
+                             "this distributor pays the address that held the NFT: its rewards cannot go with the NFT")
+        return pays
 
     def campaign_from(self, body: dict, h: int) -> Campaign:
         """The Campaign a quote request describes, checked against the distributor's bounds."""
@@ -503,11 +526,12 @@ class CampaignIntake:
         traits = canonical(body["traits"]) if body.get("traits") else ()
         if traits and collection is None:
             raise ValueError("traits narrow a collection given as collection {did, id}")
+        per_nft = self.per_nft(body, kind)
         nonce = _int(body, "nonce", 0)
         campaign = None
         for n in range(nonce, nonce + 64):  # the next nonce whose id is free
             campaign = Campaign(d.launcher_id, creator, cfg.reward_asset, amount, start, start + length, kind, target,
-                                params=Params(blacklist=blacklist, collection=collection, traits=traits), nonce=n,
+                                params=Params(blacklist=blacklist, collection=collection, traits=traits, per_nft=per_nft), nonce=n,
                                 fee_bps=cfg.fee_bps, claim_window=window, revision=cfg.revision)
             if campaign.id not in {x.id for x in d.chain_state.campaigns}:
                 break
@@ -605,6 +629,7 @@ class CampaignIntake:
                "kinds": sorted(k.name for k in self.rules.kinds - self.rules.restricted_kinds),
                "restricted_kinds": sorted(k.name for k in self.rules.restricted_kinds),
                "nft_traits": True,  # a create may name traits (flpcr.nft_traits)
+               **({"per_nft": True} if self.pays_nfts else {}),  # an NFT campaign's rewards go with the NFT
                "min_claim_window": self.rules.min_claim_window, "max_claim_window": self.rules.max_claim_window,
                "short_claim_divisor": self.rules.short_claim_divisor,  # 0: min_claim_window for every length
                "max_start_lead": self.rules.max_start_lead,
@@ -729,6 +754,8 @@ class CampaignIntake:
                        "params_hash": c.params.hash().hex(), "excluded": sorted(x.hex() for x in c.params.blacklist),
                        "collection": c.params.collection and {"did": c.params.collection[0].hex(), "id": c.params.collection[1]},
                        "traits": traits_json(c.params.traits) if c.params.traits else None,
+                       # the page rebuilds the id from these fields, so the rule is named with them
+                       **({"per_nft": True} if c.params.per_nft else {}),
                        "nonce": c.nonce, "fee_bps": c.fee_bps, "claim_window": c.claim_window},
             "fee": c.fee, "network_fee": q.network_fee, "operator_fee": q.operator_fee, "budget": c.budget,
             "length": c.length,

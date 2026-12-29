@@ -16,6 +16,7 @@ from .clvm import sha256tree
 LEAF_PREFIX = b"\x01"
 NODE_PREFIX = b"\x02"
 CLAIM_TAG = "flpcr-claim-v1"
+NFT_CLAIM_TAG = "flpcr-nft-claim-v1"  # PROTOTYPE: contracts/puzzles/flpcr_v3/claim_nfts.rue
 
 Proof = Tuple[int, List[bytes]]
 
@@ -30,6 +31,16 @@ def claim_leaf(distributor_id: bytes, campaign_id: bytes, puzzle_hash: bytes, cu
     what lets the creator reclaim exactly what holders left unclaimed.
     """
     return sha256tree([CLAIM_TAG, distributor_id, campaign_id, puzzle_hash, cumulative])
+
+
+def nft_claim_leaf(distributor_id: bytes, campaign_id: bytes, nft: bytes, cumulative: int) -> bytes:
+    """What an NFT (its launcher id) is owed, whoever holds it: for a campaign with `Params.per_nft`."""
+    return sha256tree([NFT_CLAIM_TAG, distributor_id, campaign_id, nft, cumulative])
+
+
+def row_leaf(distributor_id: bytes, campaign_id: bytes, who: bytes, cumulative: int, nft: bool = False) -> bytes:
+    """The leaf of one row of a root: `who` is an NFT's launcher id if `nft`, else an address."""
+    return (nft_claim_leaf if nft else claim_leaf)(distributor_id, campaign_id, who, cumulative)
 
 
 def _split(items: Sequence[bytes]):

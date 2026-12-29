@@ -33,7 +33,7 @@ parent's spend yields the reserve with the lineage its next spend needs.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 from chia_wallet_sdk import Clvm, Coin, Constants, Program
@@ -43,7 +43,8 @@ from ..distributor import Config
 from ..model import campaign_tag
 from .auth import AUTH_DELEGATE
 from .driver import (FINALIZER_PINNED, FINALIZER_UPSTREAM, HIGH, LOW, MAX_COST, MODE_PUZZLE_TO_PUZZLE, OP_SEND_MESSAGE,
-                     ClaimRecord, DelegationRecord, Distributor, Prepared, Puzzles)
+                     ClaimRecord, DelegationRecord, Distributor, NftRecord, Prepared, Puzzles)
+from .nft_batch import LEAF as NFT_LEAF, revealed as nft_revealed
 from .state import ChainState
 from .values import to_bytes, to_int, to_list
 
@@ -95,7 +96,13 @@ def _config_from_value(v: List[Program]) -> Config:
     return Config(raw(0), raw(1), raw(3), raw(4), raw(5), raw(6), fee_bps=ints(2), dispute_blocks=ints(7),
                   rotate_delay=ints(8), delegate_fee=ints(9), min_campaign_length=ints(10),
                   max_campaign_length=ints(11), max_campaigns=ints(12), dispute_bond=ints(15),
-                  reclaim_grace=ints(18) if len(v) > 18 else None)  # one field more: revision 2
+                  reclaim_grace=ints(18) if len(v) > 18 else None)  # one field more: revision 2 or 3
+
+
+def _runs_leaves_of(clvm: Clvm, spend, d: Distributor) -> bool:
+    """Whether the spent coin's action layer holds exactly `d`'s set of leaves (their merkle root)."""
+    inner = clvm.deserialize(spend.puzzle_reveal).uncurry().args[1].uncurry()
+    return inner.args[1].tree_hash() == clvm.atom(d.merkle_root).tree_hash()
 
 
 def _finalizer_kind(clvm: Clvm, spend) -> str:
@@ -190,6 +197,13 @@ def _select(leaves: Program, selector: Program) -> Program:
 def _is_zero(program: Program) -> bool:
     """CLVM zero is the empty atom and nothing else: what a leaf's `x == 0` tests."""
     return to_bytes(program) == b""
+
+
+def _nft_writes(d: Distributor, leaf: str, solution: Program) -> list:
+    """Every NFT slot record an action writes (revision 3)."""
+    if leaf == "init" and d.has_nft_list:
+        return [(LOW, (0, HIGH))]
+    return nft_revealed(solution).writes if leaf == NFT_LEAF else []
 
 
 def _slot_updates(d: Distributor, leaf: str, sol: List[Program]) -> Tuple[dict, dict]:
@@ -314,6 +328,10 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
     if kind not in puzzles.mods:
         raise ResyncError(f"the distributor runs {kind}, which these compiled puzzles do not contain")
     d = Distributor(puzzles, cfg, ChainState.from_program(state0).engine_ph, finalizer=kind)
+    if cfg.revision == 2 and not _runs_leaves_of(clvm, first, d):  # the same Config with revision 3's leaves?
+        newer = Distributor(puzzles, replace(cfg, pays_nfts=True), d.chain_state.engine_ph, finalizer=kind)
+        if _runs_leaves_of(clvm, first, newer):
+            d, cfg = newer, newer.cfg
     if sha256tree(d.config_value()) != config_program.tree_hash():
         raise ResyncError("these leaves curry a different Config than the distributor was launched with "
                           "(another build of the puzzles): resync with the matching compiled folder")
@@ -362,6 +380,7 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
         claim_writes: list = []
         delegation_writes: list = []
         outputs: List[Program] = []
+        nft_writes: list = []
         for leaf_puzzle, leaf_solution in runs:
             name = names.get(leaf_puzzle.tree_hash())
             if name is None:
@@ -370,6 +389,7 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
             c_up, d_up = _slot_updates(d, name, sol)
             claim_writes += c_up.items()
             delegation_writes += d_up.items()
+            nft_writes += _nft_writes(d, name, leaf_solution)
             ran = d.leaves[name].run(clvm.pair(truth, leaf_solution), MAX_COST, False)
             truth = ran.value.first()
             outputs.append(ran.value.rest())
@@ -378,6 +398,7 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
         claim_updates = _left(claim_writes, d.claims, lambda k, v: d.claim_slot_puzzle(k, _as(ClaimRecord, v)).tree_hash(), outputs)
         delegation_updates = _left(delegation_writes, d.delegations,
                                    lambda k, v: d.delegation_slot_puzzle(k, _as(DelegationRecord, v)).tree_hash(), outputs)
+        nft_updates = _left(nft_writes, d.nft_claims, lambda k, v: d.nft_slot_puzzle(k, _as(NftRecord, v)).tree_hash(), outputs)
         new_state = truth.rest()
         nxt = Coin(d.coin.coin_id(), d.successor_puzzle_hash(new_state), 1)
         children = {c.coin.coin_id() for c in reader.children(d.coin.coin_id())}
@@ -387,7 +408,7 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
         if nxt.coin_id() not in children:
             raise ResyncError(f"generation {out.generations}: the replay does not create the next singleton coin")
         d.apply(Prepared(spends=[], new_state=new_state, per_action=[], messages=[], signatures=[], fee=0,
-                         claim_updates=claim_updates, delegation_updates=delegation_updates))
+                         claim_updates=claim_updates, delegation_updates=delegation_updates, nft_updates=nft_updates))
         out.generations += 1
 
     _check_slots(reader, d)
@@ -435,7 +456,8 @@ def _note(out: Resynced, leaf: str, sol: List[Program], height: int) -> None:
 def _check_slots(reader, d: Distributor) -> None:
     """Every rebuilt slot record must be an unspent slot coin on chain."""
     for kind, records, puzzle_of in (("claim", d.claims, d.claim_slot_puzzle),
-                                     ("delegation", d.delegations, d.delegation_slot_puzzle)):
+                                     ("delegation", d.delegations, d.delegation_slot_puzzle),
+                                     ("NFT", d.nft_claims, d.nft_slot_puzzle)):
         for key, rec in records.items():
             creator = Coin(rec.creator_parent, d.full_puzzle_hash_for_inner(rec.creator_inner_ph), 1)
             slot = Coin(creator.coin_id(), puzzle_of(key, rec).tree_hash(), 0)

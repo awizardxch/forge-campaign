@@ -41,7 +41,7 @@ from .model import Campaign, Kind
 from .nft_files import NftFiles, Prior, check, record
 from .nft_traits import Traits
 from .nft_crawl import CollectionCrawl, _Whole
-from .sources import HolderEvent
+from .sources import HolderEvent, NftSpan
 
 # One file a CAT, <asset id>.json: `CatCrawl.to_list`, written by scripts/holder_list.py. A first read
 # starts from it, which takes a minute instead of the CAT's whole history. Checked, never trusted.
@@ -435,6 +435,15 @@ class HolderIndex:
         crawl = self._at(key, named is not None, before)
         with self._held(key):
             return crawl.events(named, before, counted=counted, traits=traits)
+
+    def nft_spans(self, target: bytes, collection: Optional[Tuple[bytes, str]], before: int,
+                  counted: Optional[Dict[bytes, int]] = None, traits: Traits = ()) -> List[NftSpan]:
+        """`nft_events` NFT by NFT: who held each one, and when (campaigns that pay each NFT)."""
+        did, named = collection if collection else (target, None)
+        key = ("nft", did)
+        crawl = self._at(key, named is not None, before)
+        with self._held(key):
+            return crawl.spans(named, before, counted=counted, traits=traits)
 
     def nft_files(self, collection: Tuple[bytes, str], before: int, prior: Optional[Prior] = None,
                   given: Optional[NftFiles] = None, traits: Traits = ()) -> Tuple[NftFiles, List[bytes], List[bytes]]:

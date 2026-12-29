@@ -57,7 +57,7 @@ def pins_fingerprint(compiled: Optional[pathlib.Path] = None, revision: int = 1)
 
     Revision 2 distributors run contracts/compiled_v2's leaves with compiled/'s finalizer, slots and
     bond launcher, so theirs is `(cd contracts && sha256sum compiled/*.hex compiled_v2/*.hex |
-    sha256sum)` with the names relative to contracts/. Revision 1's does not depend on revision 2."""
+    sha256sum)` with the names relative to contracts/. Revision 3's adds compiled_v3/*.hex. An earlier revision's never depends on a later one."""
     from .chain.driver import COMPILED  # the folder the driver loads (FLPCR_COMPILED aware)
 
     folder = pathlib.Path(compiled or COMPILED)
@@ -70,8 +70,10 @@ def pins_fingerprint(compiled: Optional[pathlib.Path] = None, revision: int = 1)
                        for p in sorted(files.glob("*.hex")))
 
     text = lines(folder)
-    if revision == 2:
+    if revision >= 2:
         text = lines(folder, "compiled/") + lines(folder.with_name(folder.name + "_v2"), "compiled_v2/")
+    if revision >= 3:
+        text += lines(folder.with_name(folder.name + "_v3"), "compiled_v3/")
     return hashlib.sha256(text.encode()).hexdigest()
 
 

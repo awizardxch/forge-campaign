@@ -232,6 +232,34 @@ class TestAdoptChecks(unittest.TestCase):
                 self.assertEqual(sum(got.values()), wrong.totals[c.id] + (half if revision == 1 else 0))
                 self.assertEqual(owed, {} if revision == 1 else {self.alice: half})
 
+    def test_kept_fractions_would_pass_the_schedule(self):
+        """Owner, 2026-12-23: amounts always round down, and what is left over goes back to the creator. Alice and
+        Carol are owed half a mojo each when a wrong root leaves them out, then share an odd emission: had both
+        kept their half (as revision 1 does), the next total would be a mojo over what the campaign has emitted."""
+        carol, half = b"\xc7" * 32, Fraction(1, 2)
+        for revision in (1, 2):
+            with self.subTest(revision):
+                c = replace(self.c, revision=revision, amount=1_030_999)
+                end = next(h for h in range(151, c.end) if (c.emittable(h) - c.emittable(150)) % 2)
+                bob = FixtureSource(lp_assets={POOL: LP}, events={LP: [HolderEvent(0, self.bob, 1)]})
+                _, wrong = run_epoch(EngineState(self.dist, height=100), [c], bob, 150)
+                owed = {self.alice: half, carol: half}
+                before = EngineState(self.dist, height=100, accrued={c.id: dict(owed)})
+                rebuilt = EngineState(self.dist, root_id=1, height=150,
+                                      accrued={c.id: {**owed, self.bob: Fraction(wrong.totals[c.id])}})
+                engine, _ = adopt(before, "1", self.posted(wrong), root_to_json(wrong), [c], rebuilt)
+                both = FixtureSource(lp_assets={POOL: LP}, events={LP: [HolderEvent(0, self.alice, 1), HolderEvent(0, carol, 1)]})
+                if revision == 1:
+                    with self.assertRaisesRegex(AssertionError, "over the schedule"):
+                        run_epoch(engine, [c], both, end)
+                    continue
+                _, after = run_epoch(engine, [c], both, end)
+                emitted = c.emittable(end)
+                self.assertLessEqual(after.totals[c.id], emitted)
+                self.assertLess(emitted - after.totals[c.id], 3, "under a mojo a holder is left over")
+                paid = {x.puzzle_hash: x.cumulative for x in after.claims}
+                self.assertEqual(paid[self.alice], (emitted - c.emittable(150)) // 2, "rounded down")
+
     def test_refusals(self):
         fresh = EngineState(self.dist, height=100)
         manifest, posted = root_to_json(self.root), self.posted(self.root)
@@ -248,7 +276,7 @@ class TestAdoptChecks(unittest.TestCase):
                                                posted, manifest, [self.c]),
             "does not parse": (fresh, posted, {"claims": [{}]}, [self.c]),
             # Past what the chain's post_root leaf lets through: checked here all the same.
-            "over its schedule": (fresh, posted, manifest, [types.SimpleNamespace(id=self.c.id, end=self.c.end, revision=1, emittable=lambda h: 0)]),
+            "over its schedule": (fresh, posted, manifest, [types.SimpleNamespace(id=self.c.id, end=self.c.end, revision=1, params=self.c.params, emittable=lambda h: 0)]),
             "link log rewrites": (EngineState(self.dist, height=100, link_count=1), posted, manifest, [self.c]),
             "not the engine's rows": (fresh, posted, dict(manifest, claims=manifest["claims"][::-1]), [self.c]),
             "a holder twice": (fresh, posted, dict(manifest, claims=manifest["claims"][:1] * 2), [self.c]),

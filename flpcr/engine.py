@@ -25,10 +25,11 @@ from fractions import Fraction
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from .links import EMPTY_LOG_HASH, Link, LinkBook, check_log, log_hash
-from .merkle import Proof, build_tree, claim_leaf
+from .merkle import Proof, build_tree, row_leaf
 from .model import BPS, Campaign, Holding, Kind, Requirement
 from .nft_files import NftFiles, Prior
-from .sources import HolderEvent, Source, fee_weight
+from . import nft_rewards
+from .sources import HolderEvent, NftSpan, Source, fee_weight
 
 Balances = Dict[bytes, Fraction]
 
@@ -54,10 +55,11 @@ class EngineState:
 @dataclass(frozen=True)
 class Claim:
     campaign_id: bytes
-    puzzle_hash: bytes
+    puzzle_hash: bytes  # the holder's address; an NFT's launcher id if `nft`
     cumulative: int  # everything earned so far; the puzzle pays cumulative - claimed
     leaf: bytes
     proof: Proof
+    nft: bool = False  # the campaign pays each NFT (Params.per_nft)
 
 
 @dataclass
@@ -114,11 +116,17 @@ class Holdings:
     which the blacklist then keeps from earning."""
 
     def __init__(self, source: Source, asset_id: bytes, before: int, forward: bool, blacklist=frozenset(),
-                 nft: bool = False):
+                 nft: bool = False, per_nft: bool = False):
         """`nft`: `asset_id` is a collection (its minting DID), and the
-        positions are NFT counts from `Source.nft_events`; NFTs have no wrappers."""
+        positions are NFT counts from `Source.nft_events`; NFTs have no wrappers.
+        `per_nft`: each NFT is its own position, by launcher id, while anyone
+        who may earn holds it; an excluded owner's time earns nothing for the NFT."""
         self.excluded = source.excluded(asset_id)
-        self.main = Timeline(source.nft_events(asset_id, before) if nft else source.holder_events(asset_id, before))
+        if per_nft:
+            events = nft_rewards.events(source.nft_spans(asset_id, before), before, self.excluded | blacklist)
+        else:
+            events = source.nft_events(asset_id, before) if nft else source.holder_events(asset_id, before)
+        self.main = Timeline(events)
         self.wrappers: Dict[bytes, Tuple[Timeline, set]] = {}
         if forward and not nft:
             for wrapper_ph, share_asset in source.forwarders(asset_id).items():
@@ -309,7 +317,8 @@ def accrue(campaign: Campaign, source: Source, start: int, end: int) -> Balances
     lo, hi = window
     p = campaign.params
     asset = source.lp_asset(campaign.target) if campaign.kind == Kind.LP_HOLD else campaign.holders_key
-    holdings = Holdings(source, asset, hi, p.forward, p.blacklist, nft=campaign.kind == Kind.NFT_HOLD)
+    holdings = Holdings(source, asset, hi, p.forward, p.blacklist, nft=campaign.kind == Kind.NFT_HOLD,
+                        per_nft=p.per_nft)
     weights = Weights(campaign, holdings, Requirements(campaign, source, hi))
 
     credit: Balances = defaultdict(Fraction)
@@ -386,6 +395,12 @@ class _Recorded:
         if found is None:
             return self._source.nft_events(collection_id, before)
         return self._source.nft_events(collection_id, before, found.counted)
+
+    def nft_spans(self, collection_id: bytes, before: int) -> List[NftSpan]:
+        found = self._records.get(collection_id)
+        if found is None:
+            return self._source.nft_spans(collection_id, before)
+        return self._source.nft_spans(collection_id, before, found.counted)
 
 
 def files_heights(campaigns: Iterable[Campaign], start: int, end: int) -> Dict[bytes, int]:
@@ -504,7 +519,7 @@ def run_epoch(
             if x:
                 acc[ph] = acc.get(ph, Fraction(0)) + x
                 changed = True
-    closing = any(c.revision == 2 and start < c.end <= end for c in campaigns)
+    closing = any(c.revision >= 2 and start < c.end <= end for c in campaigns)
     if not changed and not closing:
         return state, None
 
@@ -523,7 +538,7 @@ def run_epoch(
     for cid, _, amount in rows:
         totals[cid] += amount
     for c in campaigns:
-        if c.revision == 2 and c.end <= end:
+        if c.revision >= 2 and c.end <= end:
             totals.setdefault(c.id, 0)
         # The engine's own copy of the puzzle's ceiling check. Failing here is a
         # bug in the engine, never something to post.
@@ -533,9 +548,10 @@ def run_epoch(
     if not rows and not closing:
         # Accrual so far is all sub-mojo; nothing claimable yet.
         return state, None
-    leaves = [claim_leaf(state.distributor_id, cid, ph, amount) for cid, ph, amount in rows]
+    per_nft = {c.id for c in campaigns if c.params.per_nft}
+    leaves = [row_leaf(state.distributor_id, cid, ph, amount, cid in per_nft) for cid, ph, amount in rows]
     root, proofs = build_tree(leaves) if leaves else (bytes(32), {})
-    claims = [Claim(cid, ph, amount, leaf, proofs[leaf]) for (cid, ph, amount), leaf in zip(rows, leaves)]
+    claims = [Claim(cid, ph, amount, leaf, proofs[leaf], cid in per_nft) for (cid, ph, amount), leaf in zip(rows, leaves)]
 
     root_id = state.root_id + 1
     links_hash = log_hash(links)

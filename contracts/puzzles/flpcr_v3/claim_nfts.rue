@@ -1,0 +1,277 @@
+// claim_nfts.rue: one or more holders claim one campaign's rewards for any number of NFTs, one payment each.
+// PROTOTYPE of a leaf for a later puzzle revision; no launched distributor has it, and it is not reviewed.
+//
+// Rewards are owed to the NFT, by launcher id: the active root holds a leaf
+//     tree_hash(["flpcr-nft-claim-v1", distributor_id, campaign_id, nft launcher id, cumulative])
+// for each. Every NFT claimed for is spent in the same bundle and itself sends
+//     "n" + claim_id      (mode 16)
+// where claim_id = tree_hash([that tag, distributor_id, campaign_id, to, launcher ids in key order]), so only
+// its current holder can claim, and they sign where the payment goes and which NFTs are claimed for
+// together: a relayer cannot leave one out. It names no amount and no root: whatever the active
+// root owes is paid, so a signed claim stays good if another claim, or a new root, lands first.
+// It does not name the other holders in the action either: anyone may put signed claims together.
+//
+// Any coin can receive a mode 16 message, so somebody could still take every message with coins of their
+// own: NFTs spent, nothing paid. The reserve therefore announces claim_id, for each NFT's spend to assert.
+// That part is the wallet's to ask for; the reserve's puzzle hash never changes, so it names no generation.
+//
+// `payees` lists the addresses to pay, and each item says which one it is for, by its place in that list.
+// Two payments of one amount to one address would be one coin, so such claims need separate spends.
+//
+// `runs` walks nft_slot.rue's list. A run is one slot that exists and the first claims that fall between it
+// and its `next`, in key order:
+//   RUN_LINK   the slot itself is not claimed for:   (kind key claimed next . items)
+//   RUN_OWN    its NFT claims again:                 (kind item claimed next . items)
+//
+// Every slot created covers part of the range of one spent, and covers all of it only when its amount rises.
+// So slots made in this spend can never prove each other in a circle: every chain of them begins at a slot
+// that was already on chain.
+
+import super::flpcr_v2::shared::*;
+import super::upstream::singleton::merkle_utils::*;
+import nft_slot::*;
+
+const TAG: Bytes = "flpcr-nft-claim-v1";
+const SINGLETON_MOD_HASH: Bytes32 = 0x7faa3253bfddd1e0decb0906b2dc6247bbc4cf608f58345d173adb63e8b47c9f;
+const SINGLETON_LAUNCHER_HASH: Bytes32 = 0xeff07522495060c066f66f32acc2a77e3a3e737aca8baea4d1a64ea4cdc13da9;
+const RUN_LINK: Int = 0;
+const RUN_OWN: Int = 1;
+
+struct Item {
+    payee: Int,  // place in `payees`
+    launcher_id: Bytes32,
+    nft_inner_puzzle_hash: Bytes32,
+    cumulative: Int,
+    ...proof: MerkleProof,
+}
+
+struct Run {
+    kind: Int,
+    ...rest: Any,
+}
+
+struct Link {
+    key: Bytes32,
+    claimed: Int,
+    next: Bytes32,
+    ...items: List<Item>,
+}
+
+struct Own {
+    own: Item,
+    claimed: Int,
+    next: Bytes32,
+    ...items: List<Item>,
+}
+
+// An NFT the root owes `amount` more, not yet given to its payee.
+struct Owed {
+    payee: Int,
+    launcher_id: Bytes32,
+    nft_puzzle_hash: Bytes32,
+    ...amount: Int,
+}
+
+struct Walked {
+    owed: List<Owed>,  // in key order
+    ...conditions: List<Condition>,
+}
+
+// One payee's share of what the walk found, and what is left for the others.
+struct Share {
+    amount: Int,
+    nfts: List<Bytes32>,
+    senders: List<Bytes32>,
+    ...others: List<Owed>,
+}
+
+// The NFT's leaf is in the root.
+fn owe(config: Config, campaign_id: Bytes32, root: Bytes32, item: Item, claimed: Int) -> Owed {
+    assert item.launcher_id.length == 32;
+    assert item.cumulative > claimed;
+    assert simplify_merkle_proof(
+        tree_hash([TAG, config.distributor_id, campaign_id, item.launcher_id, item.cumulative]),
+        item.proof,
+    ) == root;
+    Owed {
+        payee: item.payee,
+        launcher_id: item.launcher_id,
+        nft_puzzle_hash: curry_tree_hash(
+            SINGLETON_MOD_HASH,
+            [tree_hash((SINGLETON_MOD_HASH, (item.launcher_id, SINGLETON_LAUNCHER_HASH))), item.nft_inner_puzzle_hash],
+        ),
+        amount: item.cumulative - claimed,
+    }
+}
+
+// The first claims between `left` and `end`. Returns what the slot before them links to.
+fn insert(
+    config: Config,
+    campaign_id: Bytes32,
+    root: Bytes32,
+    left: Bytes32,
+    end: Bytes32,
+    items: List<Item>,
+    later: Walked,
+) -> (Bytes32, Walked) {
+    if items is nil {
+        // An ordinary claim slot has a pair here (nft_slot.rue): its length cannot be taken.
+        assert end.length == 32;
+        assert end > left;
+        (end, later)
+    } else {
+        let item = items.first;
+        let key = tree_hash((campaign_id, item.launcher_id));
+        assert key > left;
+        let (next, after) = insert(config, campaign_id, root, key, end, items.rest, later);
+        (
+            key,
+            Walked {
+                owed: [owe(config, campaign_id, root, item, 0), ...after.owed],
+                conditions: [
+                    create_nft_slot(config, NftSlot { key: key, claimed: item.cumulative, next: next }),
+                    ...after.conditions,
+                ],
+            },
+        )
+    }
+}
+
+fn walk(config: Config, campaign_id: Bytes32, root: Bytes32, runs: List<Run>) -> Walked {
+    if runs is nil {
+        Walked { owed: nil, conditions: nil }
+    } else {
+        let later = walk(config, campaign_id, root, runs.rest);
+        if runs.first.kind == RUN_OWN {
+            let r = unchecked_cast::<Own>(runs.first.rest);
+            let key = tree_hash((campaign_id, r.own.launcher_id));
+            let (next, after) = insert(config, campaign_id, root, key, r.next, r.items, later);
+            Walked {
+                owed: [owe(config, campaign_id, root, r.own, r.claimed), ...after.owed],
+                conditions: [
+                    spend_nft_slot(config, NftSlot { key: key, claimed: r.claimed, next: r.next }),
+                    create_nft_slot(config, NftSlot { key: key, claimed: r.own.cumulative, next: next }),
+                    ...after.conditions,
+                ],
+            }
+        } else {
+            assert runs.first.kind == RUN_LINK;
+            let r = unchecked_cast::<Link>(runs.first.rest);
+            // Recreated as it was, a slot could be the very one that is spent, and prove itself.
+            assert !(r.items is nil);
+            let (next, after) = insert(config, campaign_id, root, r.key, r.next, r.items, later);
+            Walked {
+                owed: after.owed,
+                conditions: [
+                    spend_nft_slot(config, NftSlot { key: r.key, claimed: r.claimed, next: r.next }),
+                    create_nft_slot(config, NftSlot { key: r.key, claimed: r.claimed, next: next }),
+                    ...after.conditions,
+                ],
+            }
+        }
+    }
+}
+
+fn share_of(place: Int, owed: List<Owed>) -> Share {
+    if owed is nil {
+        Share { amount: 0, nfts: nil, senders: nil, others: nil }
+    } else {
+        let after = share_of(place, owed.rest);
+        if owed.first.payee == place {
+            Share {
+                amount: after.amount + owed.first.amount,
+                nfts: [owed.first.launcher_id, ...after.nfts],
+                senders: [owed.first.nft_puzzle_hash, ...after.senders],
+                others: after.others,
+            }
+        } else {
+            Share {
+                amount: after.amount,
+                nfts: after.nfts,
+                senders: after.senders,
+                others: [owed.first, ...after.others],
+            }
+        }
+    }
+}
+
+// Each NFT's own coin agrees to exactly this claim.
+fn consents(message: Bytes, senders: List<Bytes32>, conditions: List<Condition>) -> List<Condition> {
+    if senders is nil {
+        conditions
+    } else {
+        [
+            ReceiveMessage { mode: MODE_PUZZLE_TO_ANY, message: message, sender: [senders.first] },
+            ...consents(message, senders.rest, conditions),
+        ]
+    }
+}
+
+// Pays everyone in `payees`, and leaves nobody's NFT over. Returns the sum.
+fn pay(
+    distributor_id: Bytes32,
+    campaign_id: Bytes32,
+    place: Int,
+    payees: List<Bytes32>,
+    owed: List<Owed>,
+    conditions: List<Condition>,
+) -> (Int, List<Condition>) {
+    if payees is nil {
+        assert owed is nil;
+        (0, conditions)
+    } else {
+        let to = payees.first;
+        assert to.length == 32;
+        let share = share_of(place, owed);
+        assert !(share.nfts is nil);
+        let claim_id = tree_hash([TAG, distributor_id, campaign_id, to, share.nfts]);
+        let (amount, after) = pay(distributor_id, campaign_id, place + 1, payees.rest, share.others, conditions);
+        (
+            amount + share.amount,
+            [
+                reserve_payment(to, share.amount),
+                unchecked_cast::<Condition>((
+                    RESERVE_TAG,
+                    CreatePuzzleAnnouncement { message: claim_id },
+                )),
+                ...consents("n" + claim_id, share.senders, after),
+            ],
+        )
+    }
+}
+
+fn main(
+    CONFIG: Config,
+    truth: Truth,
+    h: Int,
+    campaign_id: Bytes32,
+    payees: List<Bytes32>,
+    runs: List<Run>,
+) -> (Truth, List<Condition>) {
+    let (pinned, conditions) = prologue(truth, h);
+    let state = pinned.state;
+    assert !(state.active is nil);
+    let campaign = get_campaign(state.campaigns, campaign_id);
+    let walked = walk(CONFIG, campaign_id, state.active.root, runs);
+    let (amount, paid) = pay(CONFIG.distributor_id, campaign_id, 0, payees, walked.owed, merge_list(walked.conditions, conditions));
+    assert amount > 0;
+    assert campaign.claimed + amount <= total_for(state.active.totals, campaign_id);
+    let updated = Campaign {
+        id: campaign.id,
+        creator: campaign.creator,
+        budget: campaign.budget,
+        start: campaign.start,
+        end: campaign.end,
+        claim_window: campaign.claim_window,
+        claimed: campaign.claimed + amount,
+        excluded: campaign.excluded,
+        owed_since: campaign.owed_since,
+    };
+    (
+        Truth {
+            ephemeral: pinned.ephemeral,
+            state: with_campaigns(state, state.reserve - amount, replace_campaign(state.campaigns, updated)),
+        },
+        paid,
+    )
+}

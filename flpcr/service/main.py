@@ -20,6 +20,8 @@ Environment (the host's service variables):
     FLPCR_RECLAIM_GRACE  blocks (138240 on mainnet: flpcr.build_pin.RECLAIM_GRACE): launch revision 2
                          distributors, with this grace, for every new campaign; revision 1 ones stay
                          hosted and take no new campaigns. Unset: revision 1 (flpcr.service.fleet)
+    FLPCR_NFT_CLAIMS     1: launch revision 3 distributors, whose NFT rewards go with the NFT. Needs
+                         FLPCR_RECLAIM_GRACE. Never unset it once one is launched: it would not be hosted
     FLPCR_DISCOVER_EVERY loop passes between discovery passes (default 5)
     FLPCR_BOOT_WORKERS   distributors booted at once at a restart and by discovery (default 4; 1:
                          one after another). Each boot is a stream of node reads
@@ -255,6 +257,7 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
             cats = [c.target for c in campaigns if c.kind == Kind.CAT_HOLD]
             nfts = types.SimpleNamespace(
                 nft_events=lambda target, before, counted=None: index.nft_events(target, *named(target, before, counted)),
+                nft_spans=lambda target, before, counted=None: index.nft_spans(target, *named(target, before, counted)),
                 nft_files=lambda target, before, prior, given: (index.nft_files(collections[target][0], before, prior, given, collections[target][1])
                                                                if target in collections else None))
             starts = {a: min(c.start for c in campaigns if c.kind == Kind.CAT_HOLD and c.target == a) for a in cats}
@@ -484,6 +487,7 @@ def main() -> int:
                                                  roles_only=env.get("FLPCR_CREATE_ROLES_ONLY", "").strip() == "1") if env.get("FLPCR_CREATE_GATE", "").strip() == "router" else None,
                   lease_seconds=float(env.get("FLPCR_LEASE_SECONDS", "120")),
                   boot_workers=max(1, int(env.get("FLPCR_BOOT_WORKERS", "4") or 4)), adoptions=adoptions,
+                  nft_claims=env.get("FLPCR_NFT_CLAIMS", "").strip() == "1",
                   reclaim_grace=int(env["FLPCR_RECLAIM_GRACE"]) if env.get("FLPCR_RECLAIM_GRACE", "").strip() else None)
     discover_every = max(1, int(env.get("FLPCR_DISCOVER_EVERY", "5")))
     watcher = sink = None

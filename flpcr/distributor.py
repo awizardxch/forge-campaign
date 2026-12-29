@@ -71,6 +71,9 @@ class Config:
     # Revision 2 only (None: a revision 1 distributor): blocks past a campaign's end + claim_window
     # before its creator may reclaim although no root ever covered it.
     reclaim_grace: Optional[int] = None
+    # Revision 3 only: it has the claim for whoever holds an NFT. Not a field of the curried Config, which is
+    # revision 2's: the leaves are what differs, and `resync` reads which ones from the chain.
+    pays_nfts: bool = False
 
     def __post_init__(self) -> None:
         for name in ("distributor_id", "reward_asset", "dev_fee_ph", "admin_ph", "guardian_ph", "router_ph"):
@@ -90,11 +93,13 @@ class Config:
             raise ValueError("max_campaigns must be positive")
         if self.reclaim_grace is not None and self.reclaim_grace < self.min_claim_window:
             raise ValueError("reclaim_grace must be at least four root cycles")  # init.rue asserts the same
+        if self.pays_nfts and self.reclaim_grace is None:
+            raise ValueError("a distributor that pays NFTs has revision 2's reclaim_grace")
 
     @property
     def revision(self) -> int:
-        """Which leaves the distributor runs: contracts/puzzles/flpcr (1) or flpcr_v2 (2)."""
-        return 1 if self.reclaim_grace is None else 2
+        """Which leaves the distributor runs: contracts/puzzles/flpcr (1), flpcr_v2 (2), or those with flpcr_v3 (3)."""
+        return 1 if self.reclaim_grace is None else 3 if self.pays_nfts else 2
 
     @property
     def min_claim_window(self) -> int:
@@ -275,9 +280,9 @@ class Distributor:
                 raise Refused("cumulative totals never decrease")
             if total > rec.campaign.emittable(end):
                 raise Refused("over the campaign's emission schedule")
-            if self.config.revision == 2 and self._covered(rec) and total != prev.get(cid, 0):
+            if self.config.revision >= 2 and self._covered(rec) and total != prev.get(cid, 0):
                 raise Refused("the campaign's final total is already posted")
-        if self.config.revision == 2:
+        if self.config.revision >= 2:
             for cid, rec in self.campaigns.items():
                 if rec.campaign.end <= end and cid not in totals:
                     raise Refused("a campaign that ended must be listed")
@@ -421,7 +426,7 @@ class Distributor:
             raise Refused("only the creator, their delegate or the admin can reclaim")
         if h < rec.campaign.reclaim_from:
             raise Refused("claim window still open")
-        if self.config.revision == 2:
+        if self.config.revision >= 2:
             if h < rec.owed_since + rec.campaign.claim_window:
                 raise Refused("the last root's claim window is still open")
             if not self._covered(rec) and h < rec.campaign.reclaim_from + self.config.reclaim_grace:
@@ -431,7 +436,7 @@ class Distributor:
             raise Refused("a dispute is open")
         if self.pending is not None:
             before = self.active.totals.get(campaign_id, 0) if self.active is not None else 0
-            if self.config.revision == 2 and self._owes_more(campaign_id, rec, self.pending):
+            if self.config.revision >= 2 and self._owes_more(campaign_id, rec, self.pending):
                 raise Refused("the pending root owes this campaign's holders more")
             if self.pending.totals.get(campaign_id, 0) != before:
                 raise Refused("the pending root raises this campaign's total")

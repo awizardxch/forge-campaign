@@ -210,7 +210,7 @@ def campaign_views(state: dict, d: Distributor, h: int, pools: dict, who, legacy
             if entry.get("step") == "claim":
                 claimed_by[entry["holder"]] = entry["cumulative"]
         # Revision 2 opens later than the window's end; None while a dispute is open.
-        opens = st.reclaim_opens(c.id, d.cfg.reclaim_grace) if d.cfg.revision == 2 else c.end + c.claim_window
+        opens = st.reclaim_opens(c.id, d.cfg.reclaim_grace) if d.cfg.revision >= 2 else c.end + c.claim_window
         campaigns.append({
             "id": c.id.hex(), "distributor": state["launcher_id"], "legacy": legacy,
             "creator": who(c.creator), "creator_address": Address(c.creator, "txch").encode(),

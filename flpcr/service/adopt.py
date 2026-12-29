@@ -30,8 +30,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..engine import Claim, EngineState, Root, files_heights
 from ..links import EMPTY_LOG_HASH
-from ..manifest import manifest_hash
-from ..merkle import build_tree, claim_leaf
+from ..manifest import manifest_hash, row_of
+from ..merkle import build_tree, row_leaf
 from ..nft_files import files_from_json
 
 ManifestLookup = Callable[[int, str], Optional[dict]]  # (root id, manifest hash hex) -> manifest JSON
@@ -87,8 +87,8 @@ class Adoptions:
 
 def root_from_manifest(data: dict) -> Root:
     h = bytes.fromhex
-    claims = [Claim(h(c["campaign_id"]), h(c["puzzle_hash"]), int(c["cumulative"]), b"",
-                    (int(c["proof"]["path"]), [h(x) for x in c["proof"]["hashes"]]))
+    claims = [Claim(h(c["campaign_id"]), row_of(c)[0], int(c["cumulative"]), b"",
+                    (int(c["proof"]["path"]), [h(x) for x in c["proof"]["hashes"]]), row_of(c)[1])
               for c in data["claims"]]
     links = data.get("links") or {}
     return Root(h(data["distributor_id"]), int(data["root_id"]), int(data["start"]), int(data["end"]),
@@ -120,12 +120,16 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
         refuse("its claims are not the engine's rows (sorted, each paying something)")
     if len({(cid, ph) for cid, ph, _ in rows}) != len(rows):
         refuse("its claims name a holder twice in one campaign")
-    leaves = [claim_leaf(root.distributor_id, cid, ph, amount) for cid, ph, amount in rows]
+    campaigns = list(campaigns)
+    per_nft = {c.id for c in campaigns if c.params.per_nft}
+    if any(c.nft != (c.campaign_id in per_nft) for c in root.claims):
+        refuse("it pays addresses in a campaign that pays NFTs, or NFTs in one that does not")
+    leaves = [row_leaf(root.distributor_id, cid, ph, amount, cid in per_nft) for cid, ph, amount in rows]
     try:  # a revision 2 root that closes campaigns nobody earned from pays no one (engine.run_epoch)
         tree, proofs = build_tree(leaves) if leaves or any(root.totals.values()) else (bytes(32), {})
     except ValueError as e:
         refuse(str(e))
-    claims = [Claim(cid, ph, amount, leaf, proofs[leaf]) for (cid, ph, amount), leaf in zip(rows, leaves)]
+    claims = [Claim(cid, ph, amount, leaf, proofs[leaf], cid in per_nft) for (cid, ph, amount), leaf in zip(rows, leaves)]
     if [c.proof for c in claims] != [c.proof for c in root.claims]:
         refuse("its proofs are not the tree its claims make")
     root = Root(root.distributor_id, root.root_id, root.start, root.end, tree, root.totals, claims,
@@ -149,7 +153,7 @@ def adopt(state: EngineState, rid: str, posted: dict, manifest: dict, campaigns:
     for cid, _, amount in rows:
         totals[cid] = totals.get(cid, 0) + amount
     for c in campaigns:
-        if c.revision == 2 and c.end <= root.end:
+        if c.revision >= 2 and c.end <= root.end:
             totals.setdefault(c.id, 0)
     if totals != root.totals or {k.hex(): v for k, v in sorted(totals.items())} != posted["totals"]:
         refuse("its totals are not its claims', or not the chain's")

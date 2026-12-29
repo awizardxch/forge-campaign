@@ -14,6 +14,9 @@ on links, and can tell if a later log rewrites it.
 A root over a campaign for an NFT collection by its `col1` id also commits which NFTs it counted, from
 which height, and which had no file to read (`nft_files`, see flpcr.nft_files): what no one can tell from
 the chain later. Any other root has no such key.
+
+A claim row names a holder's address (`puzzle_hash`), or, in a campaign that pays each NFT, the NFT's
+launcher id (`nft`): the two make different leaves (flpcr.merkle.row_leaf).
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ def root_to_json(root: Root) -> dict:
         "claims": [
             {
                 "campaign_id": c.campaign_id.hex(),
-                "puzzle_hash": c.puzzle_hash.hex(),
+                "nft" if c.nft else "puzzle_hash": c.puzzle_hash.hex(),
                 "cumulative": c.cumulative,
                 "proof": {"path": c.proof[0], "hashes": [h.hex() for h in c.proof[1]]},
             }
@@ -50,6 +53,13 @@ def root_to_json(root: Root) -> dict:
         ],
         **({"nft_files": files_to_json(root.nft_files)} if root.nft_files else {}),
     }
+
+
+def row_of(claim: dict) -> tuple:
+    """(whom a manifest's claim row pays, whether that is an NFT)."""
+    if ("nft" in claim) == ("puzzle_hash" in claim):
+        raise ValueError("a claim row names an address or an NFT")
+    return bytes.fromhex(claim["nft"] if "nft" in claim else claim["puzzle_hash"]), "nft" in claim
 
 
 def manifest_hash(root: Root) -> bytes:

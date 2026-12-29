@@ -55,12 +55,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from chia_wallet_sdk import Clvm, Coin, SecretKey, Signature, SpendBundle, standard_puzzle_hash
 
 from ..chain.driver import HEIGHT_WINDOW, Distributor, Puzzles
+from ..chain.nft_batch import LEAF as NFT_LEAF, NftClaimRequest, consent_conditions, revealed as nft_revealed
 from ..chain.resync import Resynced, resync
 from ..chain.signer import KeySigner
 from ..chain.values import to_bytes, to_int, to_list
 from ..engine import EngineState, Root, needs_files, preview_accrued, run_epoch
 from ..manifest import committed_files, manifest_hash, publish_manifest, root_to_json
-from ..merkle import claim_leaf
+from ..merkle import row_leaf
 from ..model import BLOCKS_PER_DAY, Campaign, Kind, Params
 from ..nft_traits import canonical, to_json as traits_json
 from .adopt import AdoptionRefused, Adoptions, adopt
@@ -110,7 +111,8 @@ def params_from_program(clvm: Clvm, hex_value: str) -> Params:
         traits = canonical([(to_bytes(x[0]).decode(), [to_bytes(y).decode() for y in to_list(x[1])]) for x in named])
     return Params(time_bps=ints(v[0]), fees_bps=ints(v[1]), min_balance=ints(v[2]),
                   blacklist=frozenset(blist(v[3])), whitelist=frozenset(blist(v[4])), forward=bool(ints(v[5])),
-                  boost_cap_bps=ints(v[8]), fee_window=ints(v[9]), collection=collection, traits=traits)
+                  boost_cap_bps=ints(v[8]), fee_window=ints(v[9]), collection=collection, traits=traits,
+                  per_nft=len(v) > 12 and bool(ints(v[12])))
 
 
 def campaigns_from(got: Resynced, clvm: Clvm) -> Dict[bytes, Campaign]:
@@ -122,6 +124,8 @@ def campaigns_from(got: Resynced, clvm: Clvm) -> Dict[bytes, Campaign]:
                      rec["end"], Kind(rec["kind"]), bytes.fromhex(rec["target"]),
                      params=params_from_program(clvm, rec["params"]), nonce=rec["nonce"],
                      fee_bps=d.cfg.fee_bps, claim_window=rec["claim_window"], revision=d.cfg.revision)
+        if c.params.per_nft and not d.has_nft_list:
+            raise ValueError(f"campaign {cid[:12]} pays NFTs, which this distributor has no action for")
         if c.id.hex() != cid:
             raise ValueError(f"campaign {cid[:12]} does not rebuild to its id from the chain's fields")
         campaigns[c.id] = c
@@ -153,6 +157,14 @@ def claim_history(got: Resynced) -> Tuple[Dict[bytes, List[Tuple[int, bytes, int
     by_holder: Dict[bytes, List[Tuple[int, bytes, int]]] = {}
     claimed_to: Dict[Tuple[bytes, bytes], int] = {}
     for a in got.actions:
+        if a.leaf == NFT_LEAF:
+            out = nft_revealed(a.solution)
+            by_payee: Dict[bytes, int] = {}
+            for to, nft, cumulative, paid in out.paid:
+                by_payee[to] = by_payee.get(to, 0) + paid
+                claimed_to[(out.campaign_id, nft)] = max(cumulative, claimed_to.get((out.campaign_id, nft), 0))
+            for to, paid in by_payee.items():
+                by_holder.setdefault(to, []).append((a.height, out.campaign_id, paid))
         if a.leaf != "claim":
             continue
         sol = to_list(a.solution)
@@ -775,7 +787,7 @@ class CampaignService:
             for c in st.campaigns:
                 full = self.s.campaigns.get(c.id)
                 opens = shown = c.end + c.claim_window
-                if d.cfg.revision == 2:  # later roots move it; None while a dispute is open
+                if d.cfg.revision >= 2:  # later roots move it; None while a dispute is open
                     opens = st.reclaim_opens(c.id, d.cfg.reclaim_grace)
                     final = any(r is not None and r.end >= c.end for r in (st.active, st.pending))
                     # Before the final root is posted, the date is the earliest it can be; once that
@@ -789,9 +801,10 @@ class CampaignService:
                     **({"collection": {"did": full.params.collection[0].hex(), "id": full.params.collection[1]}}
                        if full and full.params.collection else {}),
                     **({"traits": traits_json(full.params.traits)} if full and full.params.traits else {}),
+                    **({"per_nft": True} if full and full.params.per_nft else {}),  # whoever holds the NFT claims
                     "phase": ("scheduled" if h < c.start else "running" if h < c.end
                               else "claim window" if opens is None or h < opens else "reclaimable"),
-                    **({"reclaim_from": shown, "final_root": final} if d.cfg.revision == 2 else {}),
+                    **({"reclaim_from": shown, "final_root": final} if d.cfg.revision >= 2 else {}),
                 })
             def root(r):
                 if r is None:
@@ -877,18 +890,34 @@ class CampaignService:
                 self._preview = None
                 return True
             end = min(settled, max(c.end for c in live))
-            accrued = preview_accrued(engine, live, self.source_for(live), end)
+            source = self.source_for(live)
+            accrued = preview_accrued(engine, live, source, end)
+            held: Dict[bytes, Dict[bytes, None]] = {}  # owner -> the NFTs it holds now that a campaign pays
+            for target in dict.fromkeys(c.holders_key for c in live if c.params.per_nft):
+                for span in source.nft_spans(target, settled):  # now, not at a campaign's end: an NFT sold since is the buyer's
+                    if span.end is None:
+                        held.setdefault(span.owner, {})[span.launcher_id] = None
             by: Dict[bytes, List[Tuple[bytes, int]]] = {}  # holder -> [(campaign, mojos)]: one lookup a read
             for cid, holders in accrued.items():
                 for ph, x in holders.items():
                     if int(x) > 0:  # int() floors, as a root's leaf does
                         by.setdefault(ph, []).append((cid, int(x)))
-            self._preview = {"through": max(end, engine.height or 0), "base": engine.height, "by": by}
+            self._preview = {"through": max(end, engine.height or 0), "base": engine.height, "by": by, "held": held}
             return True
         finally:
             self._preview_lock.release()
 
-    def _accrued_for(self, puzzle_hash: bytes) -> list:
+    def _pays_nfts(self, campaign_id: bytes) -> bool:
+        """Whether the campaign's rewards are owed to each NFT (Params.per_nft), not to addresses."""
+        c = self.s.campaigns.get(campaign_id)
+        return c is not None and c.params.per_nft
+
+    def _claimed(self, campaign_id: bytes, who: bytes, nft: bool) -> int:
+        d = self.d
+        slot = (d.nft_claims if nft else d.claims).get(d.claim_key(campaign_id, who))
+        return slot.claimed if slot else 0
+
+    def _accrued_for(self, puzzle_hash: bytes, nft: bool = False) -> list:
         """The holder's accrual through the live preview, per campaign: everything earned so far
         (`accrued`, the cumulative a root through that height would hold) and what of it is not
         claimed yet (`unclaimed`). An estimate until a root posts it. Call under `lock`."""
@@ -897,8 +926,9 @@ class CampaignService:
             return []
         out = []
         for cid, amount in prev["by"].get(puzzle_hash, []):
-            slot = self.d.claims.get(self.d.claim_key(cid, puzzle_hash))
-            claimed = slot.claimed if slot else 0
+            if self._pays_nfts(cid) != nft:
+                continue
+            claimed = self._claimed(cid, puzzle_hash, nft)
             left = amount - claimed if self.d.chain_state.campaign(cid) is not None else 0  # reclaimed since the preview
             out.append({"campaign": cid.hex(), "accrued": amount, "unclaimed": max(left, 0),
                         "through": prev["through"]})
@@ -915,63 +945,103 @@ class CampaignService:
                 "listed": mine.status if mine else None,
                 "distributors": reg.to_json()["distributors"] if reg else []}
 
-    def claimable(self, puzzle_hash: bytes, h: Optional[int] = None) -> dict:
+    def nft_rows(self, campaign_id: bytes, nfts: Sequence[bytes], h: int) -> Optional[list]:
+        """The claimable root's row for each NFT (None where it owes the NFT nothing more), or None if this
+        host has no proofs for that root."""
+        with self.lock:
+            st = self.d.chain_state
+            active = st.pending if st.pending and h >= st.pending.activates_at and st.dispute is None else st.active
+            root = self.s.roots.get(active.root_id) if active is not None else None
+            if active is not None and root is None:
+                return None
+            if root is None or st.campaign(campaign_id) is None:
+                return [None] * len(nfts)
+            found = [next((x for x in self._leaves_of(root, n, True) if x.campaign_id == campaign_id), None) for n in nfts]
+            return [x if x is not None and x.cumulative > self._claimed(campaign_id, x.puzzle_hash, True) else None
+                    for x in found]
+
+    def nft_claim_terms(self, campaign_id: bytes, nfts: Sequence[bytes], to: bytes) -> dict:
+        """What the NFTs are owed now, and the two conditions each one's own spend carries to claim it together,
+        paid to `to`. A wallet can work both out itself; neither names an amount, so a claim signed now pays
+        whatever is owed when it lands."""
+        h = self.chain.peak()
+        rows = self.nft_rows(campaign_id, nfts, h)
+        if rows is None:
+            raise ValueError(self.s.mismatch or "no proofs for this root")
+        for n, row in zip(nfts, rows):
+            if row is None:
+                raise ValueError(f"nothing to claim for NFT {n.hex()[:12]}… in campaign {campaign_id.hex()[:12]}…")
+        with self.lock:
+            amount = sum(x.cumulative - self._claimed(campaign_id, x.puzzle_hash, True) for x in rows)
+            send, check = consent_conditions(self.d, campaign_id, nfts, to)
+        return {"campaign": campaign_id.hex(), "nfts": [n.hex() for n in nfts], "to": to.hex(), "amount": amount,
+                "conditions": [[send[0], send[1], send[2].hex()], [check[0], check[1].hex()]]}
+
+    def claimable(self, puzzle_hash: bytes, h: Optional[int] = None, nft: bool = False) -> dict:
         """The holder's leaves in the claimable root: what each pays now, and the message a
         key signature (AGG_SIG_UNSAFE) or a coin's mode-16 message ("k" + it) must carry.
 
         `h` is the chain's peak; read here, before the lock, when the caller has not read it.
         The node call is never made under `lock`: one slow answer would stall every read and
-        every state swap behind it (audit 2026-11-10, CS-03)."""
+        every state swap behind it (audit 2026-11-10, CS-03).
+
+        `nft`: `puzzle_hash` is an NFT's launcher id, and the rows are those of the campaigns that pay each
+        NFT. Its holder claims with the NFT itself (`nft_claim_terms`), not by signing the leaf."""
         if h is None:
             h = self.chain.peak()
         with self.lock:
             d = self.d
             st = d.chain_state
             active = st.pending if st.pending and h >= st.pending.activates_at and st.dispute is None else st.active
-            accrued = self._accrued_for(puzzle_hash)
+            accrued = self._accrued_for(puzzle_hash, nft)
             if active is None:
-                return {"root_id": None, "claims": [], "pending": self._pending_for(puzzle_hash, None, None),
+                return {"root_id": None, "claims": [], "pending": self._pending_for(puzzle_hash, None, None, nft),
                         "accrued": accrued}
             root = self.s.roots.get(active.root_id)
             if root is None:
                 return {"root_id": active.root_id, "claims": [], "pending": [], "accrued": accrued,
                         "note": self.s.mismatch or "no proofs for this root"}
             out = []
-            for cl in self._leaves_of(root, puzzle_hash):
-                slot = d.claims.get(d.claim_key(cl.campaign_id, puzzle_hash))
-                claimed = slot.claimed if slot else 0
+            for cl in self._leaves_of(root, puzzle_hash, nft):
+                claimed = self._claimed(cl.campaign_id, puzzle_hash, nft)
                 # A reclaimed campaign's leaves stay in the root until a later one posts, and its claim leaf
                 # refuses them: what was left went back to the creator, so nothing is owed.
                 owed = cl.cumulative - claimed if st.campaign(cl.campaign_id) is not None else 0
                 out.append({"campaign": cl.campaign_id.hex(), "cumulative": cl.cumulative, "claimable": max(owed, 0),
                             "claimed": claimed,
-                            "leaf": claim_leaf(d.launcher_id, cl.campaign_id, puzzle_hash, cl.cumulative).hex(),
+                            "leaf": row_leaf(d.launcher_id, cl.campaign_id, puzzle_hash, cl.cumulative, nft).hex(),
                             "proof": [cl.proof[0], [x.hex() for x in cl.proof[1]]],
                             "excluded": [x.hex() for x in d.excluded.get(cl.campaign_id, [])]})
-            return {"root_id": active.root_id, "claims": out, "pending": self._pending_for(puzzle_hash, active, root),
+            return {"root_id": active.root_id, "claims": out, "pending": self._pending_for(puzzle_hash, active, root, nft),
                     "accrued": accrued}
 
     MAX_CLAIMABLE_BATCH = 6000  # a wallet scan's addresses (forge-ui's MAX_PAYER_KEYS)
 
-    def claimable_many(self, puzzle_hashes: List[bytes]) -> dict:
+    def claimable_many(self, puzzle_hashes: List[bytes], nfts: Sequence[bytes] = ()) -> dict:
         """`claimable` for a whole wallet in one request (the 🪎 tab asks for every address the
         wallet scan holds): only the addresses with something claimable, pending or accruing, or
         already claimed (owner, 2026-12-18: a holder who had claimed everything dropped out, and
-        the page showed "Your claimed 0" right after their claim landed)."""
-        if len(puzzle_hashes) > self.MAX_CLAIMABLE_BATCH:
+        the page showed "Your claimed 0" right after their claim landed). On a distributor whose NFT
+        campaigns pay each NFT the answer has `nfts` as well: a row for each NFT these addresses hold, as
+        the last live view read the chain (`holder`), and for each of `nfts`, launcher ids asked for by name."""
+        if len(puzzle_hashes) + len(nfts) > self.MAX_CLAIMABLE_BATCH:
             raise ValueError(f"at most {self.MAX_CLAIMABLE_BATCH} addresses per request")
-        holders, root_id = [], None
+        holders, held, root_id = [], [], None
         h = self.chain.peak()  # once for the whole request, and outside the lock (CS-03)
         with self.lock:
-            for ph in dict.fromkeys(puzzle_hashes):  # once each, in order
-                one = self.claimable(ph, h)
+            owners = (self._preview or {}).get("held", {})
+            holder = {n: ph for ph in puzzle_hashes for n in owners.get(ph, ())}
+            for ph, nft in [*((x, False) for x in dict.fromkeys(puzzle_hashes)), *((x, True) for x in dict.fromkeys([*holder, *nfts]))]:
+                one = self.claimable(ph, h, nft)  # once each, in order
                 root_id = one.get("root_id", root_id)
                 # Or anything earned since the last root (the live view): a holder sees it grow.
                 if (any(c["claimable"] > 0 or c["claimed"] > 0 for c in one["claims"]) or one.get("pending")
                         or any(a["unclaimed"] > 0 for a in one.get("accrued", []))):
-                    holders.append({"puzzle_hash": ph.hex(), **{k: v for k, v in one.items() if k != "root_id"}})
+                    (held if nft else holders).append({"nft" if nft else "puzzle_hash": ph.hex(),
+                                                       **({"holder": holder[ph].hex()} if nft and ph in holder else {}),
+                                                       **{k: v for k, v in one.items() if k != "root_id"}})
             through = self._preview["through"] if self._preview else None
-        return {"root_id": root_id, "holders": holders, "accrued_through": through}
+        return {"root_id": root_id, "holders": holders, "accrued_through": through, **({"nfts": held} if nfts or self.d.has_nft_list else {})}
 
     def record_claims(self, placed, height: int) -> None:
         """Log a confirmed batch's claims (`ClaimBatch.placed`) at the height it landed. Call under
@@ -981,6 +1051,14 @@ class CampaignService:
         if s is None:
             return
         for r in placed:
+            if isinstance(r, NftClaimRequest):
+                paid = 0
+                for i in r.items:
+                    paid += max(i.cumulative - s.claimed_to.get((r.campaign_id, i.nft), 0), 0)
+                    s.claimed_to[(r.campaign_id, i.nft)] = max(i.cumulative, s.claimed_to.get((r.campaign_id, i.nft), 0))
+                if paid > 0:
+                    s.claims_by_holder.setdefault(r.to, []).append((height, r.campaign_id, paid))
+                continue
             key = (r.campaign_id, r.puzzle_hash)
             paid = r.cumulative - s.claimed_to.get(key, 0)
             if paid > 0:
@@ -997,7 +1075,7 @@ class CampaignService:
             for rid in sorted(s.roots):
                 root = s.roots[rid]
                 for cl in root.claims:
-                    if cl.cumulative > 0 and cl.puzzle_hash not in first:
+                    if cl.cumulative > 0 and not cl.nft and cl.puzzle_hash not in first:
                         first[cl.puzzle_hash] = root.start
             self._first_earned = (key, first)
         return self._first_earned[1]
@@ -1021,20 +1099,20 @@ class CampaignService:
                                 "claims": [{"height": at, "campaign": cid.hex(), "amount": paid} for at, cid, paid in claims]})
         return {"peak": h, "holders": holders}
 
-    def _leaves_of(self, root: Root, puzzle_hash: bytes) -> list:
-        """A root's leaves for one holder, from an index built once per root: a whole-wallet
+    def _leaves_of(self, root: Root, puzzle_hash: bytes, nft: bool = False) -> list:
+        """A root's leaves for one holder (or one NFT), from an index built once per root: a whole-wallet
         lookup is then one dictionary read per address, not a scan of every leaf (CS-03)."""
         index = self._holder_index.get(id(root))
         if index is None or index[0] is not root:
-            by_holder: Dict[bytes, list] = {}
+            by_holder: Dict[tuple, list] = {}
             for cl in root.claims:
-                by_holder.setdefault(cl.puzzle_hash, []).append(cl)
+                by_holder.setdefault((cl.puzzle_hash, cl.nft), []).append(cl)
             if len(self._holder_index) > 8:  # only the claimable and pending roots are ever read
                 self._holder_index.clear()
             index = self._holder_index[id(root)] = (root, by_holder)
-        return index[1].get(puzzle_hash, [])
+        return index[1].get((puzzle_hash, nft), [])
 
-    def _pending_for(self, puzzle_hash: bytes, effective, effective_root: Optional[Root]) -> list:
+    def _pending_for(self, puzzle_hash: bytes, effective, effective_root: Optional[Root], nft: bool = False) -> list:
         """What the holder has in a posted root that is not claimable yet (in its dispute
         window, or disputed): the amount it adds over the claimable root, never a proof."""
         st = self.d.chain_state
@@ -1044,10 +1122,10 @@ class CampaignService:
         if root is None:
             return []
         out = []
-        for cl in self._leaves_of(root, puzzle_hash):
-            before = effective_root.claim_for(cl.campaign_id, puzzle_hash) if effective_root else None
-            slot = self.d.claims.get(self.d.claim_key(cl.campaign_id, puzzle_hash))
-            base = max(before.cumulative if before else 0, slot.claimed if slot else 0)
+        for cl in self._leaves_of(root, puzzle_hash, nft):
+            was = self._leaves_of(effective_root, puzzle_hash, nft) if effective_root else []
+            before = next((x for x in was if x.campaign_id == cl.campaign_id), None)
+            base = max(before.cumulative if before else 0, self._claimed(cl.campaign_id, puzzle_hash, nft))
             if cl.cumulative > base:
                 out.append({"campaign": cl.campaign_id.hex(), "root_id": root.root_id, "cumulative": cl.cumulative,
                             "amount": cl.cumulative - base, "activates_at": st.pending.activates_at,

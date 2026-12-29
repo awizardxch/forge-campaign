@@ -23,6 +23,13 @@ EXTRA = ["bond_launcher", "pinned_reserve_finalizer"]
 LEAVES_V2 = [*LEAVES, "refund_stray", "sweep_stray"]
 V2 = "v2/"  # the prefix of a revision 2 leaf's name in `sources()` and in the driver's mods
 
+# Revision 3: revision 2's leaves with an init that also starts the list of paid NFTs, then the claim for
+# whoever holds an NFT (flpcr.nft_rewards). The other eleven are revision 2's own files: only what is new is in
+# contracts/puzzles/flpcr_v3/ and compiled_v3/. NOT LAUNCHED anywhere yet (simulator only, 2026-12-28).
+LEAVES_V3 = [*LEAVES_V2, "claim_nfts"]
+V3 = "v3/"
+V3_PUZZLES = ["init", "claim_nfts"]
+
 # Yakuhito's slot-machine at 2d37ba1, vendored verbatim under contracts/puzzles/.
 UPSTREAM = {
     "action": "upstream/singleton/action.rue",
@@ -35,7 +42,7 @@ UPSTREAM = {
 
 # Every puzzle revision this build can read and run, by number. A host launches with one of them and keeps
 # managing the distributors of every other (flpcr.service.fleet).
-REVISIONS = {1: LEAVES, 2: LEAVES_V2}
+REVISIONS = {1: LEAVES, 2: LEAVES_V2, 3: LEAVES_V3}
 
 
 def leaves_of(revision: int) -> list:
@@ -43,9 +50,17 @@ def leaves_of(revision: int) -> list:
     return REVISIONS[revision]
 
 
+def leaf_source(name: str, revision: int) -> str:
+    """What a revision's leaf is called in `sources()`: its own, or the earlier revision's it keeps."""
+    if revision >= 3 and name in V3_PUZZLES:
+        return V3 + name
+    return V2 + name if revision >= 2 else name
+
+
 def sources() -> dict:
     """name -> path under contracts/puzzles/, for every puzzle we compile."""
     out = dict(UPSTREAM)
     out.update({name: f"flpcr/{name}.rue" for name in LEAVES + EXTRA})
     out.update({f"{V2}{name}": f"flpcr_v2/{name}.rue" for name in LEAVES_V2})
+    out.update({f"{V3}{name}": f"flpcr_v3/{name}.rue" for name in V3_PUZZLES})
     return out

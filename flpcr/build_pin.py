@@ -40,7 +40,7 @@ from .distributor import Config
 HINT_TAG = b"flpcr-distributor-v1"
 TEMPLATE_FIELDS = ("dev_fee_ph", "admin_ph", "guardian_ph", "router_ph", "fee_bps", "dispute_blocks",
                    "rotate_delay", "delegate_fee", "min_campaign_length", "max_campaign_length",
-                   "max_campaigns", "dispute_bond", "reclaim_grace")
+                   "max_campaigns", "dispute_bond", "reclaim_grace", "pays_nfts")
 
 
 # Revision 2's fallback for a campaign no root ever covers: 30 days (owner, 2026-12-22,
@@ -82,6 +82,7 @@ class BuildPin:
     # launched under, or rotated to, any of them is this host's. `operator_ph` launches new ones.
     operators: Tuple[bytes, ...] = ()
     reclaim_grace: Optional[int] = None  # a revision 2 build (distributor.Config.reclaim_grace); None: revision 1
+    pays_nfts: bool = False  # a revision 3 build (distributor.Config.pays_nfts)
 
     @classmethod
     def from_config(cls, network: str, cfg: Config, operator_ph: bytes, pins: str) -> "BuildPin":
@@ -104,7 +105,7 @@ class BuildPin:
 
     @property
     def revision(self) -> int:
-        return 1 if self.reclaim_grace is None else 2
+        return 1 if self.reclaim_grace is None else 3 if self.pays_nfts else 2
 
     @property
     def accepted_operators(self) -> List[bytes]:
@@ -133,6 +134,8 @@ class BuildPin:
         out["hint"] = self.hint.hex()
         if self.reclaim_grace is None:
             del out["reclaim_grace"]  # revision 1's Config has no such field
+        if not self.pays_nfts:
+            del out["pays_nfts"]  # what an earlier revision's pin says does not change
         return out
 
     # --- the check ------------------------------------------------------------------------

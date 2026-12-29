@@ -47,7 +47,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Protocol, Set, Tupl
 from chia_wallet_sdk import Clvm, Coin, CoinSpend, CoinState, Constants, Did, Nft
 
 from ..links import Link
-from ..sources import HolderEvent, Source
+from ..sources import HolderEvent, NftSpan, Source
 from ..model import is_burned
 
 # Enough for any DID spend; only used to read the spend's own conditions.
@@ -371,6 +371,17 @@ class ChainNftSource:
                 out.append(launcher_id)
         return out
 
+    def nft_spans(self, collection_id: bytes, before: int) -> List[NftSpan]:
+        out: List[NftSpan] = []
+        for launcher_id in self.members(collection_id):
+            history = owner_history(self.reader, self.clvm, launcher_id)
+            for i, (height, owner) in enumerate(history):
+                if height >= before or owner is None:
+                    break
+                if owner not in self.excluded and not is_burned(owner):
+                    out.append(NftSpan(launcher_id, owner, height, history[i + 1][0] if i + 1 < len(history) else None))
+        return out
+
     def nft_events(self, collection_id: bytes, before: int) -> List[HolderEvent]:
         events: List[HolderEvent] = []
         for launcher_id in self.members(collection_id):
@@ -406,6 +417,9 @@ class Combined:
 
     def nft_events(self, collection_id: bytes, before: int, counted=None) -> List[HolderEvent]:
         return self.nfts.nft_events(collection_id, before) if counted is None else self.nfts.nft_events(collection_id, before, counted)
+
+    def nft_spans(self, collection_id: bytes, before: int, counted=None) -> List[NftSpan]:
+        return self.nfts.nft_spans(collection_id, before) if counted is None else self.nfts.nft_spans(collection_id, before, counted)
 
     def nft_files(self, collection_id: bytes, before: int, prior=None, given=None):
         read = getattr(self.nfts, "nft_files", None)  # ChainNftSource reads everything afresh and keeps no record

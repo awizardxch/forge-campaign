@@ -18,6 +18,12 @@ builds each distributor's batch on its own current chain state, and pushes every
 with the one fee spend as one bundle: the chain takes all of it or none of it. Once it confirms,
 each distributor applies its own batch.
 
+Claims for NFTs (flpcr.service.sequencer) join the same way, in a joint claim of their own: one spend of the
+NFT agrees to its claim on each distributor and asserts that each reserve pays, so an NFT that earned several
+reward coins is spent and signed for once. The amounts are read again when the bundle is built, so a new root
+landing first only pays more. The leaf needs nothing for this: it asks for its own message, whatever else the
+NFT's spend says.
+
 A joint claim rides alone: it is never mixed with a distributor's queued requests, so a refusal
 names it. A coin it pays with is held against every queue (ClaimSequencer.extra_taken).
 """
@@ -36,7 +42,7 @@ from chia_wallet_sdk import Clvm, CoinSpend, PublicKey, Signature
 
 from ..chain.node_reader import NodeTrails
 from .chain import NodeBusy, PushRefused
-from .sequencer import CLAIM_WAIT_SECONDS, MAX_REQUEST_CLAIMS, MIN_FEE_PER_COST, ClaimSequencer, _bundle
+from .sequencer import CLAIM_WAIT_SECONDS, MAX_REQUEST_CLAIMS, MAX_REQUEST_NFTS, MIN_FEE_PER_COST, NO_PROOFS, ClaimSequencer, _bundle
 
 # Distributors in one joint claim. Claim all gathers every pair's rewards, one distributor per reward
 # asset (owner, 2026-12-22: nine were refused at the old 8), so only the claims bound it: each part
@@ -50,13 +56,14 @@ RETRY_SECONDS = 15
 @dataclass
 class JointPending:
     id: str
-    parts: List[tuple]  # (launcher id, [ClaimRequest])
+    parts: List[tuple]  # (launcher id, [ClaimRequest or NftClaimRequest])
     signature: Signature
     spends: List[CoinSpend]
     fee: int
     status: str = "queued"
     detail: Optional[str] = None
     height: Optional[int] = None
+    expires: Optional[int] = None  # claims for NFTs: the chain refuses their spends from this height
     at: float = field(default_factory=time.time)
 
 
@@ -87,7 +94,13 @@ class JointClaims:
             raise ValueError("a joint claim pays its fee with a spend of the claimant's own coin")
         conds = ClaimSequencer._conditions(clvm, spends)
         parts, hosted, pks, msgs = [], [], [], []
-        total = 0
+        total, expires = 0, None
+        kinds = {isinstance(c, dict) and "nfts" in c for part in raw_parts for c in part.get("claims") or []}
+        if len(kinds) > 1:
+            raise ValueError("claims for NFTs and claims for addresses are separate requests")
+        for_nfts = True in kinds
+        if for_nfts:
+            peak, singles, checked = fleet.chain.peak(), ClaimSequencer.nfts_spent(conds, spends, clvm), []
         for part in raw_parts:
             lid = bytes.fromhex(str(part.get("distributor", "")).removeprefix("0x"))
             h = fleet.get(lid) if len(lid) == 32 else None
@@ -98,7 +111,11 @@ class JointClaims:
             claims = part.get("claims") or []
             if not claims:
                 raise ValueError("a part of a joint claim carries at least one claim")
-            requests, p, m = h.sequencer.parse_claims(claims, conds)
+            if for_nfts:
+                checked.append(h.sequencer.parse_nft_claims(claims, conds, singles, peak))
+                requests, p, m = checked[-1][0], [], []
+            else:
+                requests, p, m = h.sequencer.parse_claims(claims, conds)
             total += len(requests)
             hosted.append(h)
             parts.append((lid, requests))
@@ -106,6 +123,11 @@ class JointClaims:
             msgs += m
         if total > MAX_REQUEST_CLAIMS:
             raise ValueError(f"a joint claim carries at most {MAX_REQUEST_CLAIMS} claims")
+        if for_nfts:
+            if len({i.nft for _, reqs in parts for c in reqs for i in c.items}) > MAX_REQUEST_NFTS:
+                raise ValueError(f"a request claims for at most {MAX_REQUEST_NFTS} NFTs")
+            settled, expires = hosted[0].sequencer.settle_nft_claims(checked, conds, spends, peak)
+            parts = [(lid, reqs) for (lid, _), reqs in zip(parts, settled)]
         req_pks, req_msgs = ClaimSequencer.bundle_signers(conds, fleet.network)
         try:
             sig = Signature.from_bytes(bytes.fromhex(str(body.get("signature", "")).removeprefix("0x")))
@@ -127,7 +149,7 @@ class JointClaims:
         if any(c[0] == 51 and c[2] < 0 for c in conds):
             raise ValueError("a spend creates a coin with a negative amount")
         fee = sum(s.coin.amount for s in spends) - sum(c[2] for c in conds if c[0] == 51)
-        need = sum(h.sequencer.fee_per_claim * len(reqs) for h, (_, reqs) in zip(hosted, parts))
+        need = sum(h.sequencer.least_fee(reqs) for h, (_, reqs) in zip(hosted, parts))
         if fee < need:
             raise ValueError(f"the bundle pays a fee of {fee:,} mojos; {total} claim(s) need {need:,}")
         # Each part's root fee, to its own operator; parts with one operator pay it the sum.
@@ -141,7 +163,7 @@ class JointClaims:
             if paid < amount:
                 raise ValueError(f"these claims pay a root fee of {amount:,} mojos to the operator "
                                  f"({to.hex()[:12]}…) beside the network fee; this one pays {paid:,}")
-        pending = JointPending(secrets.token_hex(8), parts, sig, spends, fee)
+        pending = JointPending(secrets.token_hex(8), parts, sig, spends, fee, expires=expires)
         with self.lock:
             if {s.coin.coin_id() for p in self.queue.values() if p.status == "queued" for s in p.spends} & set(ids):
                 raise ValueError("a coin of this request already pays for another queued request")
@@ -156,8 +178,7 @@ class JointClaims:
             return None
         return {"request": p.id, "status": p.status, "detail": p.detail, "height": p.height,
                 "parts": [{"distributor": lid.hex(),
-                           "claims": [{"campaign": c.campaign_id.hex(), "puzzle_hash": c.puzzle_hash.hex(),
-                                       "cumulative": c.cumulative} for c in reqs]} for lid, reqs in p.parts]}
+                           "claims": [ClaimSequencer.claim_row(c) for c in reqs]} for lid, reqs in p.parts]}
 
     # --- settling -------------------------------------------------------------------------
 
@@ -214,6 +235,17 @@ class JointClaims:
                 height = hosted[0].service.chain.spend_height()
             except NodeTrails as e:
                 return {"pushed": False, "retry": True, "error": str(e)}
+            if p.expires is not None and height >= p.expires:
+                p.status, p.detail = "refused", f"the claim expired at height {p.expires:,}; claim again"
+                return {"pushed": False, "error": p.detail}
+            try:
+                fresh = [h.sequencer.refreshed(reqs, height) for h, (_, reqs) in zip(hosted, p.parts)]
+            except ValueError as e:
+                p.status, p.detail = "refused", f"{e}; nothing was spent"
+                return {"pushed": False, "error": p.detail}
+            if any(reqs is None for reqs in fresh):
+                return {"pushed": False, "retry": True, "error": NO_PROOFS}
+            p.parts = [(lid, reqs) for (lid, _), reqs in zip(p.parts, fresh)]
             for h, (_, reqs) in zip(hosted, p.parts):
                 svc = h.service
                 gone = next((s.coin.coin_id() for s in p.spends if svc.chain.spent(s.coin.coin_id())), None)

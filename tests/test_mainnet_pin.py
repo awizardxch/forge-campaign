@@ -46,8 +46,30 @@ class TestMainnetPin(unittest.TestCase):
         self.assertIn(f"FLPCR_GUARDIAN_ADDRESS: ${{FLPCR_MAINNET_GUARDIAN_ADDRESS:-{TREASURY}}}",
                       COMPOSE.read_text(encoding="utf-8"))
 
+    def test_mainnet_hosts_the_owners_creation_rules(self):
+        """Owner, 2026-12-28: LP and NFT campaigns for wizard NFT holders and the admin and dev wallets, CAT for
+        those two alone; 2026-12-23: a 2-day claim window, 30 days' reclaim grace, on a commit that knows these settings."""
+        from flpcr.build_pin import RECLAIM_GRACE
+        from flpcr.model import Kind
+        from flpcr.service.main import rules_from_env
+        text = COMPOSE.read_text(encoding="utf-8").replace("\r\n", "\n")
+        host = re.search(r"\n  flpcr-mainnet:\n(.*?)\n  \S", text, re.S).group(1)
+        value = lambda name: re.search(rf"^      {name}: (.*)$", host, re.M).group(1).strip("'\"")  # noqa: E731
+        rules = rules_from_env(value("FLPCR_ROUTER_RULES"))
+        self.assertEqual(rules.kinds, {Kind.LP_HOLD, Kind.NFT_HOLD, Kind.CAT_HOLD})
+        self.assertEqual(rules.restricted_kinds, {Kind.CAT_HOLD})
+        self.assertEqual(rules.min_claim_window, 2 * BLOCKS_PER_DAY)
+        self.assertFalse(rules.short_claim_divisor, "a shorter claim window is for testnet")
+        self.assertEqual(value("FLPCR_CREATE_ROLES_ONLY"), "1")
+        self.assertEqual(int(value("FLPCR_RECLAIM_GRACE")), RECLAIM_GRACE)
+        site = re.search(r"RECLAIM_GRACE: .*?mainnet: ([\d_]+)", self.ts).group(1)
+        self.assertEqual(int(site.replace("_", "")), RECLAIM_GRACE)
+        # Before this commit the service ignores restricted_kinds, and everyone admitted could create all three.
+        self.assertNotIn("9a3184da9bf58c4c64b62f0bf11ce8cdec184785", host)
+
     def test_the_site_checks_against_this_builds_vectors(self):
-        for ours, theirs in (("vectors.json", "flpcr-vectors.json"), ("vectors_v2.json", "flpcr-vectors-v2.json")):
+        for ours, theirs in (("vectors.json", "flpcr-vectors.json"), ("vectors_v2.json", "flpcr-vectors-v2.json"),
+                             ("vectors_v3.json", "flpcr-vectors-v3.json")):
             site = PINS.parent / "fixtures" / theirs
             self.assertEqual(json.loads(site.read_text(encoding="utf-8")),
                              json.loads((ROOT / "fixtures" / ours).read_text(encoding="utf-8")), theirs)

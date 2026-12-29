@@ -415,6 +415,24 @@ prologue. An independent review is in `reviews/2026-12-22/REVIEW.md`. `ChainStat
 With 32 campaigns, a spend that activates a root and posts the next costs about 175 million (162 million in revision
 1), and one that activates a root and reclaims 179 million (168), of a block's 11 billion.
 
+## Revision 3 (simulator only, not launched anywhere)
+
+Revision 2's leaves with one more, `claim_nfts`, which pays an NFT's unclaimed rewards to whoever holds it, and an
+`init` that also starts the list of paid NFTs. The other eleven leaves are revision 2's own, so only the two new ones
+are in `contracts/puzzles/flpcr_v3/`, compiled to `contracts/compiled_v3/` and pinned under `leaves_v3`. The Config and
+the campaign tag are revision 2's too: `resync` tells the two apart by the leaves the first spend reveals. Every rule
+of revision 2 holds in it.
+
+A host launches it when `FLPCR_NFT_CLAIMS=1` is set beside `FLPCR_RECLAIM_GRACE`. It then hosts all three revisions,
+and only revision 3 takes new campaigns. Do not unset it once a revision 3 distributor exists: the host would no
+longer serve it. Claude Fable 5.2 and Claude Sonnet each reviewed it on their own (model passes, not an outside audit)
+and found no way to steal, pay twice or draw on another campaign; `tests/test_review_fable.py` and
+`tests/test_review_sonnet.py` are what they tried.
+
+Known limits: a seller can put their own claim into a sale offer, so a buyer should not pay for unclaimed rewards; for up
+to 31 blocks after a new root, whoever takes such an offer can have that claim paid by the root before it. A signed claim
+does not expire unless the wallet adds a height limit.
+
 ## Driver conventions (`flpcr/chain/driver.py`)
 
 - **Flow:**
