@@ -32,6 +32,7 @@ parent's spend yields the reserve with the lineage its next spend needs.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -41,7 +42,8 @@ from ..clvm import sha256tree
 from ..distributor import Config
 from ..model import campaign_tag
 from .auth import AUTH_DELEGATE
-from .driver import FINALIZER_PINNED, FINALIZER_UPSTREAM, HIGH, LOW, MAX_COST, Distributor, Prepared, Puzzles
+from .driver import (FINALIZER_PINNED, FINALIZER_UPSTREAM, HIGH, LOW, MAX_COST, MODE_PUZZLE_TO_PUZZLE, OP_SEND_MESSAGE,
+                     ClaimRecord, DelegationRecord, Distributor, Prepared, Puzzles)
 from .state import ChainState
 from .values import to_bytes, to_int, to_list
 
@@ -240,6 +242,47 @@ def _slot_updates(d: Distributor, leaf: str, sol: List[Program]) -> Tuple[dict, 
     return claims, delegations
 
 
+def _slots_spent(outputs: List[Program]) -> Counter:
+    """Slot puzzle hash -> how many such slots the actions of one spend spent (their mode 18 messages)."""
+    spent: Counter = Counter()
+    for conditions in outputs:
+        for cond in to_list(conditions):
+            items = to_list(cond) if cond.is_pair() else []
+            if (len(items) >= 4 and items[0].is_atom() and to_int(items[0]) == OP_SEND_MESSAGE
+                    and to_int(items[1]) == MODE_PUZZLE_TO_PUZZLE):
+                spent[to_bytes(items[3])] += 1
+    return spent
+
+
+def _as(kind, value):
+    """A slot record to hash: `value` is one already, or the fields an action wrote."""
+    return value if isinstance(value, kind) else kind(*value, b"", b"")
+
+
+def _left(writes: List[Tuple[bytes, tuple]], records: dict, slot_hash, outputs: List[Program]) -> dict:
+    """The record each key is left with after one spend. An action that spends a slot always makes that key a
+    new one, so a key written once has that. Written more than once, the last one listed is not always the last
+    one made: the chain matches a slot's spend by message, so an action may spend a slot that an action after it
+    creates. What is left is the value made more often than it was spent."""
+    by_key: Dict[bytes, List[tuple]] = {}
+    for key, value in writes:
+        by_key.setdefault(key, []).append(value)
+    out = {key: values[0] for key, values in by_key.items() if len(values) == 1}
+    several = {key: values for key, values in by_key.items() if len(values) > 1}
+    if several:
+        spent = _slots_spent(outputs)
+        for key, values in several.items():
+            hashes = [slot_hash(key, v) for v in values]
+            made = Counter(hashes)
+            if key in records:
+                made[slot_hash(key, records[key])] += 1
+            left = [v for v, h in zip(values, hashes) if made[h] > spent[h]]
+            if not left:
+                raise ResyncError(f"slot {key.hex()[:12]} is spent as often as it is made")
+            out[key] = left[-1]
+    return out
+
+
 def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
     clvm = puzzles.clvm
     launcher = reader.coin_state(launcher_id)
@@ -316,21 +359,25 @@ def resync(reader, puzzles: Puzzles, launcher_id: bytes) -> Resynced:
             _reserve_at(reader, clvm, d, named, d.chain_state.reserve)
             out.reserve_forks.append((out.generations, height, d.reserve_coin.coin_id().hex()))
         truth = clvm.pair(clvm.nil(), d.state)
-        claim_updates: dict = {}
-        delegation_updates: dict = {}
+        claim_writes: list = []
+        delegation_writes: list = []
+        outputs: List[Program] = []
         for leaf_puzzle, leaf_solution in runs:
             name = names.get(leaf_puzzle.tree_hash())
             if name is None:
                 raise ResyncError(f"generation {out.generations}: a leaf that is not one of this distributor's")
             sol = to_list(leaf_solution)
             c_up, d_up = _slot_updates(d, name, sol)
-            # Later actions in one spend see the earlier ones' records (the builder chains them).
-            claim_updates.update(c_up)
-            delegation_updates.update(d_up)
+            claim_writes += c_up.items()
+            delegation_writes += d_up.items()
             ran = d.leaves[name].run(clvm.pair(truth, leaf_solution), MAX_COST, False)
             truth = ran.value.first()
+            outputs.append(ran.value.rest())
             out.actions.append(ReplayedAction(height, name, leaf_solution))
             _note(out, name, sol, height)
+        claim_updates = _left(claim_writes, d.claims, lambda k, v: d.claim_slot_puzzle(k, _as(ClaimRecord, v)).tree_hash(), outputs)
+        delegation_updates = _left(delegation_writes, d.delegations,
+                                   lambda k, v: d.delegation_slot_puzzle(k, _as(DelegationRecord, v)).tree_hash(), outputs)
         new_state = truth.rest()
         nxt = Coin(d.coin.coin_id(), d.successor_puzzle_hash(new_state), 1)
         children = {c.coin.coin_id() for c in reader.children(d.coin.coin_id())}
