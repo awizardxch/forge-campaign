@@ -13,6 +13,10 @@ their own when that takes long: a collection or a CAT with years of history take
 A quote is only somebody asking. The limits on size and on how many may wait are for quotes, and a
 refused quote drops nothing but its own unfinished read: what a campaign is scored from is never
 limited, refused or deleted, also when its files were lost and it is read again.
+
+A DID the owner names (`follow`, FLPCR_FOLLOW_DIDS) is read from its first mint on, before any campaign
+asks for it, and the limit on size is not for it: a collection of 100,000 minted over months is never
+read all at once. Its reads come last in the queue, and they give way to a campaign's and a quote's.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .cat_crawl import CatCrawl, Incomplete, NotSingleIssuance, TooMany, find_issuance
 from .chain.nfts import _is_launcher
@@ -52,6 +56,10 @@ KEEP_REFUSAL = 600.0
 KEEP_LISTED = 3600.0  # an NFT proved to be of a collection stays one
 KEEP_UNLISTED = 300.0  # a page that waits asks again every 20 s, and each look holds the distributor
 SWEEP_EVERY = 60.0  # looks for files due to be asked for again
+FOLLOW_EVERY = 300.0  # the least time between two passes over a followed DID,
+FOLLOW_MAX = 3600.0  # and the most: with it a quote or a root is never INLINE_BLOCKS behind
+FOLLOW_SHARE = 20.0  # a pass asks for every NFT's coin (100,000 NFTs: 1,000 reads): it rests this many times as long
+FOLLOW_SAVE = 600.0  # its file is written whole (100,000 NFTs: 61 MB): what a restart loses is read again
 KEEP_ASKING = 45 * 86400.0  # after the last quote or campaign that needed them (a campaign starts at most 30 days ahead)
 
 
@@ -70,16 +78,18 @@ class _Job:
     order: int
     due: float = 0.0  # not before this (time.monotonic)
     failures: int = 0
+    follow: bool = False  # nobody asked: a followed DID is due
 
 
 class HolderIndex:
     def __init__(self, rpc: Rpc, cache_dir: pathlib.Path, margin: int = 32, hints: Optional[Callable[[bytes], Optional[bytes]]] = None,
                  fetch=fetch_public, background: bool = True, workers: int = 4, lists: pathlib.Path = LISTS,
-                 explorer: Optional[str] = None):
+                 explorer: Optional[str] = None, follow: Iterable[bytes] = ()):
         """`margin`: blocks behind the node's tip that are read (roots end at least as far back).
         `hints`: asset id -> a coin to look for its issuance from; it need not be right.
         `background`: False reads everything on the caller's thread, however long it takes.
-        `explorer`: MintGarden's address, for a quote that need not wait (flpcr.listed). None: every one waits."""
+        `explorer`: MintGarden's address, for a quote that need not wait (flpcr.listed). None: every one waits.
+        `follow`: DIDs whose NFTs are read as they are minted, whether or not a campaign needs them."""
         self.rpc, self.dir, self.margin, self.hints = rpc, pathlib.Path(cache_dir), max(0, margin), hints
         self.fetch, self.background, self.workers = fetch, background, workers
         self.clock, self.sleep = time.time, time.sleep
@@ -99,6 +109,7 @@ class HolderIndex:
         self._started = False
         self._refused: Dict[Tuple[str, bytes], Tuple[str, float]] = {}
         self._saved: Dict[Tuple[str, bytes], float] = {}
+        self._follow: Dict[Tuple[str, bytes], float] = {("nft", did): 0.0 for did in follow}  # -> its next pass (time.monotonic)
 
     # --- the files --------------------------------------------------------------------------
 
@@ -155,6 +166,7 @@ class HolderIndex:
         """Every spend up to `limit`, and the files due, for about `seconds`. The caller holds its lock."""
         kind, target = key
         crawl = self._load(key)
+        first = crawl is None or crawl.through < 0
 
         def progress(_c) -> None:
             self._save(key, SAVE_EVERY)
@@ -175,7 +187,8 @@ class HolderIndex:
             crawl.update(NodeReader(self.rpc), limit, MAX_NFTS if limited else None, progress, self.workers)
             if files or crawl.files_wanted:
                 crawl.read_files(self.fetch, seconds, now=self.clock)
-        self._save(key)
+        # A verified file is worth its write; a followed DID's coins are only read again.
+        self._save(key, FOLLOW_SAVE if key in self._follow and not first and not crawl.files_wanted else 0.0)
 
     def _from_list(self, key, limit: int) -> Optional[CatCrawl]:
         """The CAT from its shipped list, or None to read its history. A node that fails raises: ask again."""
@@ -201,13 +214,13 @@ class HolderIndex:
     # --- long reads, one at a time: the node serves claims too -----------------------------------
 
     def start(self) -> None:
-        """The two threads: long reads, and files to ask for again. Started by the first long read, or by
-        the service, so files are asked for after a restart too, before the campaign's first root."""
+        """The threads: long reads, files to ask for again, and followed DIDs. Started by the first long read, or
+        by the service, so files are asked for after a restart too, before the campaign's first root."""
         with self._guard:
             if self._started or not self.background:
                 return
             self._started = True
-        for loop in (self._work, self._sweep):
+        for loop in (self._work, self._sweep, *((self._follow_on,) if self._follow else ())):
             threading.Thread(target=loop, name=f"holders{loop.__name__}", daemon=True).start()
 
     def _ask(self, key, files: bool, live: bool) -> None:
@@ -218,11 +231,11 @@ class HolderIndex:
         with self._guard:
             job = self._jobs.get(key)
             if job is None:
-                if not live and sum(not j.live for j in self._jobs.values()) >= MAX_WAITING:
+                if not live and sum(not j.live and not j.follow for j in self._jobs.values()) >= MAX_WAITING:
                     raise NotReady("too many collections and CATs are being read for the first time; try again in a while")
                 self._orders += 1
                 job = self._jobs[key] = _Job(files, live, self._orders)
-            job.files, job.live = job.files or files, job.live or live
+            job.files, job.live, job.follow = job.files or files, job.live or live, False
             self._wake.notify_all()
         self.start()
 
@@ -230,7 +243,7 @@ class HolderIndex:
         """One pass over a target. None when all of it is read, else the seconds to wait before the next."""
         with self._lock(key):
             crawl = self._load(key)
-            limited = key not in self._live and (crawl is None or crawl.through < 0)
+            limited = key not in self._live and key not in self._follow and (crawl is None or crawl.through < 0)
             self._read(key, self.settled(), files, limited, 60.0)
             crawl = self._crawls[key]
             return None if self._ready(crawl, files) else crawl.file_wait(self.clock())
@@ -261,13 +274,17 @@ class HolderIndex:
 
     def _next(self) -> Optional[Tuple[str, bytes]]:
         now = time.monotonic()
-        due = [(not j.live, j.order, k) for k, j in self._jobs.items() if j.due <= now]
+        due = [(self._rank(k, j), j.order, k) for k, j in self._jobs.items() if j.due <= now]
         return min(due)[2] if due else None
+
+    def _rank(self, key, job: Optional[_Job]) -> int:
+        """Whose read goes first: a campaign's, a quote's, a followed DID's."""
+        return 0 if key in self._live or (job and job.live) else 2 if job and job.follow else 1
 
     def _must_give_way(self, key) -> bool:
         with self._guard:
-            now = time.monotonic()
-            return key not in self._live and any(j.live and j.due <= now for j in self._jobs.values())
+            now, mine = time.monotonic(), self._rank(key, self._jobs.get(key))
+            return any(self._rank(k, j) < mine and j.due <= now for k, j in self._jobs.items())
 
     def _work(self) -> None:
         while True:
@@ -283,6 +300,7 @@ class HolderIndex:
         """One pass of a queued read, and what becomes of it."""
         job = self._jobs[key]
         wait: Optional[float] = 0.0
+        began = time.monotonic()
         try:
             wait = self._pass(key, job.files)
             job.failures = 0
@@ -303,8 +321,32 @@ class HolderIndex:
         with self._guard:
             if wait is None:
                 self._jobs.pop(key, None)
+                if key in self._follow:
+                    now = time.monotonic()
+                    self._follow[key] = now + min(FOLLOW_MAX, max(FOLLOW_EVERY, FOLLOW_SHARE * (now - began)))
             else:
                 job.due = time.monotonic() + wait
+
+    def follow_due(self) -> None:
+        """Queue a pass over each followed DID that is due."""
+        with self._guard:
+            now = time.monotonic()
+            for key, at in self._follow.items():
+                if at <= now and key not in self._jobs:
+                    self._orders += 1
+                    self._jobs[key] = _Job(False, False, self._orders, follow=True)
+                    self._wake.notify_all()
+
+    def _follow_on(self) -> None:
+        while True:
+            self.follow_due()
+            time.sleep(5.0)
+
+    def following(self) -> List[dict]:
+        """Each followed DID, the block it is read up to (-1: its first read is under way) and its NFTs."""
+        with self._guard:
+            found = [(k[1], self._crawls.get(k)) for k in self._follow]
+        return [{"did": did.hex(), "through": c.through if c else -1, "nfts": len(c.nfts) if c else 0} for did, c in found]
 
     def _sweep(self) -> None:
         for path in self.dir.glob("nft-*.json"):

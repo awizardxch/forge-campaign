@@ -40,6 +40,7 @@ from .sources import HolderEvent
 # 2: each NFT's traits. 3: mints on demand. An older crawl is read again: it lacks them, and is past their DID spends
 CACHE_VERSION = 3
 MAX_URIS = 8  # per NFT: a minter can list any number
+STATES = 100  # coins a read asks for (NodeReader.coin_states)
 DID_BATCH = 32  # DID spends whose mints are read together
 READY_TRIES = 3  # how often each file is asked for before a collection counts as looked through
 TRY_PAUSE = 60.0  # between those tries: asked back to back, all three would fall in one short outage
@@ -129,7 +130,7 @@ class CollectionCrawl:
         # Every NFT one coin further at a time, until none has moved again.
         tips = {t.tip: k for k, t in self.nfts.items() if t.tip is not None}
         while tips:
-            moved = [k for k, state in _states(reader, list(tips)).items() if spent(state)]
+            moved = [k for k, state in ahead.states(list(tips)).items() if spent(state)]
             ahead.spends(moved)
             clvm, left = Clvm(), {}
             for coin_id in moved:
@@ -481,6 +482,15 @@ class _Ahead:
         if self.pool is not None:
             for _ in self.pool.map(read, dict.fromkeys(coin_ids)):
                 pass
+
+    def states(self, coin_ids: List[bytes]) -> Dict[bytes, Optional[CoinState]]:
+        """As `_states`, the batches side by side: 100,000 NFTs are a thousand of them."""
+        if self.pool is None or len(coin_ids) <= STATES:
+            return _states(self.reader, coin_ids)
+        out: Dict[bytes, Optional[CoinState]] = {}
+        for part in self.pool.map(self.reader.coin_states, [coin_ids[i:i + STATES] for i in range(0, len(coin_ids), STATES)]):
+            out.update(part)
+        return out
 
     def children(self, coin_ids: List[bytes]) -> None:
         if self.pool is not None:
