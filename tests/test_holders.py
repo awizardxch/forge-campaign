@@ -15,7 +15,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from chia_wallet_sdk import Clvm, Coin, CoinSpend, Constants, Simulator, cat_puzzle_hash  # noqa: E402
 
 from flpcr import Campaign, Kind, Params, accrue  # noqa: E402
-from flpcr import fetch, holders  # noqa: E402
+from flpcr import fetch, holders, nft_crawl  # noqa: E402
 from flpcr.cat_crawl import CatCrawl, Incomplete, NotSingleIssuance, find_issuance, issued_by  # noqa: E402
 from flpcr.chain.nfts import ChainNftSource, Combined, collection, collection_id, did_coins, owner_history  # noqa: E402
 from flpcr.chain.sim import NftKit  # noqa: E402
@@ -319,6 +319,20 @@ class TestCollectionCrawl(Base):
         self.assertLess(together, alone / 2)
         for lists in (lambda r: r[::2], lambda r: r[:3], broken):  # a list with holes, cut short, or refused
             self.assertEqual(read(lists)[0], plain)
+
+    def test_many_coins_are_asked_for_in_batches_side_by_side(self):
+        from concurrent.futures import ThreadPoolExecutor
+        ids = [n.to_bytes(32, "big") for n in range(1, 8)]
+        asked = []
+
+        class Reader:
+            def coin_states(self, part):
+                asked.append(len(part))
+                return {k: k[-1] for k in part}
+
+        with ThreadPoolExecutor(2) as pool, mock.patch.object(nft_crawl, "STATES", 3):
+            got = nft_crawl._Ahead(Reader(), pool).states(ids)
+        self.assertEqual((got, sorted(asked)), ({k: k[-1] for k in ids}, [1, 3, 3]))
 
     def test_children_read_together_are_kept_only_when_whole(self):
         nfts, _ = self.mint(WIZARDS, self.alice, 3)
@@ -652,6 +666,147 @@ class TestHolderIndex(Base):
         ix._crawls[key].through = -1
         ix._refuse(key, "no")
         self.assertFalse(ix._path(key).exists() or key in ix._crawls)
+
+    def follower(self, **kw):
+        return self.queued(follow=[self.did_id], **kw)
+
+    def test_a_followed_did_is_read_before_anyone_asks_and_whatever_its_size(self):
+        self.blocks(1)
+        nfts, quote = ("nft", self.did_id), self.campaign(Kind.NFT_HOLD, self.did_id)
+        with mock.patch.object(holders, "MAX_NFTS", 1):
+            ix = self.follower()
+            self.assertEqual(ix.following(), [{"did": self.did_id.hex(), "through": -1, "nfts": 0}])
+            ix.follow_due()
+            ix.follow_due()  # one place in the queue, however often it is looked at
+            self.assertEqual([(k, j.follow) for k, j in ix._jobs.items()], [(nfts, True)])
+            self.drain(ix)
+            ix.check(quote)  # accepted at once
+            self.assertEqual(ix.following(), [{"did": self.did_id.hex(), "through": self.tip(), "nfts": 2}])
+            _, self.did = self.kit.mint(self.minter, self.did, 3, to_ph=self.carol.puzzle_hash)
+            self.blocks(1)
+            ix.follow_due()
+            self.assertEqual(ix._jobs, {})  # not due yet
+            ix._follow[nfts] = 0.0
+            ix.follow_due()
+            self.drain(ix)
+            self.assertEqual(ix.following()[0]["nfts"], 5)
+            ix.check(quote)
+            self.assertEqual(balances(ix.nft_events(self.did_id, None, self.tip())), {self.bob.puzzle_hash: 2, self.carol.puzzle_hash: 3})
+
+    def test_a_did_is_followed_from_before_its_first_mint(self):
+        minter = self.kit.wallet()
+        did = self.kit.create_did(minter)
+        did_id = did.info.launcher_id
+        self.blocks(1)
+        ix = self.queued(follow=[did_id, b"\x33" * 32])  # and one that is not on chain (yet)
+        ix.follow_due()
+        self.drain(ix)
+        self.assertEqual([f["nfts"] for f in ix.following()], [0, 0])
+        with self.assertRaisesRegex(ValueError, "no NFT"):  # nobody to pay yet
+            ix.check(self.campaign(Kind.NFT_HOLD, did_id))
+        self.kit.mint(minter, did, 1, to_ph=self.bob.puzzle_hash)
+        self.blocks(1)
+        ix._follow[("nft", did_id)] = 0.0
+        ix.follow_due()
+        self.drain(ix)
+        ix.check(self.campaign(Kind.NFT_HOLD, did_id))
+
+    def test_a_followed_did_waits_for_everyone_who_asked(self):
+        self.blocks(1)
+        nfts, cat = ("nft", self.did_id), ("cat", self.asset)
+        with mock.patch.object(holders, "MAX_WAITING", 1):  # it takes no quote's place
+            ix = self.follower()
+            ix.follow_due()
+            self.assertFalse(ix._must_give_way(nfts))
+            with self.assertRaisesRegex(NotReady, "still finding"):
+                ix.check(self.campaign(Kind.CAT_HOLD, self.asset))
+        self.assertEqual(ix._next(), cat)
+        self.assertEqual((ix._must_give_way(nfts), ix._must_give_way(cat)), (True, False))
+        ix._turn(nfts)  # stops, keeps its place, and carries on afterwards
+        self.assertEqual((ix.following()[0]["through"], len(ix._jobs)), (-1, 2))
+        with self.assertRaises(NotReady):  # somebody asks for the followed one: it is a quote's read now
+            ix.check(self.campaign(Kind.NFT_HOLD, self.did_id))
+        ix.follow_due()  # and stays one, though the DID is due
+        self.assertEqual((ix._next(), ix._must_give_way(nfts)), (nfts, False))
+        self.drain(ix)
+        self.assertEqual(ix._jobs, {})
+        ix.check(self.campaign(Kind.NFT_HOLD, self.did_id))
+
+    def test_the_setting_and_what_the_fleet_says(self):
+        from chia_wallet_sdk import Address
+        from flpcr.service import main
+        with mock.patch("sys.stderr"):  # a wrong entry is left out, and never stops the service
+            got = main.follow_from_env(f" {Address(self.did_id, 'did:chia:').encode()},0x{self.did_id.hex()}, nonsense,{'ab' * 31},,{'11' * 32}")
+        self.assertEqual((got, main.follow_from_env("")), ([self.did_id, b"\x11" * 32], []))
+        with mock.patch.object(HolderIndex, "start"), mock.patch.object(main.LiveLpSource, "connect"):
+            source_for = main.live_source_factory("testnet11", "http://127.0.0.1:1", "http://127.0.0.1:1", self.dir, follow=got)
+        self.assertEqual([f["did"] for f in source_for.index.following()], [d.hex() for d in got])
+
+    def test_the_threads_follow(self):
+        self.blocks(1)
+        ix = HolderIndex(self.rpc, self.dir, 0, None, self.fetch, follow=[self.did_id])
+        done = threading.Event()
+
+        def work():  # the simulator is one thread's: only the queueing runs on the follower's own
+            done.set()
+        with mock.patch.object(ix, "_work", work), mock.patch.object(ix, "_sweep", lambda: None):
+            ix.start()
+            until = time.monotonic() + 5
+            while not ix._jobs and time.monotonic() < until:
+                time.sleep(0.01)
+        self.assertTrue(ix._jobs[("nft", self.did_id)].follow)
+
+    def test_a_long_pass_over_a_followed_did_is_followed_by_a_long_rest(self):
+        self.blocks(1)
+        nfts, clock = ("nft", self.did_id), [1000.0]
+        for took, rest in ((1.0, holders.FOLLOW_EVERY), (60.0, 1200.0), (900.0, holders.FOLLOW_MAX)):
+            ix = self.follower()
+            read = ix._pass
+
+            def slow(*a):
+                clock[0] += took
+                return read(*a)
+
+            with mock.patch.object(holders.time, "monotonic", lambda: clock[0]), mock.patch.object(ix, "_pass", slow):
+                ix.follow_due()
+                ix._turn(nfts)
+            self.assertEqual(ix._follow[nfts] - clock[0], rest)
+        self.assertLess(holders.FOLLOW_MAX / 18.75 * 2, holders.INLINE_BLOCKS + 1)  # a block is 18.75 s
+
+    def test_a_followed_dids_file_is_not_written_at_every_pass(self):
+        self.blocks(1)
+        nfts = ("nft", self.did_id)
+        path = self.dir / f"nft-{self.did_id.hex()}.json"
+        saved = lambda: json.loads(path.read_text())["through"]  # noqa: E731
+
+        def again(ix):
+            self.blocks(1)
+            ix._follow[nfts] = 0.0
+            ix.follow_due()
+            self.drain(ix)
+
+        ix = self.follower()
+        with mock.patch.object(holders.time, "monotonic", lambda: 5.0):  # a host just started: the first read is kept even so
+            ix.follow_due()
+            self.drain(ix)
+        first = saved()
+        ix._saved[nfts] = time.monotonic()
+        _, self.did = self.kit.mint(self.minter, self.did, 1, to_ph=self.carol.puzzle_hash)
+        again(ix)
+        self.assertEqual((saved(), ix.following()[0]["nfts"]), (first, 3))
+        ix._saved[nfts] -= holders.FOLLOW_SAVE
+        again(ix)
+        self.assertGreater(saved(), first)
+        first = saved()
+        self.kit.mint(self.minter, self.did, 1, to_ph=self.carol.puzzle_hash)
+        again(ix)
+        self.assertEqual(saved(), first)
+        late = self.follower()  # a restart reads what the file lacks, and says the same
+        again(late)
+        self.assertEqual(late.nft_events(self.did_id, None, self.tip()), self.index().nft_events(self.did_id, None, self.tip()))
+        late._crawls[nfts].files_wanted = True  # which files were verified, and when, cannot be read again
+        again(late)
+        self.assertEqual(saved(), late.following()[0]["through"])
 
     def test_the_limits_are_for_quotes_only_also_when_the_files_are_lost(self):
         cat = self.cat

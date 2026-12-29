@@ -109,6 +109,11 @@ Environment (the host's service variables):
     FLPCR_ADOPT_MANIFESTS  where an adopted root's manifest is read when it is not in
                          <FLPCR_CACHE_DIR>/manifests: a URL template with {launcher} and {hash}, e.g.
                          https://<host>/flpcr/d/{launcher}/api/v1/manifests/{hash}
+    FLPCR_FOLLOW_DIDS    minting DIDs (did:chia:1... or hex, comma-separated) whose NFTs are read from the first
+                         mint on, with or without a campaign, and however many there are (flpcr.holders):
+                         for a collection too large to be read when its campaign is asked for (default:
+                         none). An entry that is no DID is left out, and logged; GET /api/v1/fleet lists
+                         the others as `following`
     FLPCR_REGISTRY_DIR   folder holding <network>.json, the distributor registry served at
                          GET /api/v1/distributors (default: the repo's registry/)
     PORT                 HTTP port (default 8080)
@@ -133,7 +138,7 @@ import types
 import urllib.request
 from typing import Callable
 
-from chia_wallet_sdk import SecretKey, standard_puzzle_hash
+from chia_wallet_sdk import Address, SecretKey, standard_puzzle_hash
 
 from ..build_pin import BuildPin
 from ..networks import addresses, decode
@@ -187,8 +192,26 @@ def cat_issuance_hints(api: str):
     return hint
 
 
+def follow_from_env(text: str) -> list:
+    """FLPCR_FOLLOW_DIDS. A wrong entry is said and left out: it must not keep the service, and every payout, down."""
+    dids = []
+    for entry in filter(None, (x.strip() for x in text.split(","))):
+        try:
+            if entry.startswith("did:chia:"):
+                did = bytes(Address.decode(entry).puzzle_hash)
+            else:
+                did = bytes.fromhex(entry.removeprefix("0x"))
+            if len(did) != 32:
+                raise ValueError("not 32 bytes")
+        except Exception as e:  # noqa: BLE001 -- the SDK raises its own error types
+            print(f"flpcr-service: FLPCR_FOLLOW_DIDS: {entry!r} is not a DID and is not followed ({e})", file=sys.stderr, flush=True)
+            continue
+        dids.append(did)
+    return list(dict.fromkeys(dids))
+
+
 def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Path,
-                        fresh_seconds: float = CRAWL_FRESH_SECONDS, root_margin: int = 32):
+                        fresh_seconds: float = CRAWL_FRESH_SECONDS, root_margin: int = 32, follow=()):
     """source_for(campaigns): every LP holder of the LP campaigns' pools, crawled from chain,
     and every holder of the CAT and NFT campaigns' targets (flpcr.holders; a col1 collection's DID
     and metadata id come from the campaign's own params, committed on chain).
@@ -201,7 +224,7 @@ def live_source_factory(network: str, node: str, api: str, cache_dir: pathlib.Pa
     a root that ends later is not posted (CampaignService.plan_post)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     index = HolderIndex(CurrentReads(node_rpc(node), root_margin), cache_dir / f"holders-{network}", root_margin, cat_issuance_hints(api),
-                        explorer=EXPLORERS.get(network))
+                        explorer=EXPLORERS.get(network), follow=follow)
     index.start()
     lp = LiveLpSource.connect(api, node, cache_dir / f"lp-crawl-{network}.json")
     lp.rpc = lp_reads = CurrentReads(node_rpc(node), root_margin, strict=False)
@@ -426,7 +449,8 @@ def main() -> int:
     print(f"flpcr-service: node reads {f'paced at {node.rate:g}/s' if node.rate else 'unpaced'}; "
           f"settled reads on disk: {settled.counts()['states']} coins; "
           f"the router's peers {'are asked first for coin reads' if peers else 'are not asked'}", flush=True)
-    source_for = live_source_factory(network, node, api, cache, root_margin=int(env.get("FLPCR_ROOT_MARGIN", "32")))
+    source_for = live_source_factory(network, node, api, cache, root_margin=int(env.get("FLPCR_ROOT_MARGIN", "32")),
+                                     follow=follow_from_env(env.get("FLPCR_FOLLOW_DIDS", "")))
     manifests_dir = cache / "manifests"
     router_hex = env.get("FLPCR_ROUTER_SK", "").strip().removeprefix("0x")
     router_sk = ring.router if ring else (SecretKey.from_bytes(bytes.fromhex(router_hex)) if router_hex else None)

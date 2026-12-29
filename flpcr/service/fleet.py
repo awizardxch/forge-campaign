@@ -448,6 +448,8 @@ class Fleet:
                 "max_group_rewards": MAX_GROUP,  # POST /api/v1/group/quote; the site offers "Add reward" by it
                 "router_ready": self.router_sk is not None, "operator_ready": self.operator is not None,
                 "operators": [k.puzzle_hash.hex() for k in self.operators],
+                # DIDs read from their first mint on (FLPCR_FOLLOW_DIDS), and how far.
+                "following": index.following() if (index := getattr(self.source_for, "index", None)) is not None else [],
                 "distributors": rows, "refused": {k.hex(): v for k, v in self.rejected.items()}}
 
     # --- the loop -------------------------------------------------------------------------

@@ -1195,6 +1195,12 @@ class TestTemplateMode(unittest.TestCase):
         self.assertEqual(fleet.hosted, {}, "the primary-mode world's distributor does not pass this pin")
         self.assertIsNone(fleet.home())
         self.assertTrue(fleet.describe()["template"])
+        self.assertEqual(fleet.describe()["following"], [])
+        rows = [{"did": "ab" * 32, "through": 7, "nfts": 3}]
+        plain, fleet.source_for = fleet.source_for, lambda campaigns: None
+        fleet.source_for.index = types.SimpleNamespace(following=lambda: rows)
+        self.assertEqual(fleet.describe()["following"], rows)
+        fleet.source_for = plain
         self.assertEqual(fleet.terms(XCH)["reward_asset"], XCH.hex())
         q, out = fx.launch(fx.creator(), XCH, fleet=fleet, length=80, claim_window=300)
         lid = bytes.fromhex(out["distributor"])
