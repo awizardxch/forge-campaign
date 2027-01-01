@@ -132,7 +132,5 @@
   "129": "7219d85943a7e9551d620530abdb63c5f064ca6cd057df163e68b8d972e1921e",
   "130": "27576910369708ffd3cbe5ee6ca5febaece6eaa9db8484e5cb20504db03b2dd2"
  },
- "not_served": [
-  130
- ]
+ "not_served": []
 }
